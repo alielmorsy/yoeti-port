@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
+#include <algorithm>
 #include <atomic>
 #include <compare>
 #include <limits>
@@ -98,6 +99,7 @@ public:
 		depth_id             = {};
 		stencil_subresources = {0, next.resources.levels, 0, next.resources.layers};
 		block_alias          = false;
+		stale                = {};
 		head_hash            = 0;
 		tail_hash            = 0;
 		m_cpu_dirty          = next.metadata.compression == VideoOutCompression::Uncompressed;
@@ -118,7 +120,20 @@ public:
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
 		m_buffer_modified = true;
+		stale             = {};
 		HeapChanged();
+	}
+	// As above, but the image still holds the guest bytes outside range.
+	void MarkBufferModified(GuestRange range) noexcept {
+		const bool clean = !IsBufferModified() && !IsCpuDirty();
+		const auto known = stale;
+		MarkBufferModified();
+		if (clean) {
+			stale = range;
+		} else if (!IsCpuDirty() && !known.Empty()) {
+			stale.address = std::min(known.address, range.address);
+			stale.size    = std::max(known.End(), range.End()) - stale.address;
+		}
 	}
 	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
 
@@ -134,8 +149,10 @@ public:
 	}
 	[[nodiscard]] uint64_t HashGuestEdges() const;
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
-		return info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-		                      : vk::ImageLayout::eShaderReadOnlyOptimal;
+		// A color image can record a stencil plane that its depth image holds.
+		return ImageAspectMask(backing.format) == vk::ImageAspectFlagBits::eColor
+		           ? vk::ImageLayout::eShaderReadOnlyOptimal
+		           : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
 	}
 	struct HeapChange {
 		GuestRange data;
@@ -180,6 +197,8 @@ public:
 	// A BC image and raw images of its blocks are cached over the same guest memory. A write to one
 	// makes the others upload again, and an upload first publishes what the others wrote.
 	bool block_alias = false;
+	// The only guest bytes a buffer-modified image must reload; empty for all.
+	GuestRange stale;
 
 private:
 	friend struct ImageTestAccess;

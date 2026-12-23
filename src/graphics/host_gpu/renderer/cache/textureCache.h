@@ -255,6 +255,8 @@ private:
 	void SupersedeBlockAliases(const Image& image);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	// Reloads the array layers that hold image.stale; false if they are no whole layers to reload.
+	[[nodiscard]] bool UploadStaleLayers(Image& image);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
@@ -274,6 +276,12 @@ private:
 	// The depth image's stencil plane record covering exactly range, or none.
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
+	// Copies a single-sample stencil plane between images that hold it as stencil or one-byte color.
+	void CopyStencil(const ImageInfo& plane, Image& source, uint32_t source_layer,
+	                 Image& destination, uint32_t destination_layer);
+	// Moves an attached plane with its contents from the single-sample depth image to an image of
+	// its own.
+	[[nodiscard]] ImageId ReleaseStencil(ImageId plane);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 	void ConfigureGarbageCollectionBudget(uint64_t available_budget);

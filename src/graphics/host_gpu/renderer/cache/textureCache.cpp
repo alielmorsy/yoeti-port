@@ -808,6 +808,19 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (!recreate) {
 		return cached_id;
 	}
+	// PPSA26344 writes the stencil plane of its depth target from a compute shader.
+	if (cached.depth_id && requested.data == cached.info.data &&
+	    requested.extent == cached.info.extent && requested.resources == cached.info.resources &&
+	    requested.type == cached.info.type && requested.samples == 1 &&
+	    m_slot_images[cached.depth_id].backing.samples == 1 &&
+	    (binding == BindingType::RenderTarget
+	         ? requested.pixel_format == vk::Format::eR8Uint
+	         : ImageViewOps::FormatsCompatible(vk::Format::eR8Uint, requested.pixel_format))) {
+		const auto plane_id = ReleaseStencil(cached_id);
+		return m_slot_images[plane_id].info.IsDepth()
+		           ? ResolveDepthOverlap(requested, binding, plane_id)
+		           : plane_id;
+	}
 	RefreshImage(cached_id);
 	auto info = requested;
 	if (retain_cached_layout) {
@@ -835,6 +848,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	// first applies the clear that bind would load. Array clears may be stale or outside the HTile.
 	const auto metadata  = m_surface_metas.find(cached.info.metadata.range.address);
 	const bool owns_meta = metadata != m_surface_metas.end() && metadata->second.owner == cached_id;
+	bool stencil_superseded = false;
+	for (uint32_t layer = 0; layer < cached.info.resources.layers; ++layer) {
+		stencil_superseded |= owns_meta && cached.info.metadata.stencil_compressed &&
+		                      metadata->second.clear_mask.test(layer);
+	}
 	if (owns_meta && metadata->second.clear_mask.test(0) && !info.IsDepth() &&
 	    cached.info.resources == ImageSubresources {} &&
 	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
@@ -876,6 +894,18 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (grow_depth && owns_meta) {
 		// The grown image keeps the pending HTile clears of every slice.
 		metadata->second.owner = replacement_id;
+	}
+	// The copies above move only depth. A pending HTile clear replaces compressed stencil anyway.
+	if (!cached.depth_id && cached.backing.samples == 1 && !stencil_superseded) {
+		for (const auto id: std::vector(cached.stencil_ids)) {
+			const auto range = m_slot_images[id].info.data;
+			// Records of layer subsets share guest bytes, which must keep one owner.
+			if (std::ranges::none_of(cached.stencil_ids, [&](ImageId other) {
+				    return other != id && ImageRangeOverlaps(m_slot_images[other].info.data, range);
+			    })) {
+				(void)ReleaseStencil(id);
+			}
+		}
 	}
 	RetireImage(cached_id);
 	return replacement_id;
@@ -937,7 +967,9 @@ void TextureCache::PublishBlockAliases(const Image& image) {
 
 void TextureCache::SupersedeBlockAliases(const Image& image) {
 	ForEachBlockAlias(image.info, [&](Image& other) {
-		if (!other.SafeToDownload() || BcAlias::Publish(*this, other)) {
+		if (!other.SafeToDownload()) {
+			other.MarkBufferModified(image.info.data);
+		} else if (BcAlias::Publish(*this, other)) {
 			other.MarkBufferModified();
 		}
 	});
@@ -1173,6 +1205,41 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 }
 
+bool TextureCache::UploadStaleLayers(Image& image) {
+	const auto& info   = image.info;
+	const auto  layers = info.resources.layers;
+	const auto  stale  = image.stale;
+	if (stale.Empty() || image.depth_id || info.IsDepth() || info.IsVolume() || !info.IsTiled() ||
+	    layers == 1 || info.data.size % layers != 0) {
+		return false;
+	}
+	const auto stride = info.data.size / layers;
+	const auto begin  = std::max(stale.address, info.data.address) - info.data.address;
+	const auto end    = std::min(stale.End(), info.data.End()) - info.data.address;
+	const auto first  = static_cast<uint32_t>(begin / stride);
+	const auto count  = static_cast<uint32_t>((end - 1) / stride) + 1u - first;
+	ImageInfo  part   = info;
+	part.data         = {info.data.address + first * stride, count * stride};
+	part.resources.layers = count;
+	for (uint32_t level = 0; level < info.resources.levels; level++) {
+		part.mip_layout[level].size = info.mip_layout[level].size / layers * count;
+	}
+	const auto [source, source_offset] =
+	    m_buffer_cache.ObtainBufferForImage(part.data.address, part.data.size);
+	if (source == nullptr) {
+		EXIT("TextureCache: failed to obtain image upload source\n");
+	}
+	const auto linear = m_tiler.Detile(source->Handle(), source_offset, part);
+	auto       copies = part.BufferCopies(linear.offset);
+	for (auto& copy: copies) {
+		copy.imageSubresource.baseArrayLayer += first;
+	}
+	image.Upload(copies, linear.buffer, linear.offset, linear.size);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	TrackImage(id);
@@ -1188,12 +1255,14 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (image.block_alias) {
 			PublishBlockAliases(image);
 		}
-		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
-		if (source == nullptr) {
-			EXIT("TextureCache: failed to obtain image upload source\n");
+		if (image.IsCpuDirty() || !UploadStaleLayers(image)) {
+			const auto [source, source_offset] =
+			    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+			if (source == nullptr) {
+				EXIT("TextureCache: failed to obtain image upload source\n");
+			}
+			UploadImage(image, *source, source_offset);
 		}
-		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
@@ -1420,6 +1489,52 @@ ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) con
 	return {};
 }
 
+void TextureCache::CopyStencil(const ImageInfo& plane, Image& source, uint32_t source_layer,
+                               Image& destination, uint32_t destination_layer) {
+	const auto linear  = m_tiler.GetScratchBuffer(plane.LinearSize());
+	const auto regions = [&](const Image& image, uint32_t layer) {
+		auto copies = plane.BufferCopies(linear.offset);
+		for (auto& copy: copies) {
+			copy.imageSubresource.aspectMask =
+			    ImageAspectMask(image.backing.format) & vk::ImageAspectFlagBits::eStencil
+			        ? vk::ImageAspectFlagBits::eStencil
+			        : vk::ImageAspectFlagBits::eColor;
+			copy.imageSubresource.baseArrayLayer += layer;
+		}
+		return copies;
+	};
+	source.Download(regions(source, source_layer), linear.buffer, linear.offset, linear.size);
+	destination.Upload(regions(destination, destination_layer), linear.buffer, linear.offset,
+	                   linear.size);
+}
+
+ImageId TextureCache::ReleaseStencil(ImageId id) {
+	RefreshImage(id);
+	auto*      plane = &m_slot_images[id];
+	auto&      depth = m_slot_images[plane->depth_id];
+	const auto layer = plane->stencil_subresources.base_layer;
+	if (vk::blockSize(plane->backing.format) == 1 && plane->backing.samples == 1 &&
+	    plane->backing.mip_levels == plane->info.resources.levels &&
+	    plane->backing.layers == plane->info.resources.layers) {
+		std::erase(depth.stencil_ids, id);
+		plane->depth_id             = {};
+		plane->info.pixel_format    = plane->backing.format;
+		plane->stencil_subresources = {0, plane->info.resources.levels, 0,
+		                               plane->info.resources.layers};
+		m_resolve_cache.Invalidate();
+	} else {
+		auto info         = plane->info;
+		info.pixel_format = vk::Format::eR8Uint;
+		FreeImage(id);
+		id    = InsertImage(info);
+		plane = &m_slot_images[id];
+	}
+	TrackImage(id);
+	CopyStencil(plane->info, depth, layer, *plane, 0);
+	CommitGpuWrite(*plane);
+	return id;
+}
+
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	if (!stencil.Valid()) {
 		EXIT("TextureCache: invalid stencil association range\n");
@@ -1447,19 +1562,30 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
 		m_resolve_cache.Invalidate();
-		// A standalone stencil target can become the stencil plane of this combined target.
-		// Preserve its last GPU writes before the record begins referring to its new owner.
-		if (!record.depth_id && record.backing.format == vk::Format::eS8Uint &&
-		    record.IsGpuModified()) {
-			RefreshImage(association);
-			EXIT_NOT_IMPLEMENTED(record.backing.samples != 1 || depth.backing.samples != 1);
-			const auto linear = m_tiler.GetScratchBuffer(record.info.LinearSize());
-			auto       copies = record.info.BufferCopies(linear.offset);
-			record.Download(copies, linear.buffer, linear.offset, linear.size);
-			for (auto& copy: copies) {
-				copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
+		const auto& layers = depth.stencil_subresources;
+		// The guest keeps every plane in its own memory; the native image holds one per layer.
+		if (depth.backing.samples == 1) {
+			for (const auto id: std::vector(depth.stencil_ids)) {
+				const auto& other = m_slot_images[id];
+				const auto& held  = other.stencil_subresources;
+				if (id != association && !ImageRangeOverlaps(other.info.data, stencil) &&
+				    held.base_layer < layers.base_layer + layers.layer_count &&
+				    layers.base_layer < held.base_layer + held.layer_count) {
+					(void)ReleaseStencil(id);
+				}
 			}
-			depth.Upload(copies, linear.buffer, linear.offset, linear.size);
+		}
+		// A standalone stencil target or storage image can become the stencil plane of this combined
+		// target. Preserve its last GPU writes before the record begins referring to its new owner.
+		if (!record.depth_id && record.IsGpuModified() && vk::blockSize(record.backing.format) == 1 &&
+		    record.backing.mip_levels == layers.level_count &&
+		    record.backing.layers == layers.layer_count) {
+			RefreshImage(association);
+			const bool single_sample = record.backing.samples == 1 && depth.backing.samples == 1;
+			EXIT_NOT_IMPLEMENTED(!single_sample && record.backing.format == vk::Format::eS8Uint);
+			if (single_sample) {
+				CopyStencil(record.info, record, 0, depth, layers.base_layer);
+			}
 		}
 		ImageInfo plane {};
 		plane.data         = stencil;

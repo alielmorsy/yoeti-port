@@ -277,6 +277,61 @@ struct RecordedCommandCounter {
   }
 };
 
+// Counts commands Vulkan forbids inside a render pass that were recorded with one open.
+struct OpenRenderPassCounter {
+  static inline bool open = false;
+  static inline uint32_t violations = 0;
+  static inline PFN_vkCmdBeginRendering begin = nullptr;
+  static inline PFN_vkCmdEndRendering end = nullptr;
+  static inline PFN_vkCmdClearColorImage clear_color = nullptr;
+  static inline PFN_vkCmdClearDepthStencilImage clear_depth = nullptr;
+  static inline PFN_vkCmdCopyImage copy_image = nullptr;
+  static inline PFN_vkCmdCopyBufferToImage upload = nullptr;
+  static inline PFN_vkCmdCopyImageToBuffer download = nullptr;
+  static inline PFN_vkCmdDispatch dispatch = nullptr;
+  static inline PFN_vkCmdPipelineBarrier2 barrier = nullptr;
+
+  OpenRenderPassCounter() {
+    auto &d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    open = false;
+    violations = 0;
+    begin = std::exchange(d.vkCmdBeginRendering, [](auto... args) {
+      open = true;
+      begin(args...);
+    });
+    end = std::exchange(d.vkCmdEndRendering, [](auto... args) {
+      open = false;
+      end(args...);
+    });
+    clear_color = std::exchange(d.vkCmdClearColorImage,
+                                [](auto... args) { violations += open; clear_color(args...); });
+    clear_depth = std::exchange(d.vkCmdClearDepthStencilImage,
+                                [](auto... args) { violations += open; clear_depth(args...); });
+    copy_image = std::exchange(d.vkCmdCopyImage,
+                               [](auto... args) { violations += open; copy_image(args...); });
+    upload = std::exchange(d.vkCmdCopyBufferToImage,
+                           [](auto... args) { violations += open; upload(args...); });
+    download = std::exchange(d.vkCmdCopyImageToBuffer,
+                             [](auto... args) { violations += open; download(args...); });
+    dispatch = std::exchange(d.vkCmdDispatch,
+                             [](auto... args) { violations += open; dispatch(args...); });
+    barrier = std::exchange(d.vkCmdPipelineBarrier2,
+                            [](auto... args) { violations += open; barrier(args...); });
+  }
+  ~OpenRenderPassCounter() {
+    auto &d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    d.vkCmdBeginRendering = begin;
+    d.vkCmdEndRendering = end;
+    d.vkCmdClearColorImage = clear_color;
+    d.vkCmdClearDepthStencilImage = clear_depth;
+    d.vkCmdCopyImage = copy_image;
+    d.vkCmdCopyBufferToImage = upload;
+    d.vkCmdCopyImageToBuffer = download;
+    d.vkCmdDispatch = dispatch;
+    d.vkCmdPipelineBarrier2 = barrier;
+  }
+};
+
 struct RayTracingTestAccess {
   static vk::DeviceAddress Triangles(const RayTracing &mirror, uint32_t blas) {
     return mirror.m_blases[blas].triangles->BufferDeviceAddress();
@@ -12858,7 +12913,13 @@ public:
         cache.InvalidateMemoryFromGPU(address_of(9, 0), 16);
       }
       const auto id = cache.FindImage(array);
+      const auto uploaded = PerfDiag::GetStats().texture_upload_bytes.load();
       (void)cache.FindTexture(id, array);
+      // Rounds 2 and 3 also hold a guest or buffer write, whose layers are not known.
+      Require(name, "block alias changed layers",
+              round != 1 || PerfDiag::GetStats().texture_upload_bytes.load() - uploaded <=
+                                array.info.data.size / layers * faces,
+              "sampling the BC array reloaded layers no raw image wrote");
       if (round == 0) {
         array_id = id;
         created = Libs::Graphics::Image::serials.load();
@@ -12907,6 +12968,7 @@ public:
         Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 1, 1);
     stencil.type = BindingType::Storage;
     stencil.info.tile_mode = Prospero::TileMode::kDepth;
+    stencil.info.pitch = 0;
     stencil.info.UpdateSize();
     stencil.view_info.usage = vk::ImageUsageFlagBits::eStorage;
     depth.info.stencil = stencil.info.data;
@@ -12920,8 +12982,9 @@ public:
       const auto stencil_id = cache.FindImage(stencil);
       (void)cache.FindTexture(stencil_id, stencil);
       Require(name, "stencil storage contents",
-              ReadCachedTexel(name, context, stencil_id, {}, {4, 1, 1}).front() == 0x33333333u,
-              "a new stencil storage image did not start from guest memory");
+              ReadCachedTexel(name, context, stencil_id, {}, {4, 1, 1}).front() ==
+                  (round == 0 ? 0x33333333u : (0x43u + round) * 0x01010101u),
+              "the stencil storage image lost the plane the depth target held");
       vk::ClearValue clear{};
       clear.color.uint32[0] = 0x44u + round;
       TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), stencil_id,
@@ -12947,8 +13010,9 @@ public:
       Require(name, "depth to color contents",
               ReadCachedTexel(name, context, color_id).front() == std::bit_cast<u32>(depth_value) &&
                   !TextureCacheTestAccess::Contains(cache, depth_id) &&
-                  !TextureCacheTestAccess::Contains(cache, stencil_id),
-              "the storage image missed the depth write or left two owners");
+                  TextureCacheTestAccess::Contains(cache, stencil_id) &&
+                  !cache.GetImage(stencil_id).depth_id,
+              "the storage image missed the depth write, left two owners or lost the stencil plane");
       color_value = 0.125f * static_cast<float>(round + 1);
       clear = {};
       clear.color.float32[0] = color_value;
@@ -13004,6 +13068,180 @@ public:
     TextureCacheTestAccess::SetLinearReadback(cache, false);
   }
 
+  // A depth target's stencil planes are also written by compute shaders, swapped, and kept across
+  // a depth-to-color flip. Each plane has one newest copy: the depth image's or its own image's.
+  void CheckStencilPlaneMoves(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "ImageFlips";
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    std::memset(memory, 0, 0x50000);
+    const auto plane_at = [&](uint64_t offset) {
+      auto plane = MakeLinearDesc(base + offset, 0, vk::Format::eR8Uint,
+          Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 1, 1);
+      plane.type = BindingType::Storage;
+      plane.info.tile_mode = Prospero::TileMode::kDepth;
+      plane.info.pitch = 0;
+      plane.info.UpdateSize();
+      plane.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      return plane;
+    };
+    const auto a = plane_at(0x20000), b = plane_at(0x30000), c = plane_at(0x40000);
+    auto depth = MakeLinearDesc(base, 0, vk::Format::eD32SfloatS8Uint,
+        Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 4, 1);
+    depth.type = BindingType::DepthTarget;
+    depth.info.tile_mode = Prospero::TileMode::kDepth;
+    depth.info.UpdateSize();
+    depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+    depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    auto color = depth;
+    color.type = BindingType::Storage;
+    color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+    color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+    color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+
+    const auto write = [&](TextureCache::ImageDesc plane, uint32_t value) {
+      const auto id = cache.FindImage(plane);
+      (void)cache.FindTexture(id, plane);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = value;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+    };
+    const auto read = [&](TextureCache::ImageDesc plane) {
+      const auto id = cache.FindImage(plane);
+      (void)cache.FindTexture(id, plane);
+      return ReadCachedTexel(name, context, id, {}, {4, 1, 1}).front();
+    };
+    const auto bind = [&](const TextureCache::ImageDesc &plane) {
+      auto desc = depth;
+      desc.info.stencil = plane.info.data;
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindDepthTarget(id, desc);
+      return id;
+    };
+    const auto draw = [&](ImageId id, uint32_t value) {
+      vk::ClearValue clear{};
+      clear.depthStencil.stencil = value;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, clear);
+    };
+    const auto stencil_of = [&](ImageId id) {
+      auto probe = CreateHostBuffer(name, sizeof(uint32_t), vk::BufferUsageFlagBits::eTransferDst, {});
+      vk::BufferImageCopy copy{};
+      copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 1};
+      copy.imageExtent = {4, 1, 1};
+      cache.GetImage(id).Download(std::span<const vk::BufferImageCopy>(&copy, 1), probe.buffer, 0,
+                                  probe.size);
+      const vk::MemoryBarrier barrier{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
+      scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+          vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0, nullptr);
+      scheduler.Finish();
+      const auto value = ReadBuffer(name, probe, 1).front();
+      DestroyBuffer(&probe);
+      return value;
+    };
+
+    write(a, 0x11);
+    Require(name, "compute-written stencil", stencil_of(bind(a)) == 0x11111111u,
+            "the depth target did not load the stencil a compute shader wrote");
+    draw(bind(a), 0x22);
+    Require(name, "drawn stencil as storage", read(a) == 0x22222222u,
+            "a storage use of the plane missed the stencil drawn into the depth target");
+    write(a, 0x33);
+    write(b, 0x44);
+    Require(name, "stencil plane swap",
+            stencil_of(bind(a)) == 0x33333333u && stencil_of(bind(b)) == 0x44444444u,
+            "binding another stencil plane kept the previous plane's contents");
+    draw(bind(b), 0x55);
+    Require(name, "stencil plane swap back",
+            stencil_of(bind(a)) == 0x33333333u && read(b) == 0x55555555u,
+            "a swapped-out stencil plane lost its last contents");
+    // A plane only draws have written has no image of its own yet.
+    draw(bind(c), 0x66);
+    ImageId color_id{};
+    for (uint32_t round = 0; round < 2; ++round) {
+      auto desc = color;
+      color_id = cache.FindImage(desc);
+      (void)cache.FindTexture(color_id, desc);
+      Require(name, "stencil across a depth flip", stencil_of(bind(c)) == 0x66666666u,
+              "a depth-to-color flip lost the stencil drawn before it");
+    }
+    Require(name, "stencil planes at rest",
+            read(a) == 0x33333333u && read(b) == 0x55555555u && read(c) == 0x66666666u,
+            "moving one stencil plane changed another");
+  }
+
+  // The previous draw's render pass stays open until something ends it, so every lookup that
+  // flips an image finds one.
+  void CheckFlipsInRenderPass(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "ImageFlips";
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    std::memset(memory, 0, 0x80000);
+    auto target = MakeLinearDesc(base, 0, vk::Format::eR8G8B8A8Unorm,
+        Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+    target.type = BindingType::RenderTarget;
+    target.info.UpdateSize();
+    target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+    const auto target_id = cache.FindImage(target);
+
+    auto depth = MakeLinearDesc(base + 0x20000, 0, vk::Format::eD32Sfloat,
+        Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 4, 1);
+    depth.type = BindingType::DepthTarget;
+    depth.info.tile_mode = Prospero::TileMode::kDepth;
+    depth.info.UpdateSize();
+    depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+    depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    auto color = depth;
+    color.type = BindingType::Storage;
+    color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+    color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+    color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+
+    auto blocks = MakeLinearDesc(base + 0x40000, 0, vk::Format::eBc7UnormBlock,
+        Prospero::BufferFormat::kBc7UNorm, Prospero::ImageType::kColor2D, {64, 64, 1}, 2, 16, 1);
+    blocks.info.tile_mode = Prospero::TileMode::kStandard4KB;
+    blocks.info.UpdateSize();
+    auto raw = MakeLinearDesc(base + 0x40000, 0, vk::Format::eR32G32B32A32Uint,
+        Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D, {16, 16, 1}, 1, 16, 1);
+    raw.type = BindingType::Storage;
+    raw.info.tile_mode = Prospero::TileMode::kStandard4KB;
+    raw.info.UpdateSize();
+    raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+
+    const OpenRenderPassCounter counter;
+    const auto flip = [&](const TextureCache::ImageDesc &use) {
+      RenderState rendering{};
+      rendering.width = rendering.height = 64;
+      rendering.num_color_attachments = 1;
+      rendering.color_attachments[0].image_view = cache.FindRenderTarget(target_id, target);
+      rendering.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+      cache.GetImage(target_id).Transit(vk::ImageLayout::eColorAttachmentOptimal,
+          vk::AccessFlagBits2::eColorAttachmentWrite, {}, scheduler.Current().Handle());
+      scheduler.Current().BeginRendering(rendering);
+      Require(name, "render pass fixture", OpenRenderPassCounter::open,
+              "the flip did not start inside a render pass");
+      auto desc = use;
+      const auto id = cache.FindImage(desc);
+      if (desc.type == BindingType::DepthTarget) {
+        (void)cache.FindDepthTarget(id, desc);
+      } else {
+        (void)cache.FindTexture(id, desc);
+      }
+      Require(name, "flip inside a render pass", OpenRenderPassCounter::violations == 0,
+              "a format flip recorded a transfer, dispatch or barrier in an open render pass");
+      scheduler.Current().EndRendering();
+    };
+    for (uint32_t round = 0; round < 3; ++round) {
+      flip(depth);
+      flip(color);
+      flip(raw);
+      flip(blocks);
+    }
+    scheduler.Finish();
+  }
+
   void CheckImageFlips() {
     constexpr const char *name = "ImageFlips";
     constexpr uintptr_t base = 0x0000000204000000ull;
@@ -13034,6 +13272,8 @@ public:
     CheckBlockAliasFlips(context, memory, base);
     CheckDepthColorFlips(context, memory + 0x300000, base + 0x300000);
     CheckLinearDepthCopyReadback(context, memory + 0x380000, base + 0x380000);
+    CheckFlipsInRenderPass(context, memory + 0x380000, base + 0x380000);
+    CheckStencilPlaneMoves(context, memory + 0x200000, base + 0x200000);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);
@@ -21160,6 +21400,15 @@ public:
               "recreated and associated");
       RenderExecutorTestAccess::ResetBindings(executor);
       TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+
+      // The second stencil plane took the first one's place in the depth image; bind that again.
+      {
+        RenderDepthInfo first_plane = rebound_depth;
+        RenderColorInfo no_color{};
+        (void)RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &no_color, 0, first_plane);
+        RenderExecutorTestAccess::ResetBindings(executor);
+      }
 
       ShaderTextureResource stencil{};
       const uint64_t encoded_address = stencil_address >> 8u;
