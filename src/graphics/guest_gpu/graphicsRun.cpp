@@ -930,10 +930,20 @@ void CommandProcessor::SetNumInstances(uint32_t num_instances) {
 	m_counted_draws.clear();
 }
 
+uint32_t CommandProcessor::ReadDword(uint64_t address) {
+	PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::CommandProcessorRead);
+	PerfDiag::g_reader = {};
+	if (LibKernel::Memory::NeedsGpuReadback(address, sizeof(uint32_t))) {
+		PerfDiag::RecordCpRead(address);
+	}
+	uint32_t value = 0;
+	LibKernel::Memory::ReadGuestMemory(address, &value, sizeof(value));
+	return value;
+}
+
 uint32_t CommandProcessor::NumInstances() {
 	for (auto draws = m_counted_draws.rbegin(); draws != m_counted_draws.rend(); ++draws) {
-		const auto count = std::min(*reinterpret_cast<const uint32_t*>(draws->count_addr),
-		                            draws->max_count);
+		const auto count = std::min(ReadDword(draws->count_addr), draws->max_count);
 		if (count != 0) {
 			m_num_instances_addr = draws->records + uint64_t {count - 1} * draws->stride +
 			                       offsetof(vk::DrawIndirectCommand, instanceCount);
@@ -942,7 +952,7 @@ uint32_t CommandProcessor::NumInstances() {
 	}
 	m_counted_draws.clear();
 	if (m_num_instances_addr != 0) {
-		m_num_instances      = *reinterpret_cast<const uint32_t*>(m_num_instances_addr);
+		m_num_instances      = ReadDword(m_num_instances_addr);
 		m_num_instances_addr = 0;
 	}
 	return m_num_instances;
@@ -1118,7 +1128,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	                            : std::min(ReadDword(count_address), max_count_or_count);
 	if (draw_count == 0) {
 		return;
 	}
@@ -1190,6 +1200,16 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	CountDraw();
 	if (args.instance_count == 0) {
+		// An instance count inherited from a record the GPU just wrote can stay on the GPU.
+		if (m_counted_draws.empty() && m_num_instances_addr != 0 &&
+		    LibKernel::Memory::NeedsGpuReadback(m_num_instances_addr, sizeof(uint32_t))) {
+			args.instance_count_address = m_num_instances_addr;
+			if (m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args)) {
+				PerfDiag::GetStats().gpu_instance_counts.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			args.instance_count_address = 0;
+		}
 		args.instance_count = NumInstances();
 	}
 	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);

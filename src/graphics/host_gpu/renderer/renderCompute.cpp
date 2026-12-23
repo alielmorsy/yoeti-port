@@ -405,7 +405,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	// A count only the GPU knows may be zero, and then the shader writes nothing.
 	if (resources.specialization_reads.empty() &&
+	    !ShaderRecompiler::IR::LastWalkAssumedNonzero() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {

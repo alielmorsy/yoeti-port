@@ -45,6 +45,9 @@ struct SrtRuntime {
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
+	// Whether binding a buffer range is harmless even if the shader never reaches it. Without it,
+	// zero-tested values are read (SrtLoadZeroTest).
+	bool (*can_bind_unreached)(uint64_t address, uint64_t size, bool written) = nullptr;
 };
 
 class SrtReadCapture {
@@ -84,9 +87,14 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
-// Records the running walker's load of address at rip for the GPU to copy, and returns true, if
-// nothing on the host uses its value. The load may then complete with any value.
+// Leaves the running walker's load of address at rip to the GPU, and returns true, if nothing on
+// the host uses its value or conditions only test it for zero against values the host cannot know.
+// The load must then complete with a nonzero value, for which the walk follows both successors.
+// WalkSrt walks again with the real value if a buffer that activates must not be bound unproven.
 bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address);
+// Whether this thread's last walk left such a zero-tested value to the GPU, so the shader may do
+// nothing at all.
+bool LastWalkAssumedNonzero();
 // Diagnostics: the shader of this thread's last walk, and why the host needs its load at rip.
 enum SrtLoadUse : uint32_t {
 	SrtLoadPointer    = 1u << 0u,
@@ -94,6 +102,7 @@ enum SrtLoadUse : uint32_t {
 	SrtLoadDescriptor = 1u << 2u,
 	SrtLoadSelector   = 1u << 3u,
 	SrtLoadComputed   = 1u << 4u, // Arithmetic into a flattened word.
+	SrtLoadZeroTest   = 1u << 5u, // Only whether it is zero decides a condition.
 };
 uint64_t LastWalkedShader();
 uint32_t SrtWalkerLoadUses(uint64_t rip);

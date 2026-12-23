@@ -823,6 +823,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.samplers.clear();
 	prepared.shader_data.clear();
 	auto& resolve_cache = m_context.GetResolveCache();
+	PerfDiag::g_image_shader = program.shader_hash;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		auto& image = prepared.images[i];
 		if (program.info.images[i].heap) {
@@ -963,6 +964,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto& snapshot      = *prepared.runtime->resources;
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	PerfDiag::g_image_shader  = program.shader_hash;
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;

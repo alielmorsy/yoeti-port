@@ -25,6 +25,7 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -129,6 +130,16 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	return true;
 }
 
+// Layout of an image for the diagnostics, without its address.
+[[nodiscard]] std::string DescribeImage(const ImageInfo& info) {
+	return fmt::format("{}/{} {}x{}x{} pitch {} l{} m{} s{} tile {} tail {} size {:#x}{}{}",
+	                   vk::to_string(info.pixel_format), static_cast<uint32_t>(info.guest_format),
+	                   info.extent.width, info.extent.height, info.extent.depth, info.pitch,
+	                   info.resources.layers, info.resources.levels, info.samples,
+	                   static_cast<uint32_t>(info.tile_mode), info.first_tail_level, info.data.size,
+	                   info.HasSeparateStencil() ? " +stencil" : "", info.HasMetadata() ? " +meta" : "");
+}
+
 } // namespace
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -228,6 +239,15 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	auto& frees = PerfDiag::GetImageFrees();
+	if (const auto freed = frees.freed.find(
+	        {info.data.address, info.data.size, static_cast<uint32_t>(info.pixel_format)});
+	    freed != frees.freed.end()) {
+		auto& site = frees.sites[freed->second.first];
+		site.recreated++;
+		site.gap_frames += m_gc_tick - freed->second.second;
+		frees.freed.erase(freed);
+	}
 	return id;
 }
 
@@ -302,8 +322,36 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 }
 
-void TextureCache::FreeImage(ImageId id) {
-	m_slot_images[id].ClearGpuModified();
+void TextureCache::FreeImage(ImageId id, std::source_location from) {
+	auto& image = m_slot_images[id];
+	if (image.registered) {
+		auto& frees = PerfDiag::GetImageFrees();
+		auto& site  = frees.sites[from.line()];
+		site.count++;
+		site.heap += image.heap_refs.load(std::memory_order_relaxed) != 0u ? 1 : 0;
+		site.gpu_mod += image.IsGpuModified() ? 1 : 0;
+		site.bytes += image.AccountedSize();
+		frees.freed[{image.info.data.address, image.info.data.size,
+		             static_cast<uint32_t>(image.info.pixel_format)}] = {from.line(), m_gc_tick};
+		if (m_diag_lookup != nullptr) {
+			constexpr const char* types[] {"Texture", "Storage", "RenderTarget", "DepthTarget",
+			                               "VideoOut"};
+			const auto& lookup = *m_diag_lookup;
+			const bool  shader = lookup.type == BindingType::Texture || lookup.type == BindingType::Storage;
+			auto& pair = frees.pairs[fmt::format(
+			    "line {} [{}{}{}{}{}] by {}{} [{}] at {:+#x}", from.line(), DescribeImage(image.info),
+			    image.IsGpuModified() ? " gpu" : "", image.IsBufferModified() ? " buffer" : "",
+			    image.IsCpuDirty() ? " cpu" : "", image.depth_id ? " plane" : "",
+			    types[static_cast<size_t>(lookup.type)], lookup.heap ? " (heap)" : "",
+			    DescribeImage(lookup.info),
+			    static_cast<int64_t>(lookup.info.data.address - image.info.data.address))];
+			pair.count++;
+			pair.bytes += image.AccountedSize();
+			pair.addresses.insert(image.info.data.address);
+			pair.shaders.insert(shader && !lookup.heap ? PerfDiag::g_image_shader : 0);
+		}
+	}
+	image.ClearGpuModified();
 	DeleteImage(id);
 }
 
@@ -984,6 +1032,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 		return;
 	}
 
@@ -1030,6 +1079,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	}
 	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 }
 
 void TextureCache::InitializeImage(ImageId id) {
@@ -1385,6 +1435,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
+		m_diag_lookup = &desc;
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
@@ -1413,6 +1464,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					       image->info.type == desc.info.type &&
 					       image->info.extent != desc.info.extent;
 			    })) {
+				m_diag_lookup = nullptr;
 				return {};
 			}
 		} else if (block_alias) {
@@ -1439,6 +1491,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				result = {};
 			}
 		}
+		m_diag_lookup = nullptr;
 		if (!result) {
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
@@ -2206,7 +2259,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
-void TextureCache::DumpDiagStats(FILE* out) {
+void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::scoped_lock lock {m_lock};
 	uint64_t total_imgs   = 0;
 	uint64_t total_bytes  = 0;
@@ -2328,6 +2381,7 @@ void TextureCache::DumpDiagStats(FILE* out) {
 		             static_cast<unsigned long long>(age(*img)));
 	}
 	std::fprintf(out, "\n");
+	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 }
 
 void TextureCache::RunGarbageCollector() {

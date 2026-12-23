@@ -820,7 +820,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 			buffers.ReadMemory(vaddr, size);
 			uint32_t after = 0;
 			if (known && TryReadBacking(vaddr, &after, compare)) {
-				Graphics::PerfDiag::RecordGpuRead(vaddr, size, before != after);
+				Graphics::PerfDiag::RecordGpuRead(vaddr, size, before != after, after);
 			}
 		}
 	}
@@ -831,6 +831,14 @@ bool NeedsGpuReadback(uint64_t vaddr, uint64_t size) {
 	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
 	       Graphics::GuestGpu::IsGpuThread() &&
 	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
+}
+
+bool CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written) {
+	if (g_gpu_resources == nullptr || !GetGpuResources().IsMapped(vaddr, size)) {
+		return false;
+	}
+	auto& textures = GetGpuResources().GetTextureCache();
+	return !written || (!textures.IsRegionRegistered(vaddr, size) && !textures.IsMeta(vaddr));
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {

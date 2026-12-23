@@ -591,6 +591,7 @@ struct DrawEmitInfo {
 	int32_t          vertex_offset  = 0;
 	uint32_t         first_instance = 0;
 	DrawIndirectArgs indirect;
+	uint64_t         instance_count_address = 0; // Of a non-indexed draw, for the GPU to read.
 };
 
 struct DrawIndexBufferSource {
@@ -1126,6 +1127,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
+	if (emit.instance_count_address != 0) {
+		// The GPU completes the arguments of an otherwise direct draw.
+		auto&                         cache  = m_context.GetBufferCache();
+		auto&                         stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+		const vk::DrawIndirectCommand args {draw.index_count, 0,
+		                                    static_cast<uint32_t>(emit.vertex_offset),
+		                                    emit.first_instance};
+		args_buffer = {&stream, stream.Copy(&args, sizeof(args), sizeof(uint32_t))};
+		const std::pair<uint32_t, uint64_t> count {
+		    offsetof(vk::DrawIndirectCommand, instanceCount) / sizeof(uint32_t),
+		    emit.instance_count_address};
+		cache.CopyWordsToStream({&count, 1}, args_buffer.second);
+	}
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	if (emit.indirect.count_address != 0) {
 		count_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.count_address,
@@ -1226,6 +1240,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+	} else if (emit.instance_count_address != 0) {
+		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second, 1,
+		                       sizeof(vk::DrawIndirectCommand));
 	} else if (count_buffer.first != nullptr) {
 		const auto args  = args_buffer.first->Handle();
 		const auto count = count_buffer.first->Handle();
@@ -1380,6 +1397,19 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	return emit.has_value();
 }
 
+// Draws that run as host copies or clears, or as one host draw per quad, take their instance count
+// from the host: with zero instances they must do nothing.
+static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
+	const auto& hw       = buffer.GetRegisters();
+	const auto  mode     = hw.GetColorControl().mode;
+	const auto& override = hw.GetDepthRenderOverride();
+	return (mode != static_cast<uint8_t>(CbColorMode::Disable) &&
+	        mode != static_cast<uint8_t>(CbColorMode::Normal)) ||
+	       override.force_z_dirty || override.force_stencil_dirty ||
+	       hw.GetRenderControl().copy_depth_to_color ||
+	       buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
@@ -1390,8 +1420,13 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	auto& sh_ctx = buffer.GetShaders();
 
 	Common::LockGuard lock(m_context.GetMutex());
-	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
+	if (args.indirect.address == 0 &&
+	    (args.vertex_count == 0 ||
+	     (args.instance_count == 0 && args.instance_count_address == 0))) {
 		return true;
+	}
+	if (args.instance_count_address != 0 && DrawNeedsHostInstanceCount(buffer)) {
+		return false;
 	}
 
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
@@ -1449,9 +1484,16 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, m_targets, 0, nullptr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
-	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
-	                                  args.indirect);
+	auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	                            static_cast<int32_t>(args.first_vertex), args.first_instance,
+	                            args.indirect);
+	if (args.instance_count_address != 0) {
+		if (state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh) {
+			emit.reset();
+		} else {
+			emit->instance_count_address = args.instance_count_address;
+		}
+	}
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}

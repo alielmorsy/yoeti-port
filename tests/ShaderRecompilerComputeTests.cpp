@@ -7700,6 +7700,23 @@ public:
               *reinterpret_cast<const volatile u32 *>(base + 0x60000) == 4321 &&
                   !cache.IsRegionGpuModified(base + 0x60000, 4),
               "a page without GPU-written bytes stayed inaccessible");
+      // A COND_EXEC block of ended waits does nothing either way, so its predicate stays on the
+      // GPU. A wait that would hold the queue needs it, and here it is zero.
+      constexpr uint64_t predicate = base + 0x70000, label = base + 0x78000;
+      *reinterpret_cast<u32 *>(label) = 5;
+      for (const u32 reference : {5u, 6u}) {
+        write(predicate, 0);
+        const std::array<u32, 12> packets{
+            KYTY_PM4(5, Pm4::IT_COND_EXEC, 0), static_cast<u32>(predicate),
+            static_cast<u32>(predicate >> 32u), 0, 7,
+            KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13, static_cast<u32>(label),
+            static_cast<u32>(label >> 32u), reference, UINT32_MAX, 10};
+        Pm4Execution execution;
+        Require(name, "conditional waits",
+                processor.Process(execution, packets) == Pm4ProcessResult::Complete &&
+                    cache.HasGpuDirtyBytes(predicate, 4) == (reference == 5),
+                "a predicate without effect was read back, or a needed one was not");
+      }
       context.UnmapMemory(base, size);
       scheduler.Finish();
     });
@@ -23218,6 +23235,30 @@ public:
         check("auto unpatched vertex offset", indirect_vs, false, records_per_kind + 4);
         check("indexed unpatched instance offset", indirect_vs, true, 6);
         check("auto unpatched instance offset", indirect_vs, false, records_per_kind + 6);
+        // A direct draw takes an instance count only the GPU knows without a readback.
+        for (const u32 instances : {1u, 0u}) {
+          constexpr uint64_t count_address = vertices_address + 0x5000;
+          auto &buffers = context.GetBufferCache();
+          (void)buffers.ObtainBuffer(count_address, sizeof(u32), true);
+          buffers.FillBuffer(count_address, sizeof(u32), instances, false);
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          const auto tick = scheduler.CurrentTick();
+          const bool drawn = RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+              {.vertex_count = 3, .first_vertex = 7, .first_instance = 5,
+               .offset_source = DrawOffsetSource::IndirectArgs,
+               .instance_count_address = count_address});
+          const bool on_gpu = scheduler.CurrentTick() == tick &&
+                              buffers.HasGpuDirtyBytes(count_address, sizeof(u32));
+          buffers.CopyBuffer(count_address, vertices_address, sizeof(u32), false, false);
+          const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                              {}, {extent, extent, 1});
+          Require("GpuInstanceCount", instances != 0 ? "one instance" : "no instances",
+                  drawn && on_gpu &&
+                      std::ranges::any_of(pixels, [](u32 word) { return word != 0; }) ==
+                          (instances != 0),
+                  "the draw read its instance count on the host or drew the wrong instances");
+        }
         // Overlapping vertex buffers bind into one merged host range, sized by the buffer
         // that ends last; an empty buffer binds the null buffer with no bytes.
         {

@@ -3,6 +3,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/shaderBindings.h"
 
 #include <xbyak/xbyak.h>
 
@@ -172,6 +173,9 @@ thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
 thread_local const ResourcePlan*                         t_running_plan = nullptr;
 thread_local uint64_t                                    t_last_shader  = 0;
 thread_local std::vector<std::pair<uint32_t, uint64_t>>* t_gpu_words    = nullptr;
+// Zero-tested values: whether this walk may leave them to the GPU, and whether it did.
+thread_local bool t_assume_nonzero  = false;
+thread_local bool t_assumed_nonzero = false;
 
 class RuntimeValidator {
 public:
@@ -1033,9 +1037,9 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.ja(zero, Near);
 		}
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
-		if (!node.flat.empty())
+		if (!node.flat.empty() || node.uses == SrtLoadZeroTest)
 			m_plan.srt_flat_loads.emplace_back(static_cast<uint32_t>(c.getSize()), node.flat);
-		else
+		if (node.flat.empty() || (node.uses & SrtLoadZeroTest) != 0u)
 			m_plan.srt_host_loads.emplace_back(static_cast<uint32_t>(c.getSize()), node.uses);
 		c.mov(c.eax, c.dword[c.r10]);
 		++m_captures;
@@ -1303,6 +1307,12 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			return op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
 			       op == ValueOpcode::LoadBufferU32;
 		};
+		// Only plain buffers can be checked before they are bound for a shader that may exit.
+		const bool zero_tests =
+		    resources && m_plan.info.images.empty() && m_plan.info.samplers.empty() &&
+		    !m_plan.info.uses_dma && std::ranges::none_of(sources, [](const auto& source) {
+			    return source.indirect_descriptor.has_value();
+		    });
 		const auto use = [&](const Operand& root, uint32_t why) {
 			std::vector<Operand> pending {root};
 			while (!pending.empty()) {
@@ -1315,6 +1325,15 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 				if (node.result != operand) {
 					pending.push_back(node.result);
 				} else if (!is_read(static_cast<uint32_t>(operand.value))) {
+					const auto op = node.inst->GetOpcode();
+					if (zero_tests && why == SrtLoadCondition && node.args[0].kind == Kind::Node &&
+					    is_read(static_cast<uint32_t>(node.args[0].value)) &&
+					    (op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32) &&
+					    node.args[1].kind == Kind::Unknown) {
+						// Against a lane's own value, any nonzero bound leaves the result unknown.
+						m_nodes[node.args[0].value].uses |= SrtLoadZeroTest;
+						continue;
+					}
 					pending.insert(pending.end(), node.args.begin(), node.args.end());
 				}
 			}
@@ -1333,11 +1352,11 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 				use(reads[slot], SrtLoadComputed);
 		}
 		for (uint32_t slot = 0; slot < reads.size(); ++slot) {
-			if (reads[slot].kind == Kind::Node && (m_nodes[reads[slot].value].uses & ~Fill) == 0u)
+			if (reads[slot].kind == Kind::Node && (m_nodes[reads[slot].value].uses & ~(Fill | SrtLoadZeroTest)) == 0u)
 				m_nodes[reads[slot].value].flat.push_back(m_plan.srt_reads[slot].flat_offset);
 		}
 		for (auto& node: m_nodes) {
-			if (node.uses == Fill) node.flat.push_back(UINT32_MAX);
+			if ((node.uses & ~SrtLoadZeroTest) == Fill) node.flat.push_back(UINT32_MAX);
 		}
 	}
 	m_plan.srt_flat_loads.clear();
@@ -1517,18 +1536,41 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
 
+static bool CanBindUnreached(const ResourcePlan& plan, const SrtRuntime& runtime) {
+	return std::ranges::all_of(plan.info.buffers, [&](const BufferResource& buffer) {
+		if (!WalkedActive(plan, buffer.source)) return true;
+		DescriptorValue      value;
+		ShaderBufferResource descriptor;
+		if (!WalkedDescriptor(plan, buffer.source, value) ||
+		    value.dword_count != std::size(descriptor.fields)) return false;
+		std::copy_n(value.dwords.begin(), value.dword_count, descriptor.fields);
+		return descriptor.Type() == 0 &&
+		       (descriptor.Base48() == 0 || descriptor.GetSize() == 0 ||
+		        runtime.can_bind_unreached(descriptor.Base48(), descriptor.GetSize(),
+		                                   buffer.written || buffer.atomic));
+	});
+}
+
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads,
              std::vector<std::pair<uint32_t, uint64_t>>* gpu_words) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
-	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_plan   = &plan;
 	t_last_shader    = plan.shader_hash;
 	t_gpu_words      = gpu_words;
 	t_running_walker = plan.srt_code.get();
-	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	t_assume_nonzero = runtime.can_bind_unreached != nullptr;
+	const uint64_t* end = nullptr;
+	for (;;) {
+		flat.assign(plan.srt_reads.size(), 0u);
+		t_assumed_nonzero = false;
+		end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
+		                                       plan.srt_scratch.data(), runtime.shader_base);
+		if (!t_assumed_nonzero || (end != nullptr && CanBindUnreached(plan, runtime))) break;
+		t_assume_nonzero = false;
+		gpu_words->clear();
+	}
 	t_running_walker = nullptr;
 	t_gpu_words      = nullptr;
 	if (end == nullptr) return false;
@@ -1613,8 +1655,15 @@ bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address) {
 	const auto& loads = t_running_plan->srt_flat_loads;
 	const auto  load  = std::ranges::find(loads, offset, &std::pair<uint32_t, std::vector<uint32_t>>::first);
 	if (load == loads.end()) return false;
+	const bool zero_test = (SrtWalkerLoadUses(rip) & SrtLoadZeroTest) != 0u;
+	if (zero_test && !t_assume_nonzero) return false;
 	for (const auto index: load->second) t_gpu_words->emplace_back(index, address);
+	t_assumed_nonzero |= zero_test;
 	return true;
+}
+
+bool LastWalkAssumedNonzero() {
+	return t_assumed_nonzero;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

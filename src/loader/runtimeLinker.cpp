@@ -654,7 +654,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			                                                             info->r10)) {
 				Libs::Graphics::PerfDiag::GetStats().gpu_srt_words.fetch_add(
 				    1, std::memory_order_relaxed);
-				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
+				// Nonzero, as the walker requires of a value left to the GPU.
+				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, 1u);
 				return true;
 			}
 			Libs::Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(

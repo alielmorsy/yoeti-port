@@ -725,6 +725,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .shader_base                = params.Base(),
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
+	    .can_bind_unreached         = Libs::LibKernel::Memory::CanBindUnreachedBuffer,
 	};
 	auto options = StageOptions(input_info);
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {

@@ -50,13 +50,18 @@ public:
   FakeGuestMemory(const FakeGuestMemory &) = delete;
   FakeGuestMemory &operator=(const FakeGuestMemory &) = delete;
 
+  // A DWORD the GPU wrote: loads of it are left to the GPU where the walker allows it.
+  static inline thread_local uint64_t gpu_written = 0;
+
 private:
   using Reader = std::pair<Libs::Graphics::ShaderRecompiler::IR::SrtMemoryReader, void *>;
   static Reader &Current() {
     static thread_local Reader reader;
     return reader;
   }
-  static uint32_t Read(uint64_t address) {
+  static uint32_t Read(uint64_t rip, uint64_t address) {
+    if (address == gpu_written &&
+        Libs::Graphics::ShaderRecompiler::IR::DeferSrtWalkerLoad(rip, address)) return 1u;
     uint32_t word = 0;
     const auto [reader, userdata] = Current();
     return reader != nullptr && reader(userdata, address, {&word, 1}) ? word : 0u;
@@ -81,7 +86,7 @@ private:
 #endif
     const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(rip);
     if (length == 0) std::abort();
-    rax = Read(r10);
+    rax = Read(rip, r10);
     rip += length;
   }
   struct sigaction m_previous[std::size(kSignals)] {};
@@ -91,7 +96,7 @@ private:
     const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(context.Rip);
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || length == 0)
       return EXCEPTION_CONTINUE_SEARCH;
-    context.Rax = Read(context.R10);
+    context.Rax = Read(context.Rip, context.R10);
     context.Rip += length;
     return EXCEPTION_CONTINUE_EXECUTION;
   }

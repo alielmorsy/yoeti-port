@@ -758,10 +758,10 @@ struct ResourcePlan {
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
-	// Walker loads whose value only fills flattened words: code offset, flattened indices. Index
+	// Walker loads the GPU may serve (DeferSrtWalkerLoad): code offset, flattened indices. Index
 	// UINT32_MAX stands for the uniform fill, which is skipped when its value is unknown.
 	std::vector<std::pair<uint32_t, std::vector<uint32_t>>> srt_flat_loads;
-	// What the host needs the other loads for: code offset, SrtLoadUse bits.
+	// What the host uses loads for: code offset, SrtLoadUse bits.
 	std::vector<std::pair<uint32_t, uint32_t>> srt_host_loads;
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;

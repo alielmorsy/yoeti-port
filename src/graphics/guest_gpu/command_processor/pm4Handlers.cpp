@@ -3,15 +3,20 @@
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
 #include "libs/agc.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
+#include <fmt/format.h>
+#include <string>
 
 #define KYTY_HW_SH_PARSER_ARGS                                                                     \
 	[[maybe_unused]] CommandProcessor &cp, uint32_t cmd_id, [[maybe_unused]] uint32_t cmd_offset,  \
@@ -555,6 +560,21 @@ KYTY_CP_OP_PARSER(CpOpSetPredication) {
 	return payload_dw;
 }
 
+static bool CondExecBlockHasNoEffect(const uint32_t* block, uint32_t size_dw);
+
+// The packets of a COND_EXEC block for diagnostics: opcodes in order, NOPs with their custom code.
+static std::string CondExecBlockPackets(const uint32_t* block, uint32_t size_dw) {
+	std::string packets;
+	for (uint32_t at = 0, count = 0; at < size_dw && count < 48u; ++count) {
+		const auto header = block[at];
+		const auto opcode = (header >> 8u) & 0xffu;
+		packets += opcode == Pm4::IT_NOP ? fmt::format(" {:02x}/{:02x}", opcode, KYTY_PM4_R(header))
+		                                 : fmt::format(" {:02x}", opcode);
+		at += header == 0x80000000u ? 1u : Pm4::PacketSizeDw(header);
+	}
+	return packets;
+}
+
 KYTY_CP_OP_PARSER(CpOpCondExec) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -571,7 +591,33 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
-	if (*reinterpret_cast<const volatile uint32_t*>(addr) == 0) {
+	const auto* block       = buffer + payload_dw;
+	const bool  gpu_written = LibKernel::Memory::NeedsGpuReadback(addr, sizeof(uint32_t));
+	if (gpu_written) {
+		auto& diag  = PerfDiag::GetWriteHistory().cond_exec;
+		auto  known = diag.blocks.size() < 32u ? CondExecBlockPackets(block, exec_count) : "";
+		if (!known.empty() && diag.blocks.insert(known).second) {
+			std::fprintf(stderr, "[PERF_DIAG] COND_EXEC on GPU data at 0x%llx, %u dwords, packets:%s\n",
+			             static_cast<unsigned long long>(addr), exec_count, known.c_str());
+		}
+		diag.count++;
+		if (CondExecBlockHasNoEffect(block, exec_count)) {
+			diag.no_effect++;
+			return payload_dw + exec_count;
+		}
+	}
+	// Only the predicate's own bytes decide whether the GPU must finish first.
+	uint32_t predicate = 0;
+	{
+		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::CommandProcessorRead);
+		if (gpu_written) {
+			PerfDiag::g_reader = {};
+			PerfDiag::RecordCpRead(addr);
+		}
+		LibKernel::Memory::ReadGuestMemory(addr, &predicate, sizeof(predicate));
+	}
+	if (predicate == 0) {
+		PerfDiag::GetWriteHistory().cond_exec.skipped += gpu_written ? 1 : 0;
 		return payload_dw + exec_count;
 	}
 
@@ -1378,6 +1424,70 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 	cp.WaitRegMem(ctrl & 0x7u, addr, ref, mask, CpOpWaitRegMemWaitOp<T>(ctrl));
 
 	return payload_dw;
+}
+
+template <typename T>
+static bool WaitHasEnded(uint32_t cmd_id, const uint32_t* buffer) {
+	constexpr auto value_dw = static_cast<uint32_t>(sizeof(T) / sizeof(uint32_t));
+	const auto     control  = buffer[0];
+	if (KYTY_PM4_R(cmd_id) != 0u || KYTY_PM4_LEN(cmd_id) != 5u + value_dw * 2u ||
+	    (control & 0x10u) == 0 || (CpOpWaitRegMemWaitOp<T>(control) & ~1u) != 0) {
+		return false;
+	}
+	const auto address = (buffer[1] & ~static_cast<uint32_t>(sizeof(T) - 1u)) |
+	                     (static_cast<uint64_t>(buffer[2] & 0x3ffffu) << 32u);
+	if (LibKernel::Memory::NeedsGpuReadback(address, sizeof(T))) {
+		return false;
+	}
+	T value {};
+	LibKernel::Memory::ReadGuestMemory(address, &value, sizeof(value));
+	return TestWaitRegMemValue(value, CpOpWaitRegMemReadValue<T>(buffer + 3u),
+	                           CpOpWaitRegMemReadValue<T>(buffer + 3u + value_dw), control & 0x7u);
+}
+
+// Whether running a COND_EXEC block now does the same as skipping it, so its predicate does not
+// matter: only markers, plain NOPs and waits that have already ended.
+// The packet classes follow ClassifyCondExecBlock by Erlou, KytyPS5-Yotei f2e5a003 (GPL-2.0).
+static bool CondExecBlockHasNoEffect(const uint32_t* block, uint32_t size_dw) {
+	for (uint32_t at = 0; at < size_dw;) {
+		const auto header = block[at];
+		const auto size   = header == 0x80000000u ? 1u : Pm4::PacketSizeDw(header);
+		if (size == 1u) {
+			at++;
+			continue;
+		}
+		if ((header >> 30u) != 3u || size > size_dw - at) {
+			return false;
+		}
+		const auto* payload = block + at + 1u;
+		switch ((header >> 8u) & 0xffu) {
+			case Pm4::IT_WAIT_REG_MEM:
+				if (!WaitHasEnded<uint32_t>(header, payload)) {
+					return false;
+				}
+				break;
+			case Pm4::IT_WAIT_REG_MEM_64:
+				if (!WaitHasEnded<uint64_t>(header, payload)) {
+					return false;
+				}
+				break;
+			case Pm4::IT_NOP: {
+				const auto code = KYTY_PM4_R(header);
+				if (code != Pm4::R_ZERO && code != Pm4::R_PUSH_MARKER && code != Pm4::R_POP_MARKER) {
+					return false;
+				}
+				break;
+			}
+			case Pm4::IT_SET_UCONFIG_REG:
+				if (!Agc::AgcIsInternalDataPacket(header, payload)) {
+					return false;
+				}
+				break;
+			default: return false;
+		}
+		at += size;
+	}
+	return true;
 }
 
 KYTY_CP_OP_PARSER(CpOpWaitRegMem32) {

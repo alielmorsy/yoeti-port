@@ -224,7 +224,7 @@ void RenderContext::RunGarbageCollector() {
 		             "and swapchain %.1f MB\n",
 		             heaps[0].blocks / (1024.0 * 1024.0), hidden / (1024.0 * 1024.0),
 		             driver / (1024.0 * 1024.0));
-		m_texture_cache.DumpDiagStats(stderr);
+		m_texture_cache.DumpDiagStats(stderr, diag_sec);
 		m_buffer_cache.DumpDiagStats(stderr);
 		m_image_heap.DumpDiagStats(stderr);
 		std::fflush(stderr);

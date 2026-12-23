@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <set>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -86,11 +88,13 @@ struct Stats {
 	std::array<std::atomic<uint64_t>, kReasonCount> dl_bytes {};
 	std::atomic<uint64_t>                           ordered_append_dispatches {0};
 	std::atomic<uint64_t>                           ordered_append_groups {0};
+	std::atomic<uint64_t>                           texture_upload_bytes {0};
 	std::atomic<uint64_t>                           gc_calls {0};
 	std::atomic<uint64_t>                           idle_submits {0};
 	std::atomic<uint64_t>                           hot_submits {0};
 	std::atomic<uint64_t>                           gpu_srt_words {0}; // Copied on the GPU.
 	std::atomic<uint64_t>                           gpu_draw_counts {0};
+	std::atomic<uint64_t>                           gpu_instance_counts {0};
 	std::atomic<uint64_t>                           compute_barriers {0};
 	std::atomic<uint64_t>                           compute_overlaps {0};
 	std::atomic<uint64_t>                           upload_frame_peak {0};
@@ -113,6 +117,7 @@ struct WriteHistory {
 	struct Reads {
 		uint32_t count     = 0;
 		uint32_t unchanged = 0; // Guest memory already held the first dword read back.
+		uint32_t repeated  = 0; // One of this reader's last four reads found the same dword.
 		uint64_t vaddr     = 0;
 		uint64_t size      = 0; // Of the write.
 	};
@@ -121,6 +126,13 @@ struct WriteHistory {
 	// By reason, writer and its shader, reading shader and its use of the value.
 	std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, Reads> reads;
 	std::map<uint32_t, std::pair<uint32_t, uint64_t>> cp_reads; // PM4 opcode: count, last address.
+	// COND_EXEC packets whose predicate the GPU wrote.
+	struct {
+		uint32_t              count     = 0;
+		uint32_t              no_effect = 0; // Not read: the block does nothing either way.
+		uint32_t              skipped   = 0; // Read, and zero.
+		std::set<std::string> blocks;        // Distinct packet lists already printed.
+	} cond_exec;
 };
 
 struct Reader {
@@ -223,7 +235,7 @@ inline void RecordReadbackSite(uint64_t vaddr) {
 	++ReadbackSites()[{vaddr >> 16u, g_current_reason}];
 }
 
-inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed) {
+inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed, uint32_t value) {
 	auto&    history = GetWriteHistory();
 	GpuWrite found;
 	for (size_t i = 1; i <= std::min(history.next, history.writes.size()); ++i) {
@@ -233,11 +245,86 @@ inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed) {
 			break;
 		}
 	}
-	auto& reads = history.reads[{g_current_reason, found.writer, found.hash, g_reader.shader, g_reader.uses}];
+	const std::tuple key {g_current_reason, found.writer, found.hash, g_reader.shader, g_reader.uses};
+	static std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, std::array<uint64_t, 4>> recent;
+	auto& last = recent.try_emplace(key, std::array {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}).first->second;
+	auto& reads = history.reads[key];
+	reads.repeated += std::ranges::find(last, uint64_t {value}) != last.end() ? 1 : 0;
+	std::ranges::rotate(last, last.begin() + 1);
+	last.back() = value;
 	reads.count++;
 	reads.unchanged += changed ? 0 : 1;
 	reads.vaddr = vaddr;
 	reads.size  = found.size;
+}
+
+// Cached images freed, by the source line that freed them. Texture cache lock held.
+struct ImageFrees {
+	struct Site {
+		uint32_t count      = 0;
+		uint32_t heap       = 0; // Still selected by a resident image heap.
+		uint32_t recreated  = 0; // The same guest range and format came back within 256 frames.
+		uint32_t gpu_mod    = 0;
+		uint64_t bytes      = 0;
+		uint64_t gap_frames = 0; // Sum over the recreated.
+	};
+	std::map<uint32_t, Site> sites;
+	// By guest address, size and format: the line and frame of the latest free.
+	std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::pair<uint32_t, uint64_t>> freed;
+	struct Pair {
+		uint32_t           count = 0;
+		uint64_t           bytes = 0;
+		std::set<uint64_t> addresses; // Of the freed images.
+		std::set<uint64_t> shaders;
+	};
+	// By line, freed image and the lookup that replaced it.
+	std::map<std::string, Pair> pairs;
+};
+
+// The shader whose images are being bound.
+inline thread_local uint64_t g_image_shader = 0;
+
+inline ImageFrees& GetImageFrees() {
+	static ImageFrees frees;
+	return frees;
+}
+
+inline void PrintImageFrees(FILE* out, double seconds, uint64_t frame) {
+	auto& frees = GetImageFrees();
+	std::fprintf(out, "    image frees by textureCache.cpp line (uploads %.1f MB/s):",
+	             GetStats().texture_upload_bytes.exchange(0, std::memory_order_relaxed) /
+	                 (1024.0 * 1024.0) / seconds);
+	for (const auto& [line, site]: frees.sites) {
+		std::fprintf(out, " [%u: %.1f/s %.1f MB/s heap %u gpu_mod %u recreated %u after %.1f frames]",
+		             line, site.count / seconds, site.bytes / (1024.0 * 1024.0) / seconds,
+		             site.heap, site.gpu_mod, site.recreated,
+		             site.recreated != 0 ? static_cast<double>(site.gap_frames) / site.recreated : 0.0);
+	}
+	std::fprintf(out, "\n");
+	std::vector<std::pair<std::string, ImageFrees::Pair>> pairs(frees.pairs.begin(), frees.pairs.end());
+	std::ranges::sort(pairs, [](const auto& a, const auto& b) {
+		return std::pair {a.second.count, a.second.bytes} > std::pair {b.second.count, b.second.bytes};
+	});
+	pairs.resize(std::min<size_t>(pairs.size(), 40));
+	for (const auto& [name, pair]: pairs) {
+		std::fprintf(out, "      freed x%u %.2f MB %s | %zu addresses:", pair.count,
+		             pair.bytes / (1024.0 * 1024.0), name.c_str(), pair.addresses.size());
+		size_t shown = 0;
+		for (const auto address: pair.addresses) {
+			if (shown++ == 3) break;
+			std::fprintf(out, " 0x%llx", static_cast<unsigned long long>(address));
+		}
+		std::fprintf(out, " | %zu shaders:", pair.shaders.size());
+		shown = 0;
+		for (const auto shader: pair.shaders) {
+			if (shown++ == 3) break;
+			std::fprintf(out, " %016llx", static_cast<unsigned long long>(shader));
+		}
+		std::fprintf(out, "\n");
+	}
+	frees.pairs.clear();
+	frees.sites.clear();
+	std::erase_if(frees.freed, [&](const auto& entry) { return frame - entry.second.second > 256; });
 }
 
 inline void RecordPeak(std::atomic<uint64_t>& peak, uint64_t value) noexcept {
@@ -331,17 +418,21 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	for (const auto& [count, it]: readers) {
 		const auto& [reason, writer, hash, reader, uses] = it->first;
 		std::fprintf(out,
-		             "    %-16s <- %s 0x%016llx x%u (unchanged %u) last 0x%llx of a %.1f KB write | "
-		             "read by 0x%016llx as%s%s%s%s%s%s\n",
+		             "    %-16s <- %s 0x%016llx x%u (unchanged %u, repeated %u) last 0x%llx of a %.1f KB write | "
+		             "read by 0x%016llx as%s%s%s%s%s%s%s\n",
 		             WaitReasonName(reason), writer_names[static_cast<size_t>(writer)],
-		             static_cast<unsigned long long>(hash), count, it->second.unchanged,
+		             static_cast<unsigned long long>(hash), count, it->second.unchanged, it->second.repeated,
 		             static_cast<unsigned long long>(it->second.vaddr), it->second.size / 1024.0,
 		             static_cast<unsigned long long>(reader), (uses & 1u) != 0 ? " pointer" : "",
 		             (uses & 2u) != 0 ? " condition" : "", (uses & 4u) != 0 ? " descriptor" : "",
 		             (uses & 8u) != 0 ? " selector" : "", (uses & 16u) != 0 ? " computed" : "",
+		             (uses & 32u) != 0 ? " zero test" : "",
 		             uses == 0 ? " table or arguments" : "");
 	}
 	history.reads.clear();
+	std::fprintf(out, "  COND_EXEC on GPU data: x%u, without effect %u, skipped %u\n",
+	             history.cond_exec.count, history.cond_exec.no_effect, history.cond_exec.skipped);
+	history.cond_exec.count = history.cond_exec.no_effect = history.cond_exec.skipped = 0;
 	std::fprintf(out, "  COMMAND_PROCESSOR_READS of GPU data:");
 	for (const auto& [opcode, read]: history.cp_reads) {
 		std::fprintf(out, " op 0x%02x x%u last 0x%llx", opcode, read.first,
@@ -349,10 +440,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	}
 	history.cp_reads.clear();
 	std::fprintf(out,
-	             "\n  COMPUTE: barriers=%.1f/s overlapped=%.1f/s | draw counts read by the GPU=%.1f/s\n",
+	             "\n  COMPUTE: barriers=%.1f/s overlapped=%.1f/s | draw counts read by the GPU=%.1f/s "
+	             "instance counts=%.1f/s\n",
 	             s.compute_barriers.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / seconds,
-	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds);
+	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.gpu_instance_counts.exchange(0, std::memory_order_relaxed) / seconds);
 	std::vector<std::pair<uint32_t, std::pair<uint64_t, WaitReason>>> top;
 	for (const auto& [site, count]: ReadbackSites()) {
 		top.emplace_back(count, site);

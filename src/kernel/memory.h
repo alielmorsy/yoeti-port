@@ -145,6 +145,9 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 // Whether reading the range on this thread needs bytes the GPU wrote.
 bool                   NeedsGpuReadback(uint64_t vaddr, uint64_t size);
+// Whether binding the range to a shader that may not touch it changes nothing the guest can see:
+// it is mapped, and a written range holds no image or metadata.
+bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);

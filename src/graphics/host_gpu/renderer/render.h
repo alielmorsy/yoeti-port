@@ -63,6 +63,7 @@ struct DrawAutoArgs {
 	uint32_t         first_vertex   = 0;
 	uint32_t         first_instance = 0;
 	DrawOffsetSource offset_source  = DrawOffsetSource::DrawState;
+	uint64_t         instance_count_address = 0; // If nonzero, the GPU reads instance_count.
 	DrawIndirectArgs indirect;
 };
 
@@ -195,7 +196,7 @@ public:
 	                                            bool stencil_clear = false);
 
 private:
-	// False, with nothing drawn, when the draw's indirect records need CPU counts.
+	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
 

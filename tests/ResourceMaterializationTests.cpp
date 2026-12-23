@@ -928,6 +928,92 @@ void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool count
   }
 }
 
+// A count only tested against each lane's own index says nothing to the host but "zero or not", so
+// a GPU-written one is not read, unless the buffer behind it must not be bound for nothing.
+void TestGpuWrittenLaneCount(bool host_bound) {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
+  auto &entry = *program.blocks[0];
+  auto &body = *program.blocks[1];
+  auto &exit = *program.blocks[2];
+  const auto emit = [](Block &block, ValueOpcode opcode, std::initializer_list<Value> args) {
+    return Value(&block.AppendNewInst(opcode, args));
+  };
+  const auto load = [&](Block &block, uint32_t address) {
+    const auto handle = emit(block, ValueOpcode::GetAddressResource, {Value(address), Value(0u)});
+    const auto value = emit(block, ValueOpcode::LoadAddressU32,
+                            {handle, Value(0u), Value(0u), Value(true)});
+    value.Instruction()->SetFlags(
+        MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size())});
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress, .planning_only = true});
+    return value;
+  };
+  const auto count = load(entry, 0x1000u);
+  const auto lane = host_bound ? Value(2u) : emit(entry, ValueOpcode::GetBuiltin,
+      {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+  const auto rejected = emit(entry, ValueOpcode::ULessThanEqual32, {count, lane});
+  entry.terminator = {.kind = TerminatorKind::ConditionalBranch, .true_block = &exit,
+                      .false_block = &body};
+  entry.SetCondition(rejected);
+  entry.AddBranch(&exit);
+  entry.AddBranch(&body);
+  body.terminator = {.kind = TerminatorKind::Branch, .true_block = &exit};
+  body.AddBranch(&exit);
+  DescriptorSource source;
+  for (uint32_t i = 0; i < 4; ++i) source.dwords[i] = load(body, 0x2000u + i * 4u);
+  source.dword_count = 4;
+  program.descriptor_sources.push_back(source);
+  program.info.buffers.push_back({.source = 0, .written = true});
+  program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+  const auto buffer = emit(body, ValueOpcode::GetBufferResource,
+      {source.dwords[0], source.dwords[1], source.dwords[2], source.dwords[3]});
+  emit(body, ValueOpcode::LoadBufferU32, {buffer, Value(0u), Value(0u), Value(0u), Value(true)})
+      .Instruction()->SetFlags(
+          MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size() - 1u)});
+  auto plan = Extract(program);
+
+  static uint32_t count_reads, count_value;
+  static bool bindable;
+  FakeGuestMemory fake(+[](void *, uint64_t address, std::span<uint32_t> words) {
+    constexpr std::array<uint32_t, 4> descriptor{0x8000u, 4u << 16u, 16u, 0x4dfacu};
+    if (address == 0x1000u) {
+      ++count_reads;
+      words[0] = count_value;
+    } else {
+      words[0] = descriptor[(address - 0x2000u) / 4u];
+    }
+    return true;
+  });
+  FakeGuestMemory::gpu_written = 0x1000u;
+  const auto walk = [&](const SrtRuntime &runtime, uint32_t value) {
+    count_reads = 0;
+    count_value = value;
+    std::vector<uint32_t> flat;
+    std::vector<std::pair<uint32_t, uint64_t>> gpu_words;
+    Check(WalkSrt(plan, runtime, flat, nullptr, &gpu_words), "lane count walk failed");
+    return WalkedActive(plan, 0);
+  };
+  const SrtRuntime checked{.can_bind_unreached = +[](uint64_t address, uint64_t size, bool written) {
+    Check(address == 0x8000u && size == 64u && written, "a wrong range was checked");
+    return bindable;
+  }};
+  Check(!walk({}, 0u) && count_reads == 1u && walk({}, 5u) && count_reads == 1u,
+        "an unchecked binding was assumed");
+  bindable = true;
+  Check(walk(checked, 0u) == !host_bound && count_reads == (host_bound ? 1u : 0u) &&
+            LastWalkAssumedNonzero() == !host_bound,
+        "a GPU-written lane count was read, or a count the host can compare was not");
+  bindable = false;
+  Check(!walk(checked, 0u) && count_reads == 1u && !LastWalkAssumedNonzero() &&
+            walk(checked, 5u) && count_reads == 1u,
+        "an unsafe binding did not fall back to the real count");
+  FakeGuestMemory::gpu_written = 0;
+}
+
 void TestCyclicControlPredicatesRemainUnknown() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
@@ -1802,6 +1888,7 @@ int main() {
   for (const bool independent_mask : {false, true})
     TestEmptyTraversalSkipsUnmappedDescriptor(independent_mask);
   TestEmptyTraversalSkipsUnmappedDescriptor(false, true);
+  for (const bool host_bound : {false, true}) TestGpuWrittenLaneCount(host_bound);
   TestCyclicControlPredicatesRemainUnknown();
   TestBackEdgeReachesPhiPredecessor();
   TestEmptyScalarBufferSpecialization();

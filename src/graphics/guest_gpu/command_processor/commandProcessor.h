@@ -114,6 +114,8 @@ public:
 	void SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op,
 	                    const volatile void* address);
 	[[nodiscard]] bool ShouldSkipPredicatedPackets() const { return m_predicate_skip; }
+	// Reads a DWORD on the host. It waits for the GPU only if the GPU wrote these very bytes.
+	[[nodiscard]] static uint32_t ReadDword(uint64_t address);
 
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
