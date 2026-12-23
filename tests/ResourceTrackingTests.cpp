@@ -6515,7 +6515,8 @@ std::unique_ptr<Fixture> MakeBufferRecordFixture(uint32_t step = 1u, bool bypass
                                                   bool gpu_selected = false, uint32_t bias = 0u,
                                                   bool split_offsets = false,
                                                   bool workgroup_selected = false,
-                                                  uint32_t d32_components = 0u) {
+                                                  uint32_t d32_components = 0u,
+                                                  bool formatted_store = false) {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   auto fixture = std::make_unique<Fixture>();
   auto& f = *fixture;
@@ -6574,7 +6575,14 @@ std::unique_ptr<Fixture> MakeBufferRecordFixture(uint32_t step = 1u, bool bypass
     }
     for (uint32_t use = 0; use < (gpu_selected ? 2u : formatted ? 112u : 16u); ++use) {
       const auto handle = f.Buffer(words);
-      if (formatted) {
+      if (formatted && formatted_store) {
+        f.Emit(ValueOpcode::StoreBufferU32x4,
+            {handle, lane, Value(0u), Value(0u),
+             f.Emit(ValueOpcode::CompositeConstructU32x4,
+                 {Value(1u), Value(2u), Value(3u), Value(4u)}), Value(true)},
+            f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 4u, .data_bits = 32u,
+                         .component_count = 4u, .formatted = true, .idxen = true}, 0x1914u));
+      } else if (formatted) {
         const auto opcode = d32_components == 3u ? ValueOpcode::LoadBufferU32x3
                           : d32_components == 4u ? ValueOpcode::LoadBufferU32x4
                                                  : ValueOpcode::LoadBufferU32x2;
@@ -6906,8 +6914,21 @@ void TestGuardedWaterfallBufferRecords() {
 void TestGpuSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   using Libs::Graphics::DstSel;
+  {
+    // Shaders fetch the descriptors of formatted 16-bit loads themselves, as of DWORD loads, so
+    // only the store keeps a descriptor root.
+    const auto fixture = MakeBufferRecordFixture(1u, false, true);
+    const auto plan = ExtractResourcePlan(fixture->program);
+    Check(std::ranges::count(fixture->program.memory_info, ResourceKind::IndirectBuffer,
+                             &MemoryInfo::kind) == 2 &&
+              std::ranges::count_if(plan.info.buffers, [&](const auto& buffer) {
+                return plan.descriptor_sources[buffer.source].indirect_descriptor.has_value();
+              }) == 1,
+          "GPU-selected formatted 16-bit loads were not left to the shader");
+  }
   for (const uint32_t bias : {0u, 7u}) {
-    auto fixture = MakeBufferRecordFixture(1u, false, true, bias);
+    // Stores cannot fetch their descriptor in the shader, so both members keep a root.
+    auto fixture = MakeBufferRecordFixture(1u, false, true, bias, false, false, 0u, true);
     const auto plan = ExtractResourcePlan(fixture->program);
     std::vector<uint32_t> roots;
     std::vector<const Inst*> selections(plan.info.buffers.size());
@@ -6955,7 +6976,7 @@ void TestGpuSelectedBufferRecords() {
         memory.words[first + 2u] = 16u;
         memory.words[first + 3u] = member == 0u
             ? (static_cast<uint32_t>(Prospero::BufferFormat::k16_16_16_16Float) << 12u) |
-                  DstSel(4, 5, 6, 1) : 0x5204u;
+                  DstSel(4, 5, 6, 7) : 0x5204u;
       }
     }
     // SMEM aligns the base and dynamic offset independently; its V# format is ignored.

@@ -18,6 +18,7 @@
 #include <array>
 #include <cstring>
 #include <magic_enum.hpp>
+#include <mutex>
 #include <vector>
 
 namespace Libs::Audio {
@@ -1102,11 +1103,59 @@ int KYTY_SYSV_ABI AudioInGetSilentState(int handle) {
 	return g_audio->AudioInGetSilentState(Audio::Id(handle));
 }
 
+int KYTY_SYSV_ABI AudioInIsPadEmbeddedMic(int handle) {
+	PRINT_NAME();
+
+	const int state = AudioInGetSilentState(handle);
+
+	// The configured capture device stands in for the controller's microphone; Ghost of Yotei
+	// ignores the input of any other one.
+	return state < 0 ? state : 1;
+}
+
 } // namespace AudioIn
 
 namespace VoiceQoS {
 
 LIB_NAME("VoiceQoS", "VoiceQoS");
+
+constexpr int VOICE_QOS_ERROR_NOT_INIT         = static_cast<int>(0x804E0901u);
+constexpr int VOICE_QOS_ERROR_ARGUMENT_INVALID = static_cast<int>(0x804E0902u);
+constexpr int VOICE_QOS_ERROR_LIMIT            = static_cast<int>(0x804E0907u);
+
+constexpr int32_t VOICE_QOS_APP_TYPE_LARGE = 0x10000000;
+constexpr int32_t VOICE_QOS_INVALID_ID     = -1;
+
+struct Slot {
+	bool    used      = false;
+	int32_t remote_id = VOICE_QOS_INVALID_ID; // Of a connection
+};
+
+// Voice packets have no transport: endpoints and connections are only tracked.
+struct State {
+	bool                 initialized = false;
+	bool                 local_used  = false;
+	size_t               limit       = 0;
+	std::array<Slot, 15> remotes;
+	std::array<Slot, 15> connections;
+};
+
+static std::mutex g_mutex;
+static State      g_state;
+
+static bool IsUsed(const std::array<Slot, 15>& slots, int32_t id) {
+	return id >= 0 && static_cast<size_t>(id) < slots.size() && slots[id].used;
+}
+
+static int32_t AllocateSlot(std::array<Slot, 15>* slots) {
+	for (size_t i = 0; i < g_state.limit; i++) {
+		if (!(*slots)[i].used) {
+			(*slots)[i].used = true;
+			return static_cast<int32_t>(i);
+		}
+	}
+	return VOICE_QOS_INVALID_ID;
+}
 
 int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type) {
 	PRINT_NAME();
@@ -1116,6 +1165,219 @@ int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_t
 	     "\t app_type = %" PRId32 "\n",
 	     reinterpret_cast<uint64_t>(mem_block), mem_size, app_type);
 
+	std::lock_guard lock(g_mutex);
+	g_state             = {};
+	g_state.initialized = true;
+	g_state.limit       = (app_type == VOICE_QOS_APP_TYPE_LARGE ? 15 : 7);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSEnd() {
+	PRINT_NAME();
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	g_state = {};
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSCreateLocalEndpoint(int32_t* local_id, int32_t user_id,
+                                              int32_t device_in_id, int32_t device_out_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_id       = %" PRId32 "\n"
+	     "\t device_in_id  = %" PRId32 "\n"
+	     "\t device_out_id = %" PRId32 "\n",
+	     user_id, device_in_id, device_out_id);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (local_id == nullptr) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	if (user_id == -1 || g_state.local_used) {
+		*local_id = VOICE_QOS_INVALID_ID;
+		return VOICE_QOS_ERROR_LIMIT;
+	}
+	g_state.local_used = true;
+	*local_id          = 0;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSDeleteLocalEndpoint(int32_t local_id) {
+	PRINT_NAME();
+
+	LOGF("\t local_id = %" PRId32 "\n", local_id);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (local_id != 0 || !g_state.local_used) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	g_state.local_used = false;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSCreateRemoteEndpoint(int32_t* remote_id) {
+	PRINT_NAME();
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (remote_id == nullptr) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	*remote_id = AllocateSlot(&g_state.remotes);
+
+	return *remote_id == VOICE_QOS_INVALID_ID ? VOICE_QOS_ERROR_LIMIT : OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSDeleteRemoteEndpoint(int32_t remote_id) {
+	PRINT_NAME();
+
+	LOGF("\t remote_id = %" PRId32 "\n", remote_id);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (!IsUsed(g_state.remotes, remote_id)) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	g_state.remotes[remote_id] = {};
+	for (auto& connection: g_state.connections) {
+		if (connection.remote_id == remote_id) {
+			connection = {};
+		}
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSConnect(int32_t* connection_id, int32_t local_id, int32_t remote_id) {
+	PRINT_NAME();
+
+	LOGF("\t local_id  = %" PRId32 "\n"
+	     "\t remote_id = %" PRId32 "\n",
+	     local_id, remote_id);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (connection_id == nullptr || local_id != 0 || !g_state.local_used ||
+	    !IsUsed(g_state.remotes, remote_id)) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	*connection_id = AllocateSlot(&g_state.connections);
+	if (*connection_id == VOICE_QOS_INVALID_ID) {
+		return VOICE_QOS_ERROR_LIMIT;
+	}
+	g_state.connections[*connection_id].remote_id = remote_id;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSDisconnect(int32_t connection_id) {
+	PRINT_NAME();
+
+	LOGF("\t connection_id = %" PRId32 "\n", connection_id);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (connection_id < 0 || static_cast<size_t>(connection_id) >= g_state.limit) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	g_state.connections[connection_id] = {};
+
+	return OK;
+}
+
+// Attributes 0 and 2 are the input and output volume (float), 1 and 3 their mute flags (byte).
+int KYTY_SYSV_ABI VoiceQoSSetLocalEndpointAttribute(int32_t local_id, int32_t attribute_id,
+                                                    const void* value, int32_t size) {
+	PRINT_NAME();
+
+	LOGF("\t local_id     = %" PRId32 "\n"
+	     "\t attribute_id = %" PRId32 "\n"
+	     "\t size         = %" PRId32 "\n",
+	     local_id, attribute_id, size);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (value == nullptr || local_id != 0 || !g_state.local_used || attribute_id < 0 ||
+	    attribute_id > 3 || size != ((attribute_id & 1) == 0 ? 4 : 1)) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+
+	return OK;
+}
+
+// Attribute 7 is the mute flag (byte).
+int KYTY_SYSV_ABI VoiceQoSSetRemoteEndpointAttribute(int32_t remote_id, int32_t attribute_id,
+                                                     const void* value, int32_t size) {
+	PRINT_NAME();
+
+	LOGF("\t remote_id    = %" PRId32 "\n"
+	     "\t attribute_id = %" PRId32 "\n"
+	     "\t size         = %" PRId32 "\n",
+	     remote_id, attribute_id, size);
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (value == nullptr || !IsUsed(g_state.remotes, remote_id) || attribute_id != 7 ||
+	    size != 1) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t connection_id, void* data, uint32_t* size) {
+	PRINT_NAME();
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (data == nullptr || size == nullptr || !IsUsed(g_state.connections, connection_id)) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+	// No captured voice is ready to send.
+	*size = 0;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI VoiceQoSWritePacket(int32_t connection_id, const void* data, uint32_t* size) {
+	PRINT_NAME();
+
+	std::lock_guard lock(g_mutex);
+	if (!g_state.initialized) {
+		return VOICE_QOS_ERROR_NOT_INIT;
+	}
+	if (data == nullptr || size == nullptr || !IsUsed(g_state.connections, connection_id)) {
+		return VOICE_QOS_ERROR_ARGUMENT_INVALID;
+	}
+
+	// The unchanged size reports the whole packet as consumed.
 	return OK;
 }
 

@@ -157,6 +157,7 @@ int KYTY_SYSV_ABI HttpGetStatusCode(int request_id, int* status_code);
 int KYTY_SYSV_ABI HttpGetAllResponseHeaders(int request_id, char** header, size_t* header_size);
 int KYTY_SYSV_ABI HttpGetResponseContentLength(int request_id, int* result,
                                                uint64_t* content_length);
+int KYTY_SYSV_ABI HttpReadData(int request_id, void* data, size_t size);
 int KYTY_SYSV_ABI HttpsSetSslCallback(int id, HttpsCallback cbfunc, void* user_arg);
 int KYTY_SYSV_ABI HttpsSetMinSslVersion(int id, uint32_t ssl_version);
 int KYTY_SYSV_ABI HttpsDisableOption(int id, uint32_t ssl_flags);
@@ -224,6 +225,8 @@ int KYTY_SYSV_ABI  NpRegisterStateCallbackA(NpStateCallbackA callback, void* use
 void KYTY_SYSV_ABI NpRegisterGamePresenceCallback(void* callback, void* userdata);
 int KYTY_SYSV_ABI  NpRegisterPlusEventCallback(void* callback, void* userdata);
 int KYTY_SYSV_ABI  NpRegisterPremiumEventCallback(void* callback, void* userdata);
+int KYTY_SYSV_ABI  NpUnregisterPremiumEventCallback();
+int KYTY_SYSV_ABI  NpNotifyPremiumFeature(const NpCheckPremiumParameter* param);
 int KYTY_SYSV_ABI  NpRegisterNpReachabilityStateCallback(void* callback, void* userdata);
 int KYTY_SYSV_ABI  NpGetNpId(int user_id, NpId* np_id);
 int KYTY_SYSV_ABI  NpGetOnlineId(int user_id, NpOnlineId* online_id);

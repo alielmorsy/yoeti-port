@@ -41,6 +41,10 @@ struct ResourceSpecialization {
 		uint32_t indirect_root = SamplerResource::NoIndirectSampler;
 		uint32_t indirect_mapping_offset = 0;
 		uint32_t indirect_search_iterations = 0;
+		// FORCE_UNNORMALIZED builds a VK_TRUE unnormalizedCoordinates sampler, which Vulkan forbids
+		// from any OpImageSample* that carries a LOD bias or texel offset (VUID-08611). Pin it so the
+		// emitter can drop the bias and fold the offset for those sites.
+		bool     force_unnormalized = false;
 		bool operator==(const Sampler&) const = default;
 	};
 

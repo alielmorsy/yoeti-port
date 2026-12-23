@@ -351,6 +351,7 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
+	m_scratch_idle = 0;
 	size = Common::AlignUp(size, 4);
 	auto& buffer = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0];
 	if (!buffer || buffer->Size() < size) {
@@ -362,6 +363,19 @@ TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer inpu
 		        vk::BufferUsageFlagBits::eTransferDst, size);
 	}
 	return {buffer->Handle(), 0, size};
+}
+
+uint64_t TileManager::EndFrame() {
+	constexpr uint32_t IdleFrames = 60;
+	uint64_t           bytes      = 0;
+	const bool         release    = ++m_scratch_idle >= IdleFrames && m_scheduler.Active();
+	for (auto& buffer: m_scratch) {
+		if (buffer && release) {
+			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
+		}
+		bytes += buffer ? buffer->Size() : 0;
+	}
+	return bytes;
 }
 
 TileManager::StorageBinding TileManager::BindStorage(Result buffer, uint64_t size) const {

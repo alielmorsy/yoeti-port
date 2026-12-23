@@ -71,9 +71,11 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
 // only evaluates the values, with every block reachable.
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
 // Runs the walker. flat receives the scalar reads of reachable blocks and reads, when non-null,
-// one DWORD range per guest load. False when a reachable read is unknown.
+// one DWORD range per guest load. False when a reachable read is unknown. gpu_words, when
+// non-null, lets DeferSrtWalkerLoad leave words to the GPU.
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads);
+             std::vector<std::pair<uint64_t, uint64_t>>* reads,
+             std::vector<std::pair<uint32_t, uint64_t>>* gpu_words = nullptr);
 // Results of the last walk; false when unknown.
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
@@ -82,6 +84,19 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// Records the running walker's load of address at rip for the GPU to copy, and returns true, if
+// nothing on the host uses its value. The load may then complete with any value.
+bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address);
+// Diagnostics: the shader of this thread's last walk, and why the host needs its load at rip.
+enum SrtLoadUse : uint32_t {
+	SrtLoadPointer    = 1u << 0u,
+	SrtLoadCondition  = 1u << 1u,
+	SrtLoadDescriptor = 1u << 2u,
+	SrtLoadSelector   = 1u << 3u,
+	SrtLoadComputed   = 1u << 4u, // Arithmetic into a flattened word.
+};
+uint64_t LastWalkedShader();
+uint32_t SrtWalkerLoadUses(uint64_t rip);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

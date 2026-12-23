@@ -66,7 +66,10 @@ public:
 
 	void            BufferInit();
 	void            BufferFlush();
+	void            BufferFlushFrame();
 	void            BufferWait();
+	[[nodiscard]] bool NeedsFlush() const noexcept { return m_needs_flush; }
+	void               ClearNeedsFlush() noexcept { m_needs_flush = false; }
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
 	HW::Shader&     GetShCtx() { return m_sh_ctx; }
@@ -140,12 +143,22 @@ private:
 	// read only when a later draw inherits it.
 	uint32_t m_num_instances      = 1;
 	uint64_t m_num_instances_addr = 0;
+	// Later draws whose count only the GPU knows. The last one with a nonzero count sets the
+	// instance count instead.
+	struct CountedDraws {
+		uint64_t records;
+		uint64_t count_addr;
+		uint32_t max_count;
+		uint32_t stride;
+	};
+	std::vector<CountedDraws> m_counted_draws;
 
 	const int      m_interrupt_event_id;
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+	bool           m_needs_flush                 = false;
 };
 
 } // namespace Libs::Graphics

@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -10,18 +11,32 @@
 
 namespace Libs::Graphics {
 
-RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
+RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store,
+                             bool run_warmup)
     : m_graphics(graphics), m_render_executor(*this), m_command_scheduler(*this, graphics),
       m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()), m_sampler_cache(graphics),
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
       m_resolve_cache(*this), m_texture_cache(graphics, m_command_scheduler, m_page_manager,
 	                                          m_buffer_cache, m_resolve_cache),
-      m_image_heap(*this, m_page_manager), m_pipeline_cache(graphics, &m_image_heap, shader_store),
+      m_image_heap(*this, m_page_manager),
+      m_pipeline_cache(graphics, &m_image_heap, shader_store, run_warmup),
       m_occlusion_queries(graphics, m_command_scheduler) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+}
+
+void RenderContext::WarmUpShaders(std::stop_token stop) {
+	const auto log_heap = [this](const char* when) {
+		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
+		(void)m_graphics.GetHeapUsage(heaps);
+		std::fprintf(stderr, "[PERF_DIAG] heap 0 %s shader warm-up: %.1f MB, %.1f MB in blocks\n",
+		             when, heaps[0].usage / (1024.0 * 1024.0), heaps[0].blocks / (1024.0 * 1024.0));
+	};
+	log_heap("before");
+	m_pipeline_cache.RunWarmUp(stop);
+	log_heap("after");
 }
 
 RenderContext::~RenderContext() {
@@ -75,6 +90,13 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
+		const bool gpu_thread = GuestGpu::IsGpuThread();
+		if (gpu_thread) {
+			PerfDiag::RecordCpRead(fault_vaddr);
+		}
+		PerfDiag::ScopedWaitReasonIfUnknown scope(gpu_thread
+		                                              ? PerfDiag::WaitReason::CommandProcessorRead
+		                                              : PerfDiag::WaitReason::ReadbackGuestFault);
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
 	return true;
@@ -86,6 +108,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
+	PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::WriteBackWait);
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
@@ -165,6 +188,7 @@ void RenderContext::PrepareBda() {
 }
 
 void RenderContext::RunGarbageCollector() {
+	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
@@ -175,6 +199,35 @@ void RenderContext::RunGarbageCollector() {
 	m_buffer_cache.RunGarbageCollector();
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
+	}
+	double diag_sec = 0.0;
+	if (PerfDiag::TakePrintInterval(diag_sec)) {
+		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
+		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);
+		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
+		const uint32_t heap_count = m_graphics.GetHeapUsage(heaps);
+		for (uint32_t i = 0; i < heap_count; ++i) {
+			std::fprintf(stderr,
+			             "  VULKAN_HEAP[%u]%s: %.1f / %.1f MB (%u allocs, %.1f MB in %.1f MB of "
+			             "blocks)\n",
+			             i, heaps[i].device_local ? " (device)" : " (host)  ",
+			             heaps[i].usage / (1024.0 * 1024.0), heaps[i].budget / (1024.0 * 1024.0),
+			             heaps[i].allocations, heaps[i].allocated / (1024.0 * 1024.0),
+			             heaps[i].blocks / (1024.0 * 1024.0));
+		}
+		// Textures in host memory the CPU cannot map still count, and mostly live, in heap 0.
+		const auto   hidden = m_graphics.GetHiddenHostBlocks();
+		const double driver = static_cast<double>(heaps[0].usage) -
+		                      static_cast<double>(heaps[0].blocks) - static_cast<double>(hidden);
+		std::fprintf(stderr,
+		             "  HEAP0 split: device blocks %.1f MB + host-placed images %.1f MB + driver "
+		             "and swapchain %.1f MB\n",
+		             heaps[0].blocks / (1024.0 * 1024.0), hidden / (1024.0 * 1024.0),
+		             driver / (1024.0 * 1024.0));
+		m_texture_cache.DumpDiagStats(stderr);
+		m_buffer_cache.DumpDiagStats(stderr);
+		m_image_heap.DumpDiagStats(stderr);
+		std::fflush(stderr);
 	}
 }
 

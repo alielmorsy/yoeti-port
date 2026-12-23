@@ -22,6 +22,7 @@
 #include <mutex>
 #include <queue>
 #include <span>
+#include <stop_token>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -32,6 +33,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+class ShaderCompilePool;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -116,7 +118,8 @@ static_assert(std::has_unique_object_representations_v<GraphicsPipelineKey>);
 // A compiled stage with what pipeline creation needs from it besides the key.
 struct ShaderModule {
 	uint64_t                                     id     = 0;
-	vk::ShaderModule                             module = nullptr;
+	// Null once a compute module's only pipeline exists.
+	mutable vk::ShaderModule                     module = nullptr;
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	std::vector<uint32_t>                        function_code;
@@ -181,9 +184,11 @@ class PipelineCache {
 public:
 	// Without a shader store path nothing is kept across runs.
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
-	              const std::filesystem::path& shader_store = {});
+	              const std::filesystem::path& shader_store = {}, bool run_warmup = true);
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
+	// Loads cached shaders and compiles pipelines from the configured shader store.
+	void RunWarmUp(std::stop_token stop = {});
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
 	void Save();
@@ -207,6 +212,8 @@ public:
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	// A compute module has one pipeline, so it is not needed after that pipeline exists.
+	void ReleaseComputeModule(const ShaderModule& module);
 
 private:
 	friend struct PipelineCacheTestAccess;
@@ -254,6 +261,7 @@ private:
 	ProgramKey                             m_lookup_key;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
+	std::filesystem::path         m_shader_store_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
@@ -261,6 +269,8 @@ private:
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Optional worker pool for KYTY_ASYNC_SHADERS=1 (null when disabled).
+	std::unique_ptr<ShaderCompilePool> m_compile_pool;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -275,7 +285,7 @@ private:
 	void WriteDriverCache() const;
 
 	// pipelineSerialization.cpp
-	void WarmUp(const std::filesystem::path& path);
+	void WarmUp(const std::filesystem::path& path, std::stop_token stop = {});
 	bool LoadRecord(std::span<const uint8_t>& records);
 	void StoreModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv);

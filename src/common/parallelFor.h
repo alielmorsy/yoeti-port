@@ -4,14 +4,23 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
 namespace Common {
 
-// Half the hardware threads, at least one.
+// Hardware threads minus one (minimum 1), with optional KYTY_SHADER_THREADS override.
 inline size_t ParallelThreads() {
-	return std::max(1u, std::thread::hardware_concurrency() / 2);
+	const size_t hw = std::thread::hardware_concurrency();
+	const size_t default_threads = hw > 1 ? hw - 1 : 1;
+	if (const char* env = std::getenv("KYTY_SHADER_THREADS"); env != nullptr && env[0] != '\0') {
+		const long parsed = std::strtol(env, nullptr, 10);
+		if (parsed > 0) {
+			return static_cast<size_t>(parsed);
+		}
+	}
+	return default_threads;
 }
 
 // Calls job(i) for every i below count on up to ParallelThreads() threads, the caller included.

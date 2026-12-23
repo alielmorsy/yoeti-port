@@ -131,12 +131,27 @@ int KYTY_SYSV_ABI AudioInHqOpen(int user_id, int type, int index, uint32_t len,
 int KYTY_SYSV_ABI AudioInClose(int handle);
 int KYTY_SYSV_ABI AudioInInput(int handle, void* dest);
 int KYTY_SYSV_ABI AudioInGetSilentState(int handle);
+int KYTY_SYSV_ABI AudioInIsPadEmbeddedMic(int handle);
 
 } // namespace AudioIn
 
 namespace VoiceQoS {
 
 int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type);
+int KYTY_SYSV_ABI VoiceQoSEnd();
+int KYTY_SYSV_ABI VoiceQoSCreateLocalEndpoint(int32_t* local_id, int32_t user_id,
+                                              int32_t device_in_id, int32_t device_out_id);
+int KYTY_SYSV_ABI VoiceQoSDeleteLocalEndpoint(int32_t local_id);
+int KYTY_SYSV_ABI VoiceQoSCreateRemoteEndpoint(int32_t* remote_id);
+int KYTY_SYSV_ABI VoiceQoSDeleteRemoteEndpoint(int32_t remote_id);
+int KYTY_SYSV_ABI VoiceQoSConnect(int32_t* connection_id, int32_t local_id, int32_t remote_id);
+int KYTY_SYSV_ABI VoiceQoSDisconnect(int32_t connection_id);
+int KYTY_SYSV_ABI VoiceQoSSetLocalEndpointAttribute(int32_t local_id, int32_t attribute_id,
+                                                    const void* value, int32_t size);
+int KYTY_SYSV_ABI VoiceQoSSetRemoteEndpointAttribute(int32_t remote_id, int32_t attribute_id,
+                                                     const void* value, int32_t size);
+int KYTY_SYSV_ABI VoiceQoSReadPacket(int32_t connection_id, void* data, uint32_t* size);
+int KYTY_SYSV_ABI VoiceQoSWritePacket(int32_t connection_id, const void* data, uint32_t* size);
 
 } // namespace VoiceQoS
 

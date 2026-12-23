@@ -252,6 +252,44 @@ std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
 bool                                 g_splash_logo_first = false;
 
+constexpr int64_t SHADER_COMPILE_HUD_HOLD_MS = 2500;
+constexpr int64_t SHADER_COMPILE_HUD_FADE_MS = 500;
+
+struct ShaderWarmUpState {
+	std::atomic<bool>     active {false};
+	std::atomic<uint8_t>  phase {static_cast<uint8_t>(ShaderWarmUpPhase::Idle)};
+	std::atomic<uint32_t> loaded_programs {0};
+	std::atomic<uint32_t> loaded_modules {0};
+	std::atomic<uint32_t> done_pipelines {0};
+	std::atomic<uint32_t> total_pipelines {0};
+	std::atomic<uint32_t> threads {0};
+	std::atomic<int64_t>  start_steady_ms {0};
+	std::atomic<uint64_t> file_bytes {0};
+};
+
+struct ShaderCompileHudState {
+	std::atomic<uint64_t> compiled_count {0};
+	std::atomic<uint32_t> active_compiles {0};
+	std::atomic<uint32_t> last_pipeline_ms {0};
+	std::atomic<int64_t>  last_compile_steady_ms {0};
+	std::atomic<uint64_t> current_shader_id {0};
+	std::atomic<bool>     upscaler {false};
+};
+
+ShaderWarmUpState     g_shader_warmup;
+ShaderCompileHudState g_shader_compile_hud;
+
+int64_t SteadyNowMs() noexcept {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+	    .count();
+}
+
+bool IsShaderCompileHudVisible(const ShaderCompileHudSnapshot& hud, int64_t now_ms) noexcept {
+	return hud.active_compiles > 0 ||
+	       (hud.last_compile_steady_ms > 0 &&
+	        (now_ms - hud.last_compile_steady_ms) < SHADER_COMPILE_HUD_HOLD_MS);
+}
+
 std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width) {
 	std::vector<std::string_view> lines;
 	auto* const                  font = ImGui::GetFont();
@@ -628,10 +666,118 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
+	if (result >= 0) {
+		// Non-negative results (including VK_SUBOPTIMAL_KHR) are success or recoverable.
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("SystemOverlay Vulkan error: {} ({})\n",
+	                                      vk::to_string(static_cast<vk::Result>(result)),
+	                                      static_cast<int>(result)));
+	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+		return;
+	}
 	EXIT_IF(result != VK_SUCCESS);
 }
 
 } // namespace
+
+void SetShaderWarmUpActive(bool active, uint32_t threads) noexcept {
+	if (active) {
+		g_shader_warmup.threads.store(threads, std::memory_order_relaxed);
+		const bool was_active = g_shader_warmup.active.exchange(true, std::memory_order_acq_rel);
+		if (!was_active) {
+			g_shader_warmup.phase.store(static_cast<uint8_t>(ShaderWarmUpPhase::ReadingCache),
+			                            std::memory_order_relaxed);
+			g_shader_warmup.loaded_programs.store(0, std::memory_order_relaxed);
+			g_shader_warmup.loaded_modules.store(0, std::memory_order_relaxed);
+			g_shader_warmup.done_pipelines.store(0, std::memory_order_relaxed);
+			g_shader_warmup.total_pipelines.store(0, std::memory_order_relaxed);
+			g_shader_warmup.file_bytes.store(0, std::memory_order_relaxed);
+			g_shader_warmup.start_steady_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+		}
+	} else {
+		g_shader_warmup.active.store(false, std::memory_order_release);
+		g_shader_warmup.phase.store(static_cast<uint8_t>(ShaderWarmUpPhase::Idle),
+		                            std::memory_order_relaxed);
+	}
+}
+
+void SetShaderWarmUpPhase(ShaderWarmUpPhase phase) noexcept {
+	g_shader_warmup.phase.store(static_cast<uint8_t>(phase), std::memory_order_relaxed);
+}
+
+void SetShaderWarmUpFileBytes(uint64_t file_bytes) noexcept {
+	g_shader_warmup.file_bytes.store(file_bytes, std::memory_order_relaxed);
+}
+
+void SetShaderWarmUpLoadedCounts(uint32_t programs, uint32_t modules) noexcept {
+	g_shader_warmup.loaded_programs.store(programs, std::memory_order_relaxed);
+	g_shader_warmup.loaded_modules.store(modules, std::memory_order_relaxed);
+}
+
+void SetShaderWarmUpPipelineCounts(uint32_t done, uint32_t total) noexcept {
+	g_shader_warmup.done_pipelines.store(done, std::memory_order_relaxed);
+	g_shader_warmup.total_pipelines.store(total, std::memory_order_relaxed);
+}
+
+void IncrementShaderWarmUpPipelinesDone() noexcept {
+	g_shader_warmup.done_pipelines.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool IsShaderWarmUpActive() noexcept {
+	return g_shader_warmup.active.load(std::memory_order_acquire);
+}
+
+ShaderWarmUpSnapshot GetShaderWarmUpSnapshot() noexcept {
+	ShaderWarmUpSnapshot snapshot;
+	snapshot.active = g_shader_warmup.active.load(std::memory_order_acquire);
+	snapshot.phase =
+	    static_cast<ShaderWarmUpPhase>(g_shader_warmup.phase.load(std::memory_order_relaxed));
+	snapshot.loaded_programs = g_shader_warmup.loaded_programs.load(std::memory_order_relaxed);
+	snapshot.loaded_modules  = g_shader_warmup.loaded_modules.load(std::memory_order_relaxed);
+	snapshot.done_pipelines  = g_shader_warmup.done_pipelines.load(std::memory_order_relaxed);
+	snapshot.total_pipelines = g_shader_warmup.total_pipelines.load(std::memory_order_relaxed);
+	snapshot.threads         = g_shader_warmup.threads.load(std::memory_order_relaxed);
+	snapshot.file_bytes      = g_shader_warmup.file_bytes.load(std::memory_order_relaxed);
+	const auto start_ms      = g_shader_warmup.start_steady_ms.load(std::memory_order_relaxed);
+	const auto now_ms        = SteadyNowMs();
+	snapshot.elapsed_ms      = start_ms > 0 && now_ms > start_ms
+	                               ? static_cast<uint64_t>(now_ms - start_ms)
+	                               : 0u;
+	return snapshot;
+}
+
+void BeginLiveShaderCompile(uint64_t shader_id, bool upscaler) noexcept {
+	g_shader_compile_hud.current_shader_id.store(shader_id, std::memory_order_relaxed);
+	g_shader_compile_hud.upscaler.store(upscaler, std::memory_order_relaxed);
+	g_shader_compile_hud.active_compiles.fetch_add(1, std::memory_order_relaxed);
+}
+
+void EndLiveShaderCompile(uint32_t duration_ms, bool count_as_compiled) noexcept {
+	const auto prev =
+	    g_shader_compile_hud.active_compiles.fetch_sub(1, std::memory_order_relaxed);
+	if (prev == 0) {
+		g_shader_compile_hud.active_compiles.store(0, std::memory_order_relaxed);
+	}
+	g_shader_compile_hud.last_pipeline_ms.store(duration_ms, std::memory_order_relaxed);
+	g_shader_compile_hud.last_compile_steady_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+	if (count_as_compiled) {
+		g_shader_compile_hud.compiled_count.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+ShaderCompileHudSnapshot GetShaderCompileHudSnapshot() noexcept {
+	return {
+	    .compiled_count  = g_shader_compile_hud.compiled_count.load(std::memory_order_relaxed),
+	    .active_compiles = g_shader_compile_hud.active_compiles.load(std::memory_order_relaxed),
+	    .last_pipeline_ms =
+	        g_shader_compile_hud.last_pipeline_ms.load(std::memory_order_relaxed),
+	    .last_compile_steady_ms =
+	        g_shader_compile_hud.last_compile_steady_ms.load(std::memory_order_relaxed),
+	    .current_shader_id = g_shader_compile_hud.current_shader_id.load(std::memory_order_relaxed),
+	    .upscaler          = g_shader_compile_hud.upscaler.load(std::memory_order_relaxed),
+	};
+}
 
 void InitializeSplashScreen(const std::filesystem::path& sce_sys) {
 	const auto language = Config::GetConsoleLanguage();
@@ -704,16 +850,25 @@ void ShutdownSystemOverlayInput() {
 }
 
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
-	const auto core   = CoreIme::GetVisualState();
-	const auto dialog = DialogIme::GetVisualState();
-	const auto system = SystemDialog::GetVisualState();
-	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
-	const bool splash        = g_splash_active.load(std::memory_order_acquire);
-	const auto cursor        = GetHostInputTouchPadVisualState();
+	const auto core               = CoreIme::GetVisualState();
+	const auto dialog             = DialogIme::GetVisualState();
+	const auto system             = SystemDialog::GetVisualState();
+	const bool trophy_active      = g_trophy_notification_active.load(std::memory_order_acquire);
+	const bool splash             = g_splash_active.load(std::memory_order_acquire);
+	const auto cursor             = GetHostInputTouchPadVisualState();
+	const auto warmup             = GetShaderWarmUpSnapshot();
+	const auto compile_hud        = GetShaderCompileHudSnapshot();
+	const bool compile_hud_active =
+	    !warmup.active && IsShaderCompileHudVisible(compile_hud, SteadyNowMs());
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled,
+	            cursor.enabled || warmup.active || compile_hud_active,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+	            (warmup.active ? 4u + warmup.done_pipelines + warmup.loaded_modules : 0u) +
+	            (compile_hud_active
+	                 ? 8u + static_cast<uint64_t>(compile_hud.active_compiles) +
+	                       compile_hud.compiled_count
+	                 : 0u) +
 	            PerformanceOverlayRevision()};
 }
 
@@ -1831,13 +1986,194 @@ struct SystemOverlay::Impl {
 		draw->PopClipRect();
 	}
 
+	void DrawShaderWarmUp(vk::Extent2D frame_extent, const ShaderWarmUpSnapshot& state) {
+		static const std::string game_label = [] {
+			char title[128]   = {};
+			char title_id[32] = {};
+			const bool has_title =
+			    Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));
+			const bool has_title_id =
+			    Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
+			if (has_title && has_title_id) {
+				return fmt::format("{}  ·  {}", title, title_id);
+			}
+			if (has_title) {
+				return std::string(title);
+			}
+			if (has_title_id) {
+				return std::string(title_id);
+			}
+			return std::string {};
+		}();
+
+		const ImVec2 display(static_cast<float>(frame_extent.width),
+		                     static_cast<float>(frame_extent.height));
+		const float  scale = std::clamp(std::min(display.x / 1280.0f, display.y / 720.0f),
+		                                0.65f, 1.4f);
+		const int    backdrop_alpha = g_splash_active.load(std::memory_order_acquire) ? 160 : 225;
+		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
+		                                              IM_COL32(10, 12, 18, backdrop_alpha));
+
+		const float card_width = std::clamp(560.0f * scale, 280.0f,
+		                                    std::max(280.0f, display.x - 48.0f));
+		ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always,
+		                        {0.5f, 0.5f});
+		ImGui::SetNextWindowSize({card_width, 0.0f}, ImGuiCond_Always);
+		ImGui::SetNextWindowBgAlpha(0.90f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * scale);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {26.0f * scale, 22.0f * scale});
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 10.0f * scale});
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
+		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 36));
+		ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(78, 162, 255, 255));
+		ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(34, 38, 48, 255));
+		ImGui::PushFont(nullptr, 18.0f * scale);
+
+		constexpr ImGuiWindowFlags flags =
+		    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+		    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+		    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize;
+		if (ImGui::Begin("##kyty_shader_warmup", nullptr, flags)) {
+			ImGui::PushFont(nullptr, 24.0f * scale);
+			ImGui::TextUnformatted("Preparing Shader Cache");
+			ImGui::PopFont();
+			if (!game_label.empty()) {
+				ImGui::TextDisabled("%s", game_label.c_str());
+			}
+			ImGui::Separator();
+
+			std::string phase_text;
+			float       fraction = 0.0f;
+			std::string bar_text;
+			switch (state.phase) {
+				case ShaderWarmUpPhase::ReadingCache:
+					if (state.file_bytes > 0) {
+						phase_text = fmt::format(
+						    "Loading cache file ({:.1f} MB)...",
+						    static_cast<double>(state.file_bytes) / 1'000'000.0);
+					} else {
+						phase_text = "Loading cache file...";
+					}
+					bar_text = "Reading...";
+					break;
+				case ShaderWarmUpPhase::LoadingModules:
+					phase_text = fmt::format("Reading shaders ({} programs, {} records)...",
+					                         state.loaded_programs, state.loaded_modules);
+					bar_text   = "Decoding...";
+					break;
+				case ShaderWarmUpPhase::CompilingPipelines:
+					phase_text = fmt::format("Compiling pipelines ({} / {})...",
+					                         state.done_pipelines, state.total_pipelines);
+					if (state.total_pipelines > 0) {
+						fraction = std::clamp(static_cast<float>(state.done_pipelines) /
+						                          static_cast<float>(state.total_pipelines),
+						                      0.0f, 1.0f);
+						bar_text = fmt::format("{:.0f}%", fraction * 100.0f);
+					} else {
+						fraction = 1.0f;
+						bar_text = "100%";
+					}
+					break;
+				case ShaderWarmUpPhase::SavingCache:
+					phase_text = "Saving driver pipeline cache...";
+					fraction   = 1.0f;
+					bar_text   = "100%";
+					break;
+				case ShaderWarmUpPhase::Idle:
+				default:
+					phase_text = "Initializing shader cache...";
+					bar_text   = "...";
+					break;
+			}
+			ImGui::TextUnformatted(phase_text.c_str());
+			ImGui::ProgressBar(fraction, {-1.0f, 20.0f * scale}, bar_text.c_str());
+
+			const double elapsed_s = static_cast<double>(state.elapsed_ms) / 1000.0;
+			std::string  elapsed_text;
+			if (elapsed_s >= 60.0) {
+				const auto mins = static_cast<uint64_t>(state.elapsed_ms / 60000);
+				const auto secs = static_cast<uint64_t>((state.elapsed_ms % 60000) / 1000);
+				elapsed_text    = fmt::format("Elapsed {}:{:02}", mins, secs);
+			} else {
+				elapsed_text = fmt::format("Elapsed {:.1f}s", elapsed_s);
+			}
+			const auto threads_text = fmt::format("{} threads", state.threads);
+			ImGui::TextDisabled("%s", threads_text.c_str());
+			const float elapsed_width = ImGui::CalcTextSize(elapsed_text.c_str()).x;
+			ImGui::SameLine(std::max(0.0f, ImGui::GetWindowWidth() - elapsed_width - 26.0f * scale));
+			ImGui::TextDisabled("%s", elapsed_text.c_str());
+		}
+		ImGui::End();
+
+		ImGui::PopFont();
+		ImGui::PopStyleColor(3);
+		ImGui::PopStyleVar(4);
+	}
+
+	void DrawShaderCompileHud(const ShaderCompileHudSnapshot& hud, vk::Extent2D frame_extent,
+	                          int64_t now_ms) {
+		float alpha = 1.0f;
+		if (hud.active_compiles == 0) {
+			const int64_t age_ms = now_ms - hud.last_compile_steady_ms;
+			if (age_ms >= SHADER_COMPILE_HUD_HOLD_MS) {
+				return;
+			}
+			const int64_t fade_start = SHADER_COMPILE_HUD_HOLD_MS - SHADER_COMPILE_HUD_FADE_MS;
+			if (age_ms > fade_start) {
+				alpha = 1.0f - static_cast<float>(age_ms - fade_start) /
+				                   static_cast<float>(SHADER_COMPILE_HUD_FADE_MS);
+			}
+		}
+
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.75f, 1.35f);
+		ImGui::SetNextWindowPos({16.0f * scale,
+		                         static_cast<float>(frame_extent.height) - 16.0f * scale},
+		                        ImGuiCond_Always, {0.0f, 1.0f});
+		ImGui::SetNextWindowBgAlpha(0.78f * alpha);
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 7.0f * scale});
+		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 32));
+		ImGui::PushFont(nullptr, 15.0f * scale);
+		constexpr ImGuiWindowFlags flags =
+		    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+		    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+		    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
+		    ImGuiWindowFlags_AlwaysAutoResize;
+		if (ImGui::Begin("##kyty_shader_compile_hud", nullptr, flags)) {
+			const auto detail = hud.upscaler ? std::string(" | compiling upscaler shaders")
+			                    : hud.current_shader_id != 0
+			                        ? fmt::format(" | compiling 0x{:016x}", hud.current_shader_id)
+			                        : std::string();
+			const auto text = hud.active_compiles > 0
+			                      ? fmt::format("Compiling shaders... {} cached | {} active | last {}ms{}",
+			                                    hud.compiled_count, hud.active_compiles,
+			                                    hud.last_pipeline_ms, detail)
+			                      : fmt::format("Compiled shaders: {} cached | last {}ms",
+			                                    hud.compiled_count, hud.last_pipeline_ms);
+			ImGui::TextColored({0.55f, 0.80f, 1.0f, 1.0f}, "%s", text.c_str());
+		}
+		ImGui::End();
+		ImGui::PopFont();
+		ImGui::PopStyleColor(1);
+		ImGui::PopStyleVar(3);
+	}
+
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
-		const auto now = Clock::now();
+		const auto      now         = Clock::now();
+		const int64_t   now_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+		const auto warmup           = GetShaderWarmUpSnapshot();
+		const auto compile_hud      = GetShaderCompileHudSnapshot();
+		const bool show_compile_hud = !warmup.active && IsShaderCompileHudVisible(compile_hud, now_ms);
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    !warmup.active && !show_compile_hud) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1868,6 +2204,11 @@ struct SystemOverlay::Impl {
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
+		if (warmup.active) {
+			DrawShaderWarmUp(frame_extent, warmup);
+		} else if (show_compile_hud) {
+			DrawShaderCompileHud(compile_hud, frame_extent, now_ms);
+		}
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {

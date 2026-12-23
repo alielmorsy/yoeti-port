@@ -1026,18 +1026,59 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 	return ConstructU32Composite(state, components, values);
 }
 
+uint32_t PackFormattedD16Static(EmitterState& state, uint32_t value, uint32_t count,
+                                  uint32_t components, Format::ComponentType type) {
+	const bool integer = type == Format::ComponentType::Uint || type == Format::ComponentType::Sint;
+	const auto scalar  = [&](uint32_t component) {
+		if (component >= count) return integer ? ConstantU32(state, 0u) : ConstantF32(state, 0);
+		auto result = value;
+		if (count != 1u) {
+			result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), result, value,
+			                          component);
+		}
+		if (type == Format::ComponentType::Uint) {
+			return EmitUMin32(state, result, ConstantU32(state, 0xffffu));
+		}
+		if (type == Format::ComponentType::Sint) {
+			const auto lower = EmitSMax32(state, result, ConstantU32(state, 0xffff8000u));
+			return EmitSMin32(state, lower, ConstantU32(state, 0x7fffu));
+		}
+		return EmitBitCastF32U32(state, result);
+	};
+	std::array<uint32_t, 4> packed {};
+	for (uint32_t word = 0; word < components; word++) {
+		const auto low  = scalar(word * 2u);
+		const auto high = scalar(word * 2u + 1u);
+		if (integer) {
+			packed[word] = Binary(
+			    state, spv::OpBitwiseOr, TypeU32(state),
+			    Binary(state, spv::OpBitwiseAnd, TypeU32(state), low, ConstantU32(state, 0xffffu)),
+			    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), high, ConstantU32(state, 16u)));
+		} else {
+			const auto pair = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair,
+			                          low, high);
+			packed[word] = EmitPackHalf2x16(state, pair);
+		}
+	}
+	return ConstructU32Composite(state, components, packed);
+}
+
 uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
                            const IR::MemoryInfo& mem, uint32_t components) {
 	auto& state = ctx.state;
 	const auto info = Format::GetFormatInfo(BufferFormat(ctx, mem));
 	const auto zero = ConstantU32CompositeZero(state, components);
 	if (info.byte_size == 0u) return zero;
+	const auto count = mem.data_bits == 16u ? mem.component_count : components;
 	// MTBUF overrides the format and selects channels in order. An invalid V# is still unbound.
 	const auto valid = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
 	                          ConstantU32(state, 0u));
 	const auto in_bounds = IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, info.byte_size), true);
-	return EmitValueOrDefaultIfCondition(state, AndCondition(state, valid, in_bounds),
-	                                    TypeU32Composite(state, components), zero, [&] {
+	const auto loaded = EmitValueOrDefaultIfCondition(
+	    state, AndCondition(state, valid, in_bounds), TypeU32Composite(state, count),
+	    ConstantU32CompositeZero(state, count), [&] {
 		const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                         ConstantU64(state, ~uint64_t {3}));
 		std::array<uint32_t, 4> words {};
@@ -1062,12 +1103,15 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 			return EmitBitFieldUExtract(state, load_word(component), ConstantU32(state, byte * 8u),
 			                            ConstantU32(state, bits));
 		};
-		return LoadFormattedComponents(ctx, mem, info, components, load_word, load_subword);
+		return LoadFormattedComponents(ctx, mem, info, count, load_word, load_subword);
 	});
+	if (mem.data_bits != 16u) return loaded;
+	return PackFormattedD16Static(state, loaded, count, components, info.type);
 }
 
 uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
-                               uint32_t components, bool coherent) {
+                               uint32_t components, uint32_t count, uint32_t data_bits,
+                               bool coherent) {
 	auto& state = ctx.state;
 	const auto geometry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU32Composite(state, 4), geometry,
@@ -1081,18 +1125,19 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 	const auto alignment = Unary(state, spv::OpUConvert, TypeU64(state), field(3));
 	const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 	                         Unary(state, spv::OpNot, TypeU64(state), alignment));
-	const auto count = field(1);
+	const auto format_components = field(1);
 	const auto spacing = field(2);
 	const auto in_bounds = AndCondition(
 	    state, Binary(state, spv::OpINotEqual, TypeBool(state), bytes, ConstantU32(state, 0)),
 	    IndirectBufferInBounds(state, buffer, 0u, bytes, true));
 	std::array<uint32_t, 4> values {};
-	for (uint32_t output = 0; output < components; ++output) {
+	for (uint32_t output = 0; output < count; ++output) {
 		const auto selector = EmitBitFieldUExtract(state, buffer.selectors,
 		    ConstantU32(state, output * 3u), ConstantU32(state, 3u));
 		const auto component = Binary(
 		    state, spv::OpUMod, TypeU32(state),
-		    Binary(state, spv::OpISub, TypeU32(state), selector, ConstantU32(state, 4)), count);
+		    Binary(state, spv::OpISub, TypeU32(state), selector, ConstantU32(state, 4)),
+		    format_components);
 		const auto address = Binary(
 		    state, spv::OpIAdd, TypeU64(state), base,
 		    Unary(state, spv::OpUConvert, TypeU64(state),
@@ -1118,7 +1163,55 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 		                          state.indirect_format_function, buffer.format, selector,
 		                          component, raw);
 	}
-	return ConstructU32Composite(state, components, values);
+	if (data_bits != 16u) return ConstructU32Composite(state, components, values);
+
+	constexpr auto format_count =
+	    static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
+	// 0 = float/normalized (packHalf2x16), 1 = unsigned int, 2 = signed int.
+	const auto numeric_kind = EmitIndexSwitch(
+	    state, buffer.format, format_count, TypeU32(state), [&](uint32_t format) {
+		    const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
+		    if (info.type == Format::ComponentType::Uint) return ConstantU32(state, 1u);
+		    if (info.type == Format::ComponentType::Sint) return ConstantU32(state, 2u);
+		    return ConstantU32(state, 0u);
+	    });
+	const auto is_uint = Binary(state, spv::OpIEqual, TypeBool(state), numeric_kind,
+	                            ConstantU32(state, 1u));
+	const auto is_sint = Binary(state, spv::OpIEqual, TypeBool(state), numeric_kind,
+	                            ConstantU32(state, 2u));
+	std::array<uint32_t, 4> packed {};
+	for (uint32_t word = 0; word < components; ++word) {
+		const auto low_u32  = values[word * 2u];
+		const auto high_u32 = word * 2u + 1u < count ? values[word * 2u + 1u] : ConstantU32(state, 0u);
+
+		const auto pair = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair,
+		                          EmitBitCastF32U32(state, low_u32),
+		                          EmitBitCastF32U32(state, high_u32));
+		const auto float_word = EmitPackHalf2x16(state, pair);
+
+		const auto u_low  = EmitUMin32(state, low_u32, ConstantU32(state, 0xffffu));
+		const auto u_high = EmitUMin32(state, high_u32, ConstantU32(state, 0xffffu));
+		const auto uint_word = Binary(
+		    state, spv::OpBitwiseOr, TypeU32(state),
+		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), u_low, ConstantU32(state, 0xffffu)),
+		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), u_high, ConstantU32(state, 16u)));
+
+		const auto s_low = EmitSMin32(
+		    state, EmitSMax32(state, low_u32, ConstantU32(state, 0xffff8000u)),
+		    ConstantU32(state, 0x7fffu));
+		const auto s_high = EmitSMin32(
+		    state, EmitSMax32(state, high_u32, ConstantU32(state, 0xffff8000u)),
+		    ConstantU32(state, 0x7fffu));
+		const auto sint_word = Binary(
+		    state, spv::OpBitwiseOr, TypeU32(state),
+		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), s_low, ConstantU32(state, 0xffffu)),
+		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), s_high, ConstantU32(state, 16u)));
+
+		packed[word] = Select(state, TypeU32(state), is_uint, uint_word,
+		                      Select(state, TypeU32(state), is_sint, sint_word, float_word));
+	}
+	return ConstructU32Composite(state, components, packed);
 }
 
 uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -1179,7 +1272,8 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 }
 
 std::array<uint32_t, 5> IndirectBufferLoadKey(const IR::MemoryInfo& mem, uint32_t components) {
-	return {mem.data_bits, components, uint32_t(mem.coherent), uint32_t(mem.formatted),
+	const auto count = (mem.data_bits == 16u && mem.formatted) ? mem.component_count : components;
+	return {mem.data_bits, components | (count << 8u), uint32_t(mem.coherent), uint32_t(mem.formatted),
 	        mem.typed ? uint32_t(Format::DecodeTBufferFormat(mem.data_format, mem.number_format)) : UINT32_MAX};
 }
 
@@ -1292,7 +1386,7 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 		                      "indirect_buffer_format_geometry");
 		state.builder.AddFunction(spv::OpFunction, result_type,
 		                          state.indirect_format_geometry_function,
-		                          spv::FunctionControlMaskNone, function_type);
+		                          spv::FunctionControlDontInlineMask, function_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, type, format);
 		EmitLabel(state, state.builder.AllocateId());
 		const auto result = EmitIndexSwitch(
@@ -1315,7 +1409,7 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 	const auto raw = state.builder.AllocateId();
 	state.builder.AddName(state.indirect_format_function, "convert_indirect_buffer_format");
 	state.builder.AddFunction(spv::OpFunction, type, state.indirect_format_function,
-	                          spv::FunctionControlMaskNone, function_type);
+	                          spv::FunctionControlDontInlineMask, function_type);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, format);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, selector);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, component);
@@ -1380,12 +1474,17 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			const auto result_type = TypeU32Composite(state, components);
 			const auto signature = state.builder.Type(
 			    spv::OpTypeFunction, result_type, type, type, type, type, type, type, type, type);
+			const auto count =
+			    (memory.data_bits == 16u && memory.formatted) ? memory.component_count : components;
 			const auto name = "load_indirect_buffer_" + std::to_string(memory.data_bits) + "x" +
 			                  std::to_string(components) + (memory.coherent ? "_coherent" : "") +
-			                  (memory.formatted ? "_formatted" : "");
+			                  (memory.formatted ? "_formatted" : "") +
+			                  (memory.data_bits == 16u && memory.formatted
+			                       ? "_c" + std::to_string(count)
+			                       : "");
 			state.builder.AddName(function, name.c_str());
 			state.builder.AddFunction(spv::OpFunction, result_type, function,
-			                          spv::FunctionControlMaskNone, signature);
+			                          spv::FunctionControlDontInlineMask, signature);
 			std::array<uint32_t, 8> args;
 			for (auto& arg: args) {
 				arg = state.builder.AllocateId();
@@ -1394,8 +1493,10 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			EmitLabel(state, state.builder.AllocateId());
 			const auto buffer = PrepareIndirectBuffer(state, args);
 			const auto result = memory.typed ? LoadIndirectTyped(ctx, buffer, memory, components)
-			    : memory.formatted ? LoadIndirectFormatted(ctx, buffer, components, memory.coherent)
-			    : LoadIndirectBuffer(ctx, buffer, memory.data_bits, components, memory.coherent);
+			    : memory.formatted
+			        ? LoadIndirectFormatted(ctx, buffer, components, count, memory.data_bits,
+			                                memory.coherent)
+			        : LoadIndirectBuffer(ctx, buffer, memory.data_bits, components, memory.coherent);
 			state.builder.AddFunction(spv::OpReturnValue, result);
 			state.builder.AddFunction(spv::OpFunctionEnd);
 		}
@@ -1413,7 +1514,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 	const auto entry_label     = state.builder.AllocateId();
 	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
 	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
-	                          spv::FunctionControlMaskNone, function_type);
+	                          spv::FunctionControlDontInlineMask, function_type);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
 	EmitLabel(state, entry_label);
 

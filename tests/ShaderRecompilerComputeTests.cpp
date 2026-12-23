@@ -41,6 +41,7 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -3347,10 +3348,10 @@ public:
     auto &resources = context;
     auto &cache = resources.GetBufferCache();
     constexpr std::array<std::pair<MemoryUsage, uint64_t>, 4> utilities{{
-        {MemoryUsage::Upload, 512ull << 20},
+        {MemoryUsage::Upload, 256ull << 20},
         {MemoryUsage::Stream, 64ull << 20},
         {MemoryUsage::Download, 64ull << 20},
-        {MemoryUsage::DeviceLocal, 128ull << 20},
+        {MemoryUsage::DeviceLocal, 16ull << 20},
     }};
     std::array<vk::Buffer, utilities.size()> handles{};
     for (size_t i = 0; i < utilities.size(); i++) {
@@ -5732,9 +5733,13 @@ public:
       cache.FillBuffer(base + ring_fault_second_offset,
                        sizeof(ring_fault_second_value), ring_fault_second_value,
                        false);
-      Require(name, "fault-ring wrapped batch",
-              resources.HandleFault(PageFaultAccess::Read,
-                                    base + ring_fault_first_offset),
+      // Only the GPU thread's own faults read back through the ring.
+      bool ring_fault_handled = false;
+      resources.GetGpu().SendCommandSync([&] {
+        ring_fault_handled = resources.HandleFault(PageFaultAccess::Read,
+                                                   base + ring_fault_first_offset);
+      });
+      Require(name, "fault-ring wrapped batch", ring_fault_handled,
               "fault readback could not wrap a live download-ring tick");
       // All four writes fall in the fault's window and share one wrapped batch.
       uint64_t expected_packing_offset = 4 * 64;
@@ -7572,9 +7577,395 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A flattened SRT word only the shader reads comes from the GPU's own write without a submit,
+  // while a pointer the host follows is still read back. Copies of host-known bytes over
+  // GPU-written ones need no readback either.
+  void CheckGpuSrtWords() {
+    constexpr const char *name = "GpuSrtWords";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t table = base + 0x1000, nested = base + 0x40000, output = base + 0x80000;
+    std::vector<u32> code{
+        EncodeSmem0(0x00, 20, 0), EncodeSmem1(0x10, 125),
+        EncodeSmem0(0x01, 22, 0), EncodeSmem1(0x20, 125),
+        EncodeSmem0(0x00, 24, 11), EncodeSmem1(0x8, 125),
+        EncodeVop2(0x1a, 20, InlineU32(3), 0),
+        EncodeVop1(0x01, 1, 20), EncodeVop1(0x01, 2, 24),
+        EncodeMubuf0(0x1d), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto write = [&](uint64_t address, u32 value) {
+        (void)cache.ObtainBuffer(address, 4, true);
+        cache.FillBuffer(address, 4, value, false);
+      };
+      const auto read = [&](uint64_t address) {
+        u32 value = 0;
+        cache.ReadMemory(address, sizeof(value));
+        LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+        return value;
+      };
+      *reinterpret_cast<u32 *>(nested + 8) = 77;
+      *reinterpret_cast<uint64_t *>(table + 0x20) = nested;
+      for (u32 sgpr = 0; sgpr < 16; ++sgpr) shaders.SetCsUserSgpr(sgpr, 0);
+      shaders.SetCsUserSgpr(0, static_cast<u32>(table));
+      shaders.SetCsUserSgpr(1, static_cast<u32>(table >> 32u));
+      ShaderBufferResource target{};
+      target.UpdateAddress48(output);
+      target.fields[2] = 32u * 8u;
+      target.fields[3] = DstSel(4, 5, 6, 7) |
+                         (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(12 + i, target.fields[i]);
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 32, .user_sgpr = 16});
+      const auto dispatch = [&] {
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+      };
+      dispatch(); // Builds the shader and its buffers.
+      Require(name, "host-written table", read(output) == 0 && read(output + 4) == 77,
+              "a table the host wrote was read wrong");
+      auto &words = PerfDiag::GetStats().gpu_srt_words;
+      for (u32 round = 0; round < 4; ++round) {
+        const auto before = words.load();
+        write(table + 0x10, 1000 + round);
+        const auto tick = scheduler.CurrentTick();
+        dispatch();
+        // The next write must not reach the dispatch before it.
+        write(table + 0x10, 5);
+        Require(name, "no readback",
+                scheduler.CurrentTick() == tick && words.load() == before + 1 &&
+                    cache.HasGpuDirtyBytes(table + 0x10, 4),
+                "a word only the shader reads was read back on the host");
+        Require(name, "GPU-written word",
+                read(output) == 1000 + round && read(output + 4) == 77,
+                "the shader read a stale or late flattened word");
+      }
+      // The host follows the nested pointer, so it must see the GPU's version.
+      *reinterpret_cast<u32 *>(nested + 0x108) = 88;
+      write(table + 0x20, static_cast<u32>(nested + 0x100));
+      write(table + 0x24, static_cast<u32>(nested >> 32u));
+      write(nested + 0x108, 99);
+      dispatch();
+      Require(name, "GPU-written pointer", read(output + 4) == 99,
+              "the host followed a stale pointer or the shader read a stale word behind it");
+
+      // A copy of host bytes replaces GPU-written ones in GPU order and stays host-readable.
+      constexpr uint64_t source = base + 0x50000, copied = table + 0x10;
+      *reinterpret_cast<u32 *>(source) = 4321;
+      write(source + 0x100, 1); // Beside the source, on its page.
+      write(copied + 0x40, 6);  // Beside the destination.
+      write(copied, 7);
+      const auto tick = scheduler.CurrentTick();
+      const auto before = words.load();
+      cache.CopyBuffer(copied, source, 4, false, false);
+      u32 value = 0;
+      LibKernel::Memory::TryReadBacking(copied, &value, sizeof(value));
+      Require(name, "known copy",
+              value == 4321 && !cache.HasGpuDirtyBytes(copied, 4) &&
+                  cache.HasGpuDirtyBytes(copied + 0x40, 4) && scheduler.CurrentTick() == tick,
+              "a copy of host-written bytes was left for a readback");
+      dispatch();
+      Require(name, "known copy use",
+              words.load() == before + 1 && // The nested word is still GPU-written.
+                  read(output) == 4321 && read(copied + 0x40) == 6,
+              "the shader or a readback lost a known copy");
+      // The last GPU-written byte of a page is replaced: the page must become readable again.
+      write(base + 0x60000, 8);
+      cache.CopyBuffer(base + 0x60000, source, 4, false, false);
+      Require(name, "released page",
+              *reinterpret_cast<const volatile u32 *>(base + 0x60000) == 4321 &&
+                  !cache.IsRegionGpuModified(base + 0x60000, 4),
+              "a page without GPU-written bytes stayed inaccessible");
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Dispatches share a barrier exactly while their accesses do not conflict, and anything recorded
+  // between them ends the group. Each dispatch adds one to the words it reads.
+  void CheckComputeOverlap() {
+    constexpr const char *name = "ComputeOverlap";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000, block = 0x8000;
+    // buffer_load_dword v1, s[8:11]; v1 += 1; buffer_store_dword v1, s[12:15]
+    std::vector<u32> code{EncodeVop2(0x1a, 20, InlineU32(2), 0),
+                          EncodeMubuf0(0x0c), EncodeMubuf1(1, 2, 20),
+                          EncodeVop2(0x25, 1, InlineU32(1), 1),
+                          EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      for (u32 sgpr = 0; sgpr < 16; ++sgpr) shaders.SetCsUserSgpr(sgpr, 0);
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 32, .user_sgpr = 16});
+      const auto dispatch = [&](u32 from, u32 to) {
+        for (const auto [sgpr, slot] : {std::pair{8u, from}, std::pair{12u, to}}) {
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(base + slot * block);
+          buffer.fields[2] = 256u * 32u * 4u;
+          buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
+                             3u << 28u; // Raw byte bounds.
+          for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(sgpr + i, buffer.fields[i]);
+        }
+        processor.DispatchDirect(256, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+      };
+      auto &overlaps = PerfDiag::GetStats().compute_overlaps;
+      const auto count = [&](auto &&work) {
+        const auto before = overlaps.load();
+        work();
+        return overlaps.load() - before;
+      };
+      const auto check = [&](u32 slot, u32 expected, const char *what) {
+        std::vector<u32> words(256u * 32u);
+        cache.ReadMemory(base + slot * block, words.size() * sizeof(u32));
+        LibKernel::Memory::TryReadBacking(base + slot * block, words.data(),
+                                          words.size() * sizeof(u32));
+        // The dispatch addresses lane bytes only, so every group rewrites the first 32 words.
+        Require(name, what, std::ranges::all_of(std::span(words).first(32), [&](u32 word) {
+                  return word == expected;
+                }), "a dispatch read its input before an earlier dispatch wrote it: found " +
+                        std::to_string(words[0]) + ", " + std::to_string(words[1]) +
+                        " instead of " + std::to_string(expected));
+      };
+      for (u32 slot = 1; slot < 16; ++slot) dispatch(0, slot); // Creates the buffers.
+      context.GetCommandScheduler().Finish();
+      Require(name, "independent", count([&] {
+                for (u32 slot = 1; slot < 8; ++slot) dispatch(0, slot);
+              }) >= 5, "dispatches writing separate buffers were serialized");
+      Require(name, "dependent", count([&] {
+                (void)processor;
+                dispatch(1, 2);
+                dispatch(2, 3);
+                dispatch(3, 4);
+                dispatch(4, 5);
+              }) == 0, "a dispatch did not wait for the one it reads from");
+      check(5, 5, "read after write");
+      Require(name, "anti-dependence", count([&] {
+                dispatch(5, 6);
+                dispatch(0, 5); // Writes what the last dispatch reads.
+                dispatch(1, 5); // Writes what the last dispatch wrote.
+              }) == 0, "a dispatch overwrote memory still in use");
+      check(6, 6, "write after read");
+      check(5, 2, "write after write");
+      // A copy between two independent dispatches ends the group in both directions.
+      Require(name, "copy", count([&] {
+                dispatch(6, 7);
+                cache.CopyBuffer(base + 8 * block, base + 7 * block, 256, false, false);
+                dispatch(8, 9);
+              }) == 0, "a copy joined a group of dispatches");
+      check(9, 8, "copy ordering");
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    context.GetCommandScheduler().GetGpuTimer().Print(stdout, 1.0, 1);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Readbacks return the last GPU write at every stage of its submission, and finished writes
+  // do not submit or drain the graphics queue.
+  void CheckTransferReadback() {
+    constexpr const char *name = "TransferReadback";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000;
+    EnsureRuntimeContext();
+    if (m_transfer_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped, no copy-only queue\n", name);
+      return;
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, size);
+    auto &cache = context.GetBufferCache();
+    auto &gpu = context.GetGpu();
+    const auto on_gpu = [&](auto &&work) { gpu.SendCommandSync([&] { work(); }); };
+    const auto write = [&](uint64_t offset, u32 value) {
+      (void)cache.ObtainBuffer(base + offset, 4, true);
+      cache.FillBuffer(base + offset, 4, value, false);
+    };
+    const auto read = [&](uint64_t offset) {
+      u32 value = 0;
+      LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value));
+      return value;
+    };
+
+    // Finished on the GPU, read from the GPU thread while newer commands are recorded.
+    on_gpu([&] {
+      (void)cache.FindBuffer(base, size);
+      write(0x100, 1);
+      cache.StampGpuWrites();
+      scheduler.Finish();
+      write(0x80000, 2);
+      const auto tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + 0x100, 4);
+      Require(name, "finished write", read(0x100) == 1 && scheduler.CurrentTick() == tick,
+              "a finished write was stale or submitted the graphics queue");
+      Require(name, "recorded write kept", cache.HasGpuDirtyBytes(base + 0x80000, 4),
+              "the readback published a write it did not copy");
+      cache.ReadMemory(base + 0x80000, 4);
+      Require(name, "recorded write", read(0x80000) == 2 && scheduler.CurrentTick() > tick,
+              "a write still being recorded was not submitted and read");
+
+      // A hot neighbour in the window stays behind.
+      write(0x1000, 3);
+      cache.StampGpuWrites();
+      scheduler.Finish();
+      write(0x5000, 4);
+      cache.StampGpuWrites();
+      const auto hot = scheduler.CurrentTick();
+      cache.ReadMemory(base + 0x1000, 4);
+      Require(name, "hot neighbour",
+              read(0x1000) == 3 && scheduler.CurrentTick() == hot &&
+                  cache.HasGpuDirtyBytes(base + 0x5000, 4),
+              "a write in the window's other pages delayed the readback");
+
+      // Submitted, perhaps unfinished; the copy waits for the write on the GPU.
+      for (u32 index = 0; index < 64; ++index) write(0x9000, 100 + index);
+      cache.StampGpuWrites();
+      scheduler.Flush();
+      cache.ReadMemory(base + 0x9000, 4);
+      Require(name, "submitted write", read(0x9000) == 163, "a submitted write was stale");
+    });
+
+    // Another thread, through the fault route, for submitted and recorded writes.
+    for (u32 round = 0; round < 32; ++round) {
+      on_gpu([&] {
+        write(0x20000, 1000 + round);
+        if (round & 1u) scheduler.Flush();
+      });
+      const auto value = *reinterpret_cast<const volatile u32 *>(base + 0x20000);
+      Require(name, "guest read fault", value == 1000 + round, "a guest read fault was stale");
+    }
+    // A guest write keeps the GPU's other bytes on its page.
+    on_gpu([&] { write(0x30000, 7); });
+    *reinterpret_cast<volatile u32 *>(base + 0x30004) = 8;
+    Require(name, "guest write fault",
+            read(0x30000) == 7 && read(0x30004) == 8 &&
+                !cache.IsRegionGpuModified(base + 0x30000, 8),
+            "a guest write fault lost GPU or CPU bytes");
+
+    // Guest threads read and write one page while the GPU keeps rewriting other bytes of it.
+    std::atomic<bool> stop{false};
+    std::array<std::atomic<u32>, 2> bad{};
+    std::vector<std::jthread> guests;
+    for (u32 thread = 0; thread < 2; ++thread) {
+      guests.emplace_back([&, thread] {
+        auto *gpu_word = reinterpret_cast<const volatile u32 *>(base + 0x40000);
+        auto *own_word = reinterpret_cast<volatile u32 *>(base + 0x40100 + thread * 0x100);
+        u32 last = 0;
+        for (u32 count = 1; !stop.load(); ++count) {
+          *own_word = count;
+          const auto value = *gpu_word;
+          if (value < last || *own_word != count) bad[thread]++;
+          last = value;
+        }
+      });
+    }
+    u32 submitted = 0;
+    for (u32 value = 1; value <= 600; ++value) {
+      on_gpu([&] {
+        write(0x40000, value);
+        if (value % 3 == 0) scheduler.Flush();
+        if (value % 7 == 0) (void)cache.ObtainBuffer(base + 0x40000, 0x1000, false);
+      });
+      submitted = value;
+    }
+    stop = true;
+    guests.clear();
+    Require(name, "concurrent guest access",
+            bad[0] == 0 && bad[1] == 0 &&
+                *reinterpret_cast<const volatile u32 *>(base + 0x40000) == submitted,
+            "a guest thread lost its own write or saw the GPU's bytes go back");
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.UnmapMemory(base, size);
+    context.ShutdownGpu();
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
-    constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20, page = 0x10000;
+    constexpr uint64_t size = 576ull << 20, ring_size = 256ull << 20, page = 0x10000;
     constexpr uint64_t base = 0x0000000250000000ull;
     constexpr std::array<uint64_t, 3> mapped_offsets{0, ring_size, size - page};
     EnsureRuntimeContext();
@@ -11224,6 +11615,8 @@ public:
                   texture_cache.GetImage(exact_image).IsGpuModified(),
               "image ownership discarded or conflicted with disjoint dirty "
               "Buffer bytes on the same tracker page");
+      texture_cache.DumpDiagStats(stdout);
+      PerfDiag::PrintWaitAndDownloadStats(stdout, 1.0);
       auto exact_buffer = resources.GetBufferCache().ObtainBuffer(
           base + exact_image_offset, sizeof(uint32_t), true);
       Require(name, "overlapping buffer ownership allocation",
@@ -22757,23 +23150,43 @@ public:
         }
         const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first,
                                ShaderIndirectOffsets offsets = {}) {
+         // The count comes from the CPU, then from the GPU below a larger maximum, then is zero.
+         for (const u32 mode : {0u, 1u, 2u}) {
           shaders.SetEsShaderBase(vertex_shader);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
-          const DrawIndirectArgs records{args_address + first * stride, 2, stride, offsets};
+          DrawIndirectArgs records{args_address + first * stride, 2, stride, offsets};
+          if (mode != 0) {
+            constexpr uint64_t count_address = vertices_address + 0x5000; // On its own page.
+            auto &buffers = context.GetBufferCache();
+            (void)buffers.ObtainBuffer(count_address, sizeof(u32), true);
+            buffers.FillBuffer(count_address, sizeof(u32), mode == 1 ? 2 : 0, false);
+            Require("GpuIndirectDraw", "GPU count", buffers.HasGpuDirtyBytes(count_address, 4),
+                    "the draw count was not left to the GPU");
+            records.count = records_per_kind - first % records_per_kind;
+            records.count_address = count_address;
+          }
           const bool drawn = indexed
               ? RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
                     {.index_count = 3, .index_addr = reinterpret_cast<const void *>(index_address),
                      .index_type_and_size = 1, .indirect = records})
               : RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
                                                    {.indirect = records});
+          if (mode != 0) {
+            // Host bytes replace the count, as unmapping GPU-written memory needs a GPU thread.
+            context.GetBufferCache().CopyBuffer(records.count_address, vertices_address,
+                                                sizeof(u32), false, false);
+          }
           const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
                                               {}, {extent, extent, 1});
           for (size_t component = 0; component < pixels.size(); component++) {
             Require("GpuIndirectDraw", step,
-                    drawn && pixels[component] == (component % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                    drawn && pixels[component] == (mode == 2            ? 0u
+                                                   : component % 4 == 3 ? 0x3f800000u
+                                                                        : 0x3e800000u),
                     "the draw did not take every record, offsets included, from the GPU");
           }
+         }
         };
         check("indexed embedded fetch", fetch_vs, true, 0);
         check("auto embedded fetch", fetch_vs, false, records_per_kind);
@@ -24947,12 +25360,16 @@ private:
     m_runtime_context.physical_device_memory_properties = m_memory_properties;
     m_runtime_context.queue_family = m_queue_family;
     m_runtime_context.queue = m_queue;
+    m_runtime_context.transfer_queue_family = m_transfer_queue_family;
+    m_runtime_context.transfer_queue = m_transfer_queue;
+    m_runtime_context.sparse_buffers_enabled = m_sparse_buffers;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
     m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
     m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
     m_runtime_context.conditional_rendering_enabled = true;
     m_runtime_context.sampler_filter_minmax_enabled = true;
+    m_runtime_context.draw_indirect_count_enabled = true;
     m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
@@ -25201,20 +25618,24 @@ private:
     }
 
     float priority = 1.0f;
-    vk::DeviceQueueCreateInfo queue_info{};
-    queue_info.sType = vk::StructureType::eDeviceQueueCreateInfo;
-    queue_info.queueFamilyIndex = m_queue_family;
-    queue_info.queueCount = 1;
-    queue_info.pQueuePriorities = &priority;
+    std::array<vk::DeviceQueueCreateInfo, 2> queue_info{};
+    m_transfer_queue_family = GraphicContext::FindTransferQueueFamily(m_physical_device);
+    const std::array families{m_queue_family, m_transfer_queue_family};
+    for (size_t index = 0; index < families.size(); ++index) {
+      queue_info[index].queueFamilyIndex = families[index];
+      queue_info[index].queueCount = 1;
+      queue_info[index].pQueuePriorities = &priority;
+    }
 
     vk::DeviceCreateInfo device_info{};
     device_info.sType = vk::StructureType::eDeviceCreateInfo;
-    device_info.queueCreateInfoCount = 1;
-    device_info.pQueueCreateInfos = &queue_info;
+    device_info.queueCreateInfoCount = m_transfer_queue_family == UINT32_MAX ? 1 : 2;
+    device_info.pQueueCreateInfos = queue_info.data();
     auto device_features11 = WindowContext::RequiredVulkan11Features();
     auto device_features12 = WindowContext::RequiredVulkan12Features();
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
+    device_features12.drawIndirectCount = true;
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
     workgroup_layout.workgroupMemoryExplicitLayout = true;
     device_features12.pNext = &device_features11;
@@ -25291,6 +25712,9 @@ private:
     device_features.shaderResourceMinLod = true;
     device_features.sampleRateShading = true;
     device_features.shaderInt64 = true;
+    m_sparse_buffers = GraphicContext::SupportsSparseBuffers(m_physical_device, m_queue_family);
+    device_features.sparseBinding = m_sparse_buffers;
+    device_features.sparseResidencyBuffer = m_sparse_buffers;
     device_features.shaderFloat64 = available_features.shaderFloat64;
     device_features.fillModeNonSolid = m_rasterization_supported;
     device_features.tessellationShader = m_rasterization_supported;
@@ -25331,6 +25755,9 @@ private:
               "vkCreateDevice");
     VULKAN_HPP_DEFAULT_DISPATCHER.init(m_device);
     m_device.getQueue(m_queue_family, 0, &m_queue);
+    if (m_transfer_queue_family != UINT32_MAX) {
+      m_device.getQueue(m_transfer_queue_family, 0, &m_transfer_queue);
+    }
 
     vk::CommandPoolCreateInfo pool_info{};
     pool_info.sType = vk::StructureType::eCommandPoolCreateInfo;
@@ -25646,6 +26073,9 @@ private:
   vk::Queue m_queue = nullptr;
   vk::CommandPool m_command_pool = nullptr;
   u32 m_queue_family = 0;
+  u32 m_transfer_queue_family = UINT32_MAX;
+  vk::Queue m_transfer_queue = nullptr;
+  bool m_sparse_buffers = false;
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
@@ -59605,6 +60035,9 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
+    vulkan.CheckTransferReadback();
+    vulkan.CheckGpuSrtWords();
+    vulkan.CheckComputeOverlap();
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     return 0;
   }

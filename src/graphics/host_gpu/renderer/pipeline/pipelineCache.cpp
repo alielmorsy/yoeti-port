@@ -10,11 +10,13 @@
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -27,13 +29,20 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <future>
 #include <limits>
+#include <mutex>
+#include <queue>
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -43,6 +52,85 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+
+// Cached once at first use (never per-draw).
+// KYTY_ASYNC_SHADERS=1 enables the compile thread pool (and implies progress reporting).
+// KYTY_SHADER_PROGRESS=1 enables only the throttled progress counter (keeps inline compile).
+bool AsyncShadersEnabled() noexcept {
+	static const bool enabled = []() {
+		const char* env = std::getenv("KYTY_ASYNC_SHADERS");
+		return env != nullptr && std::strcmp(env, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool ShaderProgressEnabled() noexcept {
+	static const bool enabled = []() {
+		if (AsyncShadersEnabled()) {
+			return true;
+		}
+		const char* env = std::getenv("KYTY_SHADER_PROGRESS");
+		return env != nullptr && std::strcmp(env, "1") == 0;
+	}();
+	return enabled;
+}
+
+uint32_t AsyncShaderPoolSize() noexcept {
+	const uint32_t hw = std::thread::hardware_concurrency();
+	const uint32_t default_threads = hw > 2u ? hw - 1u : 2u;
+	if (const char* env = std::getenv("KYTY_SHADER_THREADS"); env != nullptr && env[0] != '\0') {
+		const long parsed = std::strtol(env, nullptr, 10);
+		if (parsed > 0) {
+			return static_cast<uint32_t>(parsed);
+		}
+	}
+	return default_threads;
+}
+
+// Running counter only: PS5 shaders are compiled on-demand, so total count is unknown.
+struct ShaderProgress {
+	std::atomic<uint64_t> compiled {0};
+	std::atomic<uint32_t> in_flight {0};
+	std::atomic<uint32_t> queued {0};
+	std::atomic<uint32_t> last_ms {0};
+	std::atomic<int64_t>  last_log_ms {0};
+};
+
+ShaderProgress& GetShaderProgress() noexcept {
+	static ShaderProgress progress;
+	return progress;
+}
+
+void MaybeEmitShaderProgress(uint64_t compiled_now, bool force = false) {
+	if (!ShaderProgressEnabled()) {
+		return;
+	}
+	auto&      progress = GetShaderProgress();
+	const auto now_ms   = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	const auto prev_ms = progress.last_log_ms.load(std::memory_order_relaxed);
+	const bool by_time = (now_ms - prev_ms) >= 250;
+	const bool by_cnt  = (compiled_now & 15u) == 0u;
+	if (!force && !by_time && !by_cnt) {
+		return;
+	}
+	progress.last_log_ms.store(now_ms, std::memory_order_relaxed);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shaders: {} compiled, {} in-flight, {} queued (last {}ms)\n",
+	    compiled_now,
+	    progress.in_flight.load(std::memory_order_relaxed),
+	    progress.queued.load(std::memory_order_relaxed),
+	    progress.last_ms.load(std::memory_order_relaxed)));
+}
+
+struct CompiledModuleResult {
+	uint64_t                                 id = 0;
+	vk::ShaderModule                         module = nullptr;
+	ShaderRecompiler::IR::CompiledShaderInfo info;
+	std::vector<uint32_t>                    spirv;
+	uint32_t                                 compile_ms = 0;
+};
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -112,8 +200,35 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
+	PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
+	PerfDiag::g_reader = {ShaderRecompiler::IR::LastWalkedShader(), 0};
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
+}
+
+// The host itself reads the flattened words that hold global memory and TLAS addresses.
+void ReadHostSrtWords(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                      ShaderRecompiler::IR::ResourceSnapshot&         resources) {
+	auto& words = resources.gpu_srt_words;
+	if (words.empty()) {
+		return;
+	}
+	const auto read = [&](const std::array<uint32_t, 2>& slots) {
+		for (const auto slot: slots) {
+			const auto word = std::ranges::find(words, slot, &std::pair<uint32_t, uint64_t>::first);
+			if (word == words.end()) {
+				continue;
+			}
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::SrtWalkerFault);
+			EXIT_IF(!Libs::LibKernel::Memory::TryReadBufferBacking(
+			    word->second, &resources.flattened_srt[slot], sizeof(uint32_t)));
+			words.erase(word);
+		}
+	};
+	std::ranges::for_each(program.info.address_bases, read);
+	if (program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		read(program.info.ray_query_tlas);
+	}
 }
 
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {
@@ -163,6 +278,68 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 }
 
 } // namespace
+
+class ShaderCompilePool {
+public:
+	explicit ShaderCompilePool(uint32_t thread_count) {
+		m_workers.reserve(thread_count);
+		for (uint32_t i = 0; i < thread_count; ++i) {
+			m_workers.emplace_back([this](std::stop_token stop) {
+				while (true) {
+					Common::UniqueFunction<void> task;
+					{
+						std::unique_lock lock(m_mutex);
+						m_cv.wait(lock, stop, [this] { return !m_jobs.empty(); });
+						if (stop.stop_requested() && m_jobs.empty()) {
+							return;
+						}
+						task = std::move(m_jobs.front());
+						m_jobs.pop();
+					}
+					GetShaderProgress().queued.fetch_sub(1, std::memory_order_relaxed);
+					GetShaderProgress().in_flight.fetch_add(1, std::memory_order_relaxed);
+					task();
+					GetShaderProgress().in_flight.fetch_sub(1, std::memory_order_relaxed);
+				}
+			});
+		}
+	}
+
+	~ShaderCompilePool() {
+		for (auto& worker: m_workers) {
+			worker.request_stop();
+		}
+		m_cv.notify_all();
+		m_workers.clear();
+	}
+
+	template <typename Fn>
+	auto Submit(Fn&& fn) -> std::future<std::invoke_result_t<Fn>> {
+		using ReturnT = std::invoke_result_t<Fn>;
+		auto promise  = std::make_shared<std::promise<ReturnT>>();
+		auto future   = promise->get_future();
+		{
+			std::scoped_lock lock(m_mutex);
+			m_jobs.emplace([promise = std::move(promise),
+			                fn      = std::forward<Fn>(fn)]() mutable {
+				promise->set_value(fn());
+			});
+		}
+		GetShaderProgress().queued.fetch_add(1, std::memory_order_relaxed);
+		m_cv.notify_one();
+		return future;
+	}
+
+	[[nodiscard]] uint32_t ThreadCount() const noexcept {
+		return static_cast<uint32_t>(m_workers.size());
+	}
+
+private:
+	std::mutex                              m_mutex;
+	std::condition_variable_any             m_cv;
+	std::queue<Common::UniqueFunction<void>> m_jobs;
+	std::vector<std::jthread>               m_workers;
+};
 
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
@@ -237,40 +414,88 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
-	const auto profile = SpirvProfile(m_graphics);
-	options.profile    = &profile;
-	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-	                                               program.specialization, push_data);
-	auto info = std::move(result.program).TakeCompiledInfo();
+	const auto profile        = SpirvProfile(m_graphics);
+	options.profile           = &profile;
+	const auto function_code  = program.FunctionCode();
+	const auto specialization = program.specialization;
+	const auto stage_type     = key.stage;
+	const auto shader_hash    = key.hash;
+	const auto user_data_cnt  = key.user_data_count;
+	const auto& static_state  = key.static_state;
+	const auto device         = m_graphics.device;
+	const auto* stage_name    = ShaderRecompiler::StageName(stage_type);
 
-	// The same inputs give the same module id across runs.
-	const auto function_code = program.FunctionCode();
-	ShaderRecompiler::IR::Writer inputs;
-	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
-	                            info.bindings.push_data_start_dword, program.specialization);
-	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
-	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	auto run_compile = [profile, options, translated = std::move(translated), specialization,
+	                    push_data, stage_type, shader_hash, user_data_cnt, &static_state,
+	                    function_code, stage_name, device]() mutable -> CompiledModuleResult {
+		const auto t0 = std::chrono::steady_clock::now();
+		options.profile = &profile;
+		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
+		                                               specialization, push_data);
+		auto info   = std::move(result.program).TakeCompiledInfo();
 
-	const auto* stage = ShaderRecompiler::StageName(key.stage);
-	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
-	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+		// The same inputs give the same module id across runs.
+		ShaderRecompiler::IR::Writer inputs;
+		ShaderRecompiler::IR::IoAll(inputs, stage_type, shader_hash, user_data_cnt, static_state,
+		                            info.bindings.push_data_start_dword, specialization);
+		inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
+		const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+
+		DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, shader_hash, id));
+		ValidateShaderSpirv(stage_name, shader_hash, result.spirv, profile.maintenance8);
+		const auto vk_module = CompileSPV(result.spirv, device);
+		const auto elapsed_ms = static_cast<uint32_t>(
+		    std::chrono::duration_cast<std::chrono::milliseconds>(
+		        std::chrono::steady_clock::now() - t0)
+		        .count());
+		return {.id         = id,
+		        .module     = vk_module,
+		        .info       = std::move(info),
+		        .spirv      = std::move(result.spirv),
+		        .compile_ms = elapsed_ms};
+	};
+
+	CompiledModuleResult compiled;
+	BeginLiveShaderCompile(shader_hash);
+	if (m_compile_pool != nullptr) {
+		// SAFE mode: compile runs on the worker pool while the GPU thread waits for this module
+		// so no geometry is dropped and push_data/cache mutation stay single-threaded.
+		compiled = m_compile_pool->Submit(std::move(run_compile)).get();
+	} else {
+		if (ShaderProgressEnabled()) {
+			GetShaderProgress().in_flight.fetch_add(1, std::memory_order_relaxed);
+		}
+		compiled = run_compile();
+		if (ShaderProgressEnabled()) {
+			GetShaderProgress().in_flight.fetch_sub(1, std::memory_order_relaxed);
+		}
+	}
+	EndLiveShaderCompile(compiled.compile_ms, true);
+
 	auto& module = program.modules.emplace_back(ShaderModule {
-	    .id             = id,
-	    .module         = CompileSPV(result.spirv, m_graphics.device),
-	    .info           = std::move(info),
+	    .id             = compiled.id,
+	    .module         = compiled.module,
+	    .info           = std::move(compiled.info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
 	m_compiled[static_cast<size_t>(key.stage)]++;
-	// Guest geometry shaders are compiled through the host mesh stage.
-	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
-	            m_compiled[static_cast<size_t>(ShaderType::Vertex)],
-	            m_compiled[static_cast<size_t>(ShaderType::Pixel)],
-	            m_compiled[static_cast<size_t>(ShaderType::Compute)],
-	            m_compiled[static_cast<size_t>(ShaderType::Mesh)],
-	            m_compiled[static_cast<size_t>(ShaderType::Local)],
-	            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
-	            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+	if (ShaderProgressEnabled()) {
+		auto& progress = GetShaderProgress();
+		progress.last_ms.store(compiled.compile_ms, std::memory_order_relaxed);
+		const auto total = progress.compiled.fetch_add(1, std::memory_order_relaxed) + 1;
+		MaybeEmitShaderProgress(total);
+	} else {
+		// Guest geometry shaders are compiled through the host mesh stage.
+		std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
+		            m_compiled[static_cast<size_t>(ShaderType::Vertex)],
+		            m_compiled[static_cast<size_t>(ShaderType::Pixel)],
+		            m_compiled[static_cast<size_t>(ShaderType::Compute)],
+		            m_compiled[static_cast<size_t>(ShaderType::Mesh)],
+		            m_compiled[static_cast<size_t>(ShaderType::Local)],
+		            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
+		            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+	}
 	// The inputs of these come from the stage's static key.
 	if (key.stage == ShaderType::Pixel &&
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
@@ -280,7 +505,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
-		StoreModule(key, program, module, result.spirv);
+		StoreModule(key, program, module, compiled.spirv);
 	}
 	return module;
 }
@@ -323,6 +548,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
+		ReadHostSrtWords(module.info, entry->second.resources);
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
@@ -395,15 +621,31 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
-                             const std::filesystem::path&           shader_store)
-    : m_graphics(graphics), m_image_heap(image_heap),
+                             const std::filesystem::path&           shader_store,
+                             bool                                   run_warmup)
+    : m_graphics(graphics), m_image_heap(image_heap), m_shader_store_path(shader_store),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
-	WarmUp(shader_store);
+	if (run_warmup) {
+		RunWarmUp();
+	}
+	if (AsyncShadersEnabled()) {
+		m_compile_pool = std::make_unique<ShaderCompilePool>(AsyncShaderPoolSize());
+	}
+	if (ShaderProgressEnabled()) {
+		PipelineCacheLog("Shader progress: enabled (async={}, pool_threads={})",
+		                 m_compile_pool != nullptr,
+		                 m_compile_pool != nullptr ? m_compile_pool->ThreadCount() : 0u);
+	}
+}
+
+void PipelineCache::RunWarmUp(std::stop_token stop) {
+	WarmUp(m_shader_store_path, stop);
 }
 
 PipelineCache::~PipelineCache() {
+	m_compile_pool.reset();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -1017,6 +1259,12 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	return pipeline;
 }
 
+void PipelineCache::ReleaseComputeModule(const ShaderModule& module) {
+	if (module.module != nullptr) {
+		m_graphics.device.destroyShaderModule(std::exchange(module.module, nullptr), nullptr);
+	}
+}
+
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
@@ -1025,6 +1273,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
+		ReleaseComputeModule(module);
 		return pipeline;
 	}
 
@@ -1038,6 +1287,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 	}
+	ReleaseComputeModule(module);
 	CheckpointDriverCache();
 
 	return pipeline;

@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -813,13 +814,28 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+			uint32_t   before  = 0;
+			const auto compare = std::min<uint64_t>(size, sizeof(before));
+			const bool known   = TryReadBacking(vaddr, &before, compare);
 			buffers.ReadMemory(vaddr, size);
+			uint32_t after = 0;
+			if (known && TryReadBacking(vaddr, &after, compare)) {
+				Graphics::PerfDiag::RecordGpuRead(vaddr, size, before != after);
+			}
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
 }
 
+bool NeedsGpuReadback(uint64_t vaddr, uint64_t size) {
+	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
+	       Graphics::GuestGpu::IsGpuThread() &&
+	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
+}
+
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
+	Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
+	    Graphics::PerfDiag::WaitReason::ReadGuestMemory);
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
 	    !Graphics::GuestGpu::IsGpuThread() ||
 	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
@@ -961,6 +977,11 @@ void Initialize() {
 	g_virtual_ranges      = std::make_unique<VirtualRanges>();
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
+}
+
+void ReserveGuestAddressSpace() {
+	EXIT_IF(g_guest_address_space == nullptr);
+	(void)g_guest_address_space->ReserveRemainingGuestRegions();
 }
 
 void Shutdown() {
@@ -2506,6 +2527,10 @@ static int ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size, VirtualR
 	if (!g_guest_address_space->Owns(start, size) ||
 	    std::any_of(ranges.begin(), ranges.end(),
 	                [](const auto& range) { return range.type == VirtualRangeType::Pooled; })) {
+		LOGF_COLOR(Log::Color::Red,
+		           "\t ReplaceFixedRangeWithReserved FAILED: start=0x%016" PRIx64
+		           " size=0x%016" PRIx64 " owns=%d\n",
+		           start, size, g_guest_address_space->Owns(start, size) ? 1 : 0);
 		return KERNEL_ERROR_EINVAL;
 	}
 	UnmapMemoryOwners(ranges, [&] {

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -68,11 +69,21 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
+	// Readbacks copy game buffers into download memory on the transfer queue.
+	const uint32_t families[] {graphics.queue_family, graphics.transfer_queue_family};
+	if (graphics.transfer_queue != nullptr &&
+	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download)) {
+		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
+		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.pQueueFamilyIndices   = families;
+	}
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
+	// Device-local buffers must not fall back to system memory while the budget is exceeded.
 	allocation_info.flags =
-	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
+	    AllocationFlags(usage) |
+	    (usage == MemoryUsage::DeviceLocal ? 0 : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
 	allocation_info.usage = AllocationUsage(usage);
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
@@ -103,6 +114,18 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
 	}
+}
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::BufferUsageFlags flags,
+               uint64_t size)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_size(size) {
+	vk::BufferCreateInfo buffer_info {};
+	buffer_info.flags =
+	    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
+	const auto result = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
 Buffer::~Buffer() {
@@ -314,7 +337,10 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
 			return false;
 		}
-		Scheduler().Wait(watch.tick);
+		{
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::StreamWrap);
+			Scheduler().Wait(watch.tick);
+		}
 		if (Usage() == MemoryUsage::Download) {
 			Scheduler().WaitPriorityOperations(watch.tick);
 		}

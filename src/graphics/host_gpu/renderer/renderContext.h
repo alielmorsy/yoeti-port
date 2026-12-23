@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <shared_mutex>
+#include <stop_token>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -34,9 +35,12 @@ class GuestGpu;
 class RenderContext {
 public:
 	explicit RenderContext(GraphicContext&              graphics,
-	                       const std::filesystem::path& shader_store = ShaderStorePath());
+	                       const std::filesystem::path& shader_store = ShaderStorePath(),
+	                       bool                         run_warmup   = true);
 	~RenderContext();
 	KYTY_CLASS_NO_COPY(RenderContext);
+
+	void                                    WarmUpShaders(std::stop_token stop = {});
 
 	[[nodiscard]] GraphicContext&           GetGraphics() const noexcept { return m_graphics; }
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);

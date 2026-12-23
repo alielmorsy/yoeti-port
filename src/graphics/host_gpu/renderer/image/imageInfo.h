@@ -352,6 +352,14 @@ inline constexpr uint64_t VIDEO_OUT_PIXEL_FORMAT_B16_G16_R16_A16_FLOAT_FOR_BT210
 [[nodiscard]] constexpr uint32_t VideoOutSourceFlags(uint64_t format) {
 	const uint32_t pq = IsHdrVideoOutPixelFormat(format) ? 4u : 0u;
 	switch (format) {
+		// 10-bit A2*10*10*10 SDR surfaces are stored UNORM (no sRGB 2_10_10_10 Vulkan format
+		// exists), so their 8-bit sRGB siblings' format-level encode is unavailable and the guest
+		// content stays linear. They must be sRGB-encoded at present via the overlay shader, exactly
+		// like the 0x81000006.. variants below. The 0x81000000.. variants (e.g. PPSA26344 / Ghost of
+		// Yotei: 0x8100000022000000) were missing, so source_flags was 0, the draw/encode path was
+		// skipped, and linear content presented near-black.
+		case 0x8100000022000000ull:
+		case 0x8100000000000000ull:
 		case 0x8100000622000000ull:
 		case 0x8100000600000000ull:
 		case 0xc001000622000000ull:

@@ -48,6 +48,7 @@ public:
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();
+	void DumpDiagStats(FILE* out);
 
 private:
 	using DescriptorValue = ShaderRecompiler::IR::DescriptorValue;

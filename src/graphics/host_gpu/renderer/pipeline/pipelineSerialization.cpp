@@ -4,6 +4,7 @@
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
@@ -14,13 +15,6 @@
 #include <ranges>
 #include <xxhash.h>
 #include <zstd.h>
-
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 // The shader store: a header, then zstd-compressed records of everything a run created first.
 // Records are only appended, so a store cut short by a crash keeps every complete record.
@@ -41,34 +35,14 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
-uint64_t BuildStamp() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	std::array<wchar_t, 32768> name {};
-	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
-	const std::filesystem::path path = name.data();
-#elif defined(__APPLE__)
-	std::array<char, 4096> name {};
-	auto size = static_cast<uint32_t>(name.size());
-	_NSGetExecutablePath(name.data(), &size);
-	const std::filesystem::path path = name.data();
-#else
-	const std::filesystem::path path = "/proc/self/exe";
-#endif
-	std::error_code error;
-	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
-	return error ? 0 : static_cast<uint64_t>(time);
-}
+// Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
+// Bump when serialized record layouts or ShaderRecompiler IR serialization changes.
+constexpr uint64_t kShaderStoreVersion = 3;
 
-// What every record depends on besides its own fields; empty when the build is unknown.
+// What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
-	const auto stamp = BuildStamp();
-	if (stamp == 0) {
-		return {};
-	}
 	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
+	IoAll(header, kShaderStoreVersion, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
 	return std::move(header.bytes);
 }
@@ -137,15 +111,25 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 	m_ready.notify_one();
 }
 
-void PipelineCache::WarmUp(const std::filesystem::path& path) {
+void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token stop) {
 	if (path.empty()) {
 		return;
 	}
+	struct WarmUpActiveGuard {
+		explicit WarmUpActiveGuard(uint32_t threads) { SetShaderWarmUpActive(true, threads); }
+		~WarmUpActiveGuard() { SetShaderWarmUpActive(false, 0); }
+		WarmUpActiveGuard(const WarmUpActiveGuard&)            = delete;
+		WarmUpActiveGuard& operator=(const WarmUpActiveGuard&) = delete;
+	};
+	const auto threads = static_cast<uint32_t>(Common::ParallelThreads());
+	WarmUpActiveGuard active_guard(threads);
+
 	const auto header = StoreHeader(m_graphics);
 	if (header.empty()) {
 		return;
 	}
-	const auto           start = std::chrono::steady_clock::now();
+	const auto start = std::chrono::steady_clock::now();
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
 	std::vector<uint8_t> bytes;
 	if (Common::File file;
 	    Common::File::IsFileExisting(path) && file.Open(path, Common::File::Mode::Read)) {
@@ -154,22 +138,34 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
 		bytes.resize(read);
 	}
+	SetShaderWarmUpFileBytes(bytes.size());
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
-	auto       records = std::span<const uint8_t>(bytes);
+	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0, threads));
+	auto       records  = std::span<const uint8_t>(bytes);
 	const bool reusable =
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	if (reusable) {
-		records = records.subspan(header.size());
-		while (LoadRecord(records)) {
+		SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
+		records              = records.subspan(header.size());
+		uint32_t record_step = 0;
+		while (!stop.stop_requested() && LoadRecord(records)) {
+			if ((++record_step & 31u) == 0u) {
+				SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
+				                            record_step);
+			}
 		}
+	}
+	if (stop.stop_requested()) {
+		Log::WriteToConsoleAndLog("Shader cache: warmup cancelled during load\n");
+		return;
 	}
 	// A damaged record ends the store; the records before it stay.
 	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
 
 	const auto modules = MapModules();
+	SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
+	                            static_cast<uint32_t>(modules.size() - 1));
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
@@ -185,15 +181,32 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::CompilingPipelines);
+	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(jobs.size()));
+	Common::ParallelFor(jobs.size(), [&](size_t i) {
+		if (stop.stop_requested()) {
+			return;
+		}
+		jobs[i]();
+		IncrementShaderWarmUpPipelinesDone();
+	});
+	for (const auto* module: modules | std::views::values) {
+		if (module != nullptr && module->info.stage == ShaderType::Compute &&
+		    m_compute_pipelines[module->id].pipeline != nullptr) {
+			ReleaseComputeModule(*module);
+		}
+	}
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
-	if (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty()) {
+	if (!stop.stop_requested() &&
+	    (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty())) {
+		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
 		CheckpointDriverCache();
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: loaded {} programs, {} modules, {} pipelines in {} ms\n",
+	    "Shader cache: {} {} programs, {} modules, {} pipelines in {} ms\n",
+	    stop.stop_requested() ? "cancelled after" : "loaded",
 	    m_program_cache.size(), modules.size() - 1,
 	    m_graphics_pipelines.size() + m_compute_pipelines.size(),
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -

@@ -13,6 +13,9 @@ enum class PageFaultAccess;
 namespace Libs::LibKernel::Memory {
 
 void Initialize();
+// Idempotent entry point kept for startup ordering; Regions 0-2 are now reserved up front in
+// Initialize() before host subsystems can claim HOST_USER_MIN (0x1000000000).
+void ReserveGuestAddressSpace();
 void Shutdown();
 
 // Guest memory usage for the performance panel. Takes only bookkeeping locks, so it never
@@ -140,6 +143,8 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
+// Whether reading the range on this thread needs bytes the GPU wrote.
+bool                   NeedsGpuReadback(uint64_t vaddr, uint64_t size);
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);

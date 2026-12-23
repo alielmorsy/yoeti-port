@@ -756,8 +756,7 @@ void WindowContext::ProcessEvent(double time_s) {
 void WindowContext::Run() {
 	Common::Timer timer;
 
-	loop.event     = {};
-	loop.need_exit = false;
+	loop.event = {};
 
 	constexpr uint64_t title_interval_ms = 1000;
 	auto               title_time        = SDL_GetTicks();

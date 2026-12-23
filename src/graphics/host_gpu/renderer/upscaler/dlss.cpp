@@ -4,14 +4,19 @@
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -65,13 +70,41 @@ Api               g_api {};
 VkDevice          g_device       = nullptr;
 Parameter*        g_capabilities = nullptr;
 Parameter*        g_parameters   = nullptr;
+std::unordered_map<const Feature*, std::chrono::steady_clock::time_point> g_last_eval_times;
+uint64_t                                                                  g_evaluations = 0;
 
 bool Succeeded(Result result) {
 	return (static_cast<uint32_t>(result) & 0xfff00000u) != 0xbad00000u;
 }
 
+float ComputeFrameTimeMs(const Feature* feature, bool reset) {
+	const auto now = std::chrono::steady_clock::now();
+	auto&      last = g_last_eval_times[feature];
+	if (reset || last == std::chrono::steady_clock::time_point {} || now <= last) {
+		last = now;
+		return 16.7f;
+	}
+	const float ms =
+	    std::chrono::duration_cast<std::chrono::duration<float, std::milli>>(now - last).count();
+	last = now;
+	return std::clamp(ms, 1.0f, 100.0f);
+}
+
 void Warn(std::string_view text) {
 	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
+}
+
+// Falls back to <executable-dir>/dlss when no --dlss-folder is set, so DLSS works with just
+// --trinity --pssr-upscaler DLSS once nvngx_dlss.dll is placed in that folder next to the exe.
+std::filesystem::path DlssFolder() {
+	const auto& configured = Config::GetDlssFolder();
+	if (!configured.empty()) {
+		return configured;
+	}
+	if (const char* base = SDL_GetBasePath(); base != nullptr) {
+		return std::filesystem::path(base) / "dlss";
+	}
+	return {};
 }
 
 void OpenCore() {
@@ -85,14 +118,22 @@ void OpenCore() {
 		g_module = SDL_LoadObject(
 		    Common::PathToString(std::filesystem::path(folder) / L"_nvngx.dll").c_str());
 	}
+	if (auto folder = DlssFolder(); g_module == nullptr && !folder.empty()) {
+		g_module = SDL_LoadObject(Common::PathToString(folder / L"_nvngx.dll").c_str());
+	}
+	if (g_module == nullptr) {
+		g_module = SDL_LoadObject("_nvngx.dll");
+	}
 #else
 	g_module = SDL_LoadObject("libnvidia-ngx.so.1");
 #endif
 }
 
 void CloseCore() {
-	SDL_UnloadObject(g_module);
-	g_module = nullptr;
+	if (g_module != nullptr) {
+		SDL_UnloadObject(g_module);
+		g_module = nullptr;
+	}
 }
 
 template <typename Function>
@@ -224,7 +265,7 @@ void Load() {
 	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
 		return;
 	}
-	if (Config::GetDlssFolder().empty()) {
+	if (DlssFolder().empty()) {
 		Warn("no model folder is set");
 		return;
 	}
@@ -257,11 +298,17 @@ void AppendExtensions(std::vector<const char*>&                   out,
 	}
 	for (const char* name: std::span(names[device], counts[device])) {
 		const auto same = [&](std::string_view other) { return other == name; };
-		if (std::ranges::any_of(available, same,
-		                        [](const auto& properties) {
-			                        return std::string_view(properties.extensionName.data());
-		                        }) &&
-		    std::ranges::none_of(out, same)) {
+		const bool available_ext =
+		    std::ranges::any_of(available, same, [](const auto& properties) {
+			    return std::string_view(properties.extensionName.data());
+		    });
+		if (!available_ext) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("WARNING: DLSS: required {} extension {} is unavailable.\n",
+			                device ? "device" : "instance", name));
+			continue;
+		}
+		if (std::ranges::none_of(out, same)) {
 			out.push_back(name);
 		}
 	}
@@ -273,12 +320,18 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 		return;
 	}
 	// Static, since NGX may keep these pointers.
-	static const std::wstring      path = Config::GetDlssFolder().wstring();
+	const std::filesystem::path dlss_dir = DlssFolder();
+	std::error_code             ec;
+	const std::filesystem::path data_dir = dlss_dir / L"ngx-data";
+	std::filesystem::create_directories(data_dir, ec);
+	static const std::wstring      path      = dlss_dir.wstring();
+	static const std::wstring      data_path = ec ? path : data_dir.wstring();
 	static const wchar_t* const    paths[] {path.c_str()};
 	static const FeatureCommonInfo info {.paths = paths, .path_count = 1};
-	const auto                     folder = Common::PathToString(Config::GetDlssFolder());
+	const auto                     folder = Common::PathToString(dlss_dir);
 	if (const auto result = g_api.init(
-	        PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0], static_cast<VkInstance>(graphics.instance),
+	        PROJECT_ID, ENGINE_CUSTOM, "1.0", data_path.c_str(),
+	        static_cast<VkInstance>(graphics.instance),
 	        static_cast<VkPhysicalDevice>(graphics.physical_device),
 	        static_cast<VkDevice>(graphics.device), get_instance_proc_addr, get_device_proc_addr,
 	        SDK_VERSION, &info);
@@ -288,15 +341,19 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 		return;
 	}
 	g_device      = static_cast<VkDevice>(graphics.device);
-	int available = 0;
-	int status    = 0;
+	int available    = 0;
+	int status       = 0;
+	int needs_driver = 0;
 	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
 	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
 		if (g_capabilities != nullptr) {
 			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+			(void)g_capabilities->Get("SuperSampling.NeedsUpdatedDriver", &needs_driver);
 		}
-		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
-		                 static_cast<uint32_t>(status), folder));
+		Warn(fmt::format(
+		    "super resolution is unavailable (0x{:08x}{}); check nvngx_dlss.dll in {}",
+		    static_cast<uint32_t>(status), needs_driver != 0 ? ", driver update needed" : "",
+		    folder));
 		Shutdown();
 		return;
 	}
@@ -309,6 +366,8 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 }
 
 void Shutdown() {
+	g_last_eval_times.clear();
+	g_evaluations = 0;
 	if (g_parameters != nullptr) {
 		g_api.destroy(g_parameters);
 		g_parameters = nullptr;
@@ -330,32 +389,52 @@ Parameter* Capabilities() {
 }
 
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
+	g_parameters->Reset();
 	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
 	Feature* feature = nullptr;
-	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
-	                                     SUPER_SAMPLING, g_parameters, &feature);
-	    !Succeeded(result)) {
+	// NGX builds the DLSS shaders here; surface it on the live shader-compile HUD as an upscaler phase.
+	BeginLiveShaderCompile(0, true);
+	const auto create_start = std::chrono::steady_clock::now();
+	const auto result       = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
+	                                        SUPER_SAMPLING, g_parameters, &feature);
+	EndLiveShaderCompile(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::steady_clock::now() - create_start)
+	                         .count()),
+	                     false);
+	if (!Succeeded(result)) {
 		Warn(fmt::format("creating a {}x{} to {}x{} feature failed (0x{:08x})", creation.max_width,
 		                 creation.max_height, creation.output_width, creation.output_height,
 		                 static_cast<uint32_t>(result)));
 		return nullptr;
 	}
+	Log::WriteToConsoleAndLog(fmt::format("DLSS: created feature up to {}x{} -> {}x{} (mode {})\n",
+	                                      creation.max_width, creation.max_height,
+	                                      creation.output_width, creation.output_height,
+	                                      creation.mode));
 	return feature;
 }
 
 bool Evaluate(vk::CommandBuffer command, const Feature* feature, const Pssr::Request& request,
               Inputs& inputs, bool reset) {
+	g_parameters->Reset();
 	SetEvaluation(*g_parameters, request, inputs, reset);
+	g_parameters->Set("FrameTimeDeltaInMsec", ComputeFrameTimeMs(feature, reset));
 	if (const auto result =
 	        g_api.evaluate(static_cast<VkCommandBuffer>(command), feature, g_parameters, nullptr);
 	    !Succeeded(result)) {
 		Warn(fmt::format("evaluation failed (0x{:08x})", static_cast<uint32_t>(result)));
 		return false;
 	}
+	if (g_evaluations++ == 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("DLSS: first frame evaluated ({}x{} -> {}x{})\n", request.width,
+		                request.height, inputs.output.width, inputs.output.height));
+	}
 	return true;
 }
 
 void ReleaseFeature(Feature* feature) {
+	g_last_eval_times.erase(feature);
 	g_api.release(feature);
 }
 

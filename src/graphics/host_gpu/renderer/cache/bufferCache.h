@@ -12,7 +12,9 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -68,15 +70,20 @@ public:
 			case MemoryUsage::Upload: return m_staging_buffer;
 			case MemoryUsage::Stream: return m_stream_buffer;
 			case MemoryUsage::Download: return m_download_buffer;
-			case MemoryUsage::DeviceLocal: return m_device_buffer;
+			case MemoryUsage::DeviceLocal: return *m_device_buffer;
 		}
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
+	// The device-local utility buffer, first replaced by a larger one if it is below size.
+	[[nodiscard]] StreamBuffer& GetDeviceBuffer(uint64_t size);
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// Copies guest dwords, as {destination index, guest address}, into the stream ring at offset
+	// for the draw being prepared.
+	void CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words, uint64_t offset);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -95,6 +102,10 @@ public:
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
+	void               DumpDiagStats(FILE* out);
+	// Between guest GPU packets: every write noted so far is recorded by the current tick.
+	// Returns whether one of them writes memory that made the GPU thread wait before.
+	bool               StampGpuWrites() { return !m_unstamped_writes.Empty() && LogGpuWrites(); }
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -127,6 +138,17 @@ private:
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
+	// Bytes GPU work of one scheduler tick writes, or a later tick than the write's own.
+	struct WriteBatch {
+		uint64_t tick;
+		RangeSet ranges;
+	};
+
+	enum class DownloadMode { Async, Sync, Transfer };
+
+	static constexpr uint64_t BDA_BACKING_SIZE = 1024 * 1024; // Maps 2 GiB of guest addresses.
+	static_assert(BDA_PAGETABLE_SIZE % BDA_BACKING_SIZE == 0);
+
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
@@ -144,9 +166,53 @@ private:
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
-	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
-	template <bool async>
-	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// Synchronous and transfer downloads publish before returning; asynchronous callers wait
+	// before reuse. A transfer download needs the range's writes submitted by write_tick.
+	template <DownloadMode mode>
+	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                        uint64_t write_tick = 0);
+	void               SubmitTransfer(const Buffer& source, const StreamBuffer::Download& download,
+	                                  std::span<const vk::BufferCopy> copies, uint64_t size,
+	                                  uint64_t write_tick);
+	// Records that the GPU work being prepared writes a cached range.
+	void                   NoteGpuWrite(uint64_t vaddr, uint64_t size);
+	// Stores bytes the host knows into guest memory and, in GPU order, into the cached copy of a
+	// range on GPU-modified pages, so reading them needs no readback. False if it did neither.
+	[[nodiscard]] bool     WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size);
+	bool                   LogGpuWrites();
+	// The latest unfinished tick that writes the range, the current one if it is not yet known,
+	// or 0.
+	[[nodiscard]] uint64_t PendingWriteTick(uint64_t vaddr, uint64_t size);
+	// A readback another thread waits for. It holds a slot from SubmitGuestTransfer until the GPU
+	// thread publishes it.
+	struct GuestTransfer {
+		std::unique_ptr<Buffer>     staging;
+		vk::CommandBuffer           command = nullptr;
+		vk::Fence                   fence   = nullptr;
+		bool                        busy    = false;
+		uint64_t                    start   = 0; // The window it reads.
+		uint64_t                    size    = 0;
+		uint64_t                    first   = 0; // Guest address of staging's first byte.
+		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
+		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
+	};
+	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
+	struct GuestWait {
+		uint64_t       tick     = 0;
+		GuestTransfer* transfer = nullptr;
+	};
+	// GPU thread part of ReadMemory; returns true once done. With `wait`, sets it and returns
+	// false instead of blocking.
+	[[nodiscard]] bool ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_write,
+	                                         GuestWait* wait);
+	[[nodiscard]] GuestTransfer* SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
+	                                                 uint64_t size, uint64_t write_tick);
+	// Publishes a finished transfer unless its bytes changed owner or were rewritten meanwhile.
+	void FinishGuestTransfer(GuestTransfer& transfer);
+	// Buffers must outlive the transfers reading them.
+	void WaitGuestTransfers();
+	void SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick);
+	void                   BackBdaPageTable(uint64_t offset, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
@@ -159,6 +225,17 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                          m_unstamped_writes;
+	std::deque<WriteBatch>                            m_write_log; // Ascending ticks.
+	vk::CommandPool                                   m_transfer_pool    = nullptr;
+	vk::CommandBuffer                                 m_transfer_command = nullptr;
+	vk::Fence                                         m_transfer_fence   = nullptr;
+	std::array<GuestTransfer, 32>                     m_guest_transfers;
+	// Pages whose unfinished writes made the GPU thread wait.
+	RangeSet                                          m_awaited_pages;
+	uint64_t                                          m_upload_position = 0; // At the last GC.
+	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
+	std::vector<VmaAllocation>                        m_bda_backing;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;
@@ -167,7 +244,7 @@ private:
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
-	StreamBuffer                                      m_device_buffer;
+	std::unique_ptr<StreamBuffer>                     m_device_buffer;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;

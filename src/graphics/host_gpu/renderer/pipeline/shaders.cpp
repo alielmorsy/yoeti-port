@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/rectListShader.h"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <span>
 #include <vector>
 
@@ -114,7 +116,13 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		EXIT("native sampler descriptors exceed device limit: %" PRIu64 "/%u\n",
 		     samplers, limits.maxDescriptorSetSamplers);
 	}
-	pipeline.uses_push_descriptors = descriptor_count <= graphics.max_push_descriptors;
+	// KYTY_PUSH_DESCRIPTORS=0 is an A/B measurement kill-switch only, not a perf feature.
+	pipeline.uses_push_descriptors =
+	    PushDescriptorsAllowed() && descriptor_count <= graphics.max_push_descriptors;
+	if (DescriptorStatsEnabled()) {
+		RecordPipelineDescriptorLayout(descriptor_count, graphics.max_push_descriptors,
+		                               pipeline.uses_push_descriptors);
+	}
 
 	vk::DescriptorSetLayoutCreateInfo create {};
 	create.flags        = pipeline.uses_push_descriptors
@@ -412,8 +420,21 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
+	const bool track_live = !IsShaderWarmUpActive();
+	std::chrono::steady_clock::time_point compile_start {};
+	if (track_live) {
+		BeginLiveShaderCompile();
+		compile_start = std::chrono::steady_clock::now();
+	}
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
+	if (track_live) {
+		const auto ms = static_cast<uint32_t>(
+		    std::chrono::duration_cast<std::chrono::milliseconds>(
+		        std::chrono::steady_clock::now() - compile_start)
+		        .count());
+		EndLiveShaderCompile(ms, true);
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
@@ -443,13 +464,26 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::ComputePipelineCreateInfo info {};
 	if (module.info.info.uses_gds) {
-		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
+		info.flags |= vk::PipelineCreateFlagBits::eDispatchBase;
 	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
+	const bool track_live = !IsShaderWarmUpActive();
+	std::chrono::steady_clock::time_point compile_start {};
+	if (track_live) {
+		BeginLiveShaderCompile();
+		compile_start = std::chrono::steady_clock::now();
+	}
 	const auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+	if (track_live) {
+		const auto ms = static_cast<uint32_t>(
+		    std::chrono::duration_cast<std::chrono::milliseconds>(
+		        std::chrono::steady_clock::now() - compile_start)
+		        .count());
+		EndLiveShaderCompile(ms, true);
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 

@@ -722,6 +722,94 @@ int KYTY_SYSV_ABI MsgDialogProgressBarSetMsg(int target, const char* msg) {
 
 } // namespace MsgDialog
 
+namespace PlayGoDialog {
+
+LIB_NAME("PlayGoDialog", "PlayGoDialog");
+
+constexpr int STATUS_NONE        = 0;
+constexpr int STATUS_INITIALIZED = 1;
+constexpr int STATUS_FINISHED    = 3;
+constexpr int RESULT_OK          = 0;
+
+constexpr int ERROR_NOT_INITIALIZED     = static_cast<int>(0x80B80003u);
+constexpr int ERROR_ALREADY_INITIALIZED = static_cast<int>(0x80B80004u);
+constexpr int ERROR_NOT_FINISHED        = static_cast<int>(0x80B80005u);
+constexpr int ERROR_NOT_RUNNING         = static_cast<int>(0x80B8000Bu);
+constexpr int ERROR_ARG_NULL            = static_cast<int>(0x80B8000Du);
+
+struct PlayGoDialogResult {
+	int32_t reserved0;
+	int32_t result;
+	uint8_t reserved1[32];
+};
+
+static_assert(sizeof(PlayGoDialogResult) == 40);
+
+static std::atomic<int> g_status = STATUS_NONE;
+
+int KYTY_SYSV_ABI PlayGoDialogInitialize() {
+	PRINT_NAME();
+
+	int expected = STATUS_NONE;
+	return g_status.compare_exchange_strong(expected, STATUS_INITIALIZED)
+	           ? OK
+	           : ERROR_ALREADY_INITIALIZED;
+}
+
+int KYTY_SYSV_ABI PlayGoDialogTerminate() {
+	PRINT_NAME();
+
+	return g_status.exchange(STATUS_NONE) == STATUS_NONE ? ERROR_NOT_INITIALIZED : OK;
+}
+
+// All chunks are installed, so the dialog has nothing to wait for and finishes at once.
+int KYTY_SYSV_ABI PlayGoDialogOpen(const void* param) {
+	PRINT_NAME();
+
+	LOGF("\t param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(param));
+
+	if (g_status == STATUS_NONE) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr) {
+		return ERROR_ARG_NULL;
+	}
+	g_status = STATUS_FINISHED;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI PlayGoDialogClose() {
+	PRINT_NAME();
+
+	return g_status == STATUS_NONE ? ERROR_NOT_INITIALIZED : ERROR_NOT_RUNNING;
+}
+
+int KYTY_SYSV_ABI PlayGoDialogUpdateStatus() {
+	PRINT_NAME();
+
+	return g_status;
+}
+
+int KYTY_SYSV_ABI PlayGoDialogGetResult(void* result) {
+	PRINT_NAME();
+
+	if (g_status == STATUS_NONE) {
+		return ERROR_NOT_INITIALIZED;
+	}
+	if (result == nullptr) {
+		return ERROR_ARG_NULL;
+	}
+	if (g_status != STATUS_FINISHED) {
+		return ERROR_NOT_FINISHED;
+	}
+	static_cast<PlayGoDialogResult*>(result)->result = RESULT_OK;
+
+	return OK;
+}
+
+} // namespace PlayGoDialog
+
 namespace ErrorDialog {
 
 LIB_NAME("ErrorDialog", "ErrorDialog");

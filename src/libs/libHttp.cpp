@@ -9,7 +9,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <string_view>
 
 namespace Libs {
 
@@ -22,6 +24,9 @@ namespace Http = Network::Http;
 constexpr int HTTP_ERROR_INVALID_VALUE = -2143088130; /* 0x804311fe */
 constexpr int HTTP_ERROR_OUT_OF_MEMORY = -2143088606; /* 0x80431022 */
 constexpr int HTTP_ERROR_INVALID_URL   = -2143080352; /* 0x80433060 */
+
+constexpr int HTTP_ERROR_PARSE_HTTP_INVALID_RESPONSE = -2143084448; /* 0x80432060 */
+constexpr int HTTP_ERROR_PARSE_HTTP_INVALID_VALUE    = -2143084034; /* 0x804321fe */
 
 struct SceHttpUriElement {
 	int      opaque   = 0;
@@ -434,6 +439,60 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 	return 0;
 }
 
+// Returns the size of the line with its line feed. The phrase keeps the space after the code.
+static int KYTY_SYSV_ABI HttpParseStatusLine(const char* status_line, size_t line_len,
+                                             int32_t* http_major_ver, int32_t* http_minor_ver,
+                                             int32_t* response_code, const char** reason_phrase,
+                                             size_t* phrase_len) {
+	PRINT_NAME();
+
+	LOGF("\t status_line = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(status_line));
+	LOGF("\t line_len    = %" PRIu64 "\n", static_cast<uint64_t>(line_len));
+
+	if (status_line == nullptr) {
+		return HTTP_ERROR_PARSE_HTTP_INVALID_RESPONSE;
+	}
+	if (http_major_ver == nullptr || http_minor_ver == nullptr || response_code == nullptr ||
+	    reason_phrase == nullptr || phrase_len == nullptr) {
+		return HTTP_ERROR_PARSE_HTTP_INVALID_VALUE;
+	}
+
+	*http_major_ver = 0;
+	*http_minor_ver = 0;
+
+	// The system library also accepts a line feed right after the given length.
+	const std::string_view line(status_line, line_len + 1);
+	size_t                 pos = 5;
+
+	const auto parse_number = [&](int32_t* out, size_t max_digits) {
+		size_t digits = 0;
+		for (*out = 0; digits < max_digits && pos < line.size() &&
+		               std::isdigit(static_cast<unsigned char>(line[pos])) != 0;
+		     digits++) {
+			*out = *out * 10 + (line[pos++] - '0');
+		}
+		return digits;
+	};
+	const auto skip = [&](char c) { return pos < line.size() && line[pos++] == c; };
+
+	// Nine digits cannot overflow.
+	if (!line.starts_with("HTTP/") || parse_number(http_major_ver, 9) == 0 || !skip('.') ||
+	    parse_number(http_minor_ver, 9) == 0 || !skip(' ') || parse_number(response_code, 3) != 3) {
+		return HTTP_ERROR_PARSE_HTTP_INVALID_RESPONSE;
+	}
+
+	const auto end = line.find('\n', pos);
+	if (end == std::string_view::npos ||
+	    end >= static_cast<size_t>(std::numeric_limits<int>::max())) {
+		return HTTP_ERROR_PARSE_HTTP_INVALID_RESPONSE;
+	}
+
+	*reason_phrase = status_line + pos;
+	*phrase_len    = end - pos - (end > pos && line[end - 1] == '\r' ? 1 : 0);
+
+	return static_cast<int>(end + 1);
+}
+
 LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("A9cVMUtEp4Y", Http::HttpInit);
 	LIB_FUNC("Ik-KpLTlf7Q", Http::HttpTerm);
@@ -463,6 +522,7 @@ LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("0a2TBNfE3BU", Http::HttpGetStatusCode);
 	LIB_FUNC("aCYPMSUIaP8", Http::HttpGetAllResponseHeaders);
 	LIB_FUNC("yuO2H2Uvnos", Http::HttpGetResponseContentLength);
+	LIB_FUNC("P5pdoykPYTk", Http::HttpReadData);
 	LIB_FUNC("Tc-hAYDKtQc", Http::HttpSetResolveTimeOut);
 	LIB_FUNC("K1d1LqZRQHQ", Http::HttpSetResolveRetry);
 	LIB_FUNC("0S9tTH0uqTU", Http::HttpSetConnectTimeOut);
@@ -482,6 +542,7 @@ LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("IWalAn-guFs", LibHttp::HttpUriParse);
 	LIB_FUNC("YuOW3dDAKYc", LibHttp::HttpUriEscape);
 	LIB_FUNC("5LZA+KPISVA", LibHttp::HttpUriBuild);
+	LIB_FUNC("Qq8SfuJJJqE", LibHttp::HttpParseStatusLine);
 }
 
 } // namespace LibHttp

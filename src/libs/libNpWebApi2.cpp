@@ -361,6 +361,60 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int user_context_i
 	return 0;
 }
 
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreatePushContext(int   user_context_id,
+                                                             void* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	if (push_context_id == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	return NP_WEBAPI2_ERROR_NOT_SIGNED_IN;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventStartPushContextCallback(int         user_context_id,
+                                                                    const void* push_context_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t push_context_id = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(push_context_id));
+
+	return push_context_id == nullptr ? NP_WEBAPI2_ERROR_INVALID_ARGUMENT : 0;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterPushContextCallback(int   user_context_id,
+                                                                       int   filter_id,
+                                                                       void* callback,
+                                                                       void* user_arg) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t filter_id       = %d\n", filter_id);
+	LOGF("\t callback        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(callback));
+	LOGF("\t user_arg        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
+
+	if (callback == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	static int callback_id = 1;
+
+	return callback_id++;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterPushContextCallback(int user_context_id,
+                                                                         int callback_id) {
+	PRINT_NAME();
+
+	LOGF("\t user_context_id = %d\n", user_context_id);
+	LOGF("\t callback_id     = %d\n", callback_id);
+
+	return 0;
+}
+
 static void KYTY_SYSV_ABI NpWebApi2CheckTimeout() {
 	// Timeout processing is an internal maintenance tick in Prospero. Requests
 	// complete synchronously in this implementation, so there is no pending
@@ -399,6 +453,10 @@ LIB_DEFINE(InitNet_1_NpWebApi2) {
 	LIB_FUNC("fY3QqeNkF8k", LibNpWebApi2::NpWebApi2PushEventRegisterCallback);
 	LIB_FUNC("KJdPcOGmK58", LibNpWebApi2::NpWebApi2PushEventDeleteFilter);
 	LIB_FUNC("hOnIlcGrO6g", LibNpWebApi2::NpWebApi2PushEventUnregisterCallback);
+	LIB_FUNC("NNVf18SlbT8", LibNpWebApi2::NpWebApi2PushEventCreatePushContext);
+	LIB_FUNC("AAj9X+4aGYA", LibNpWebApi2::NpWebApi2PushEventStartPushContextCallback);
+	LIB_FUNC("lxtHJMwBsaU", LibNpWebApi2::NpWebApi2PushEventRegisterPushContextCallback);
+	LIB_FUNC("PmyrbbJSFz0", LibNpWebApi2::NpWebApi2PushEventUnregisterPushContextCallback);
 	LIB_FUNC("3Tt9zL3tkoc", LibNpWebApi2::NpWebApi2CheckTimeout);
 	LIB_FUNC("bEvXpcEk200", LibNpWebApi2::NpWebApi2Terminate);
 }

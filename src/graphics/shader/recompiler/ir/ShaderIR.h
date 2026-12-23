@@ -86,7 +86,13 @@ struct MemoryInfo {
 
 	[[nodiscard]] bool SupportsIndirectBufferLoad(ValueOpcode opcode) const {
 		if (data_bits == 8u) return !formatted && opcode == ValueOpcode::LoadBufferU8;
-		if (data_bits == 16u) return !formatted && opcode == ValueOpcode::LoadBufferU16;
+		if (data_bits == 16u) {
+			if (!formatted) return opcode == ValueOpcode::LoadBufferU16;
+			if (component_count == 0u || component_count > 4u) return false;
+			const auto expected = (component_count + 1u) / 2u;
+			return (expected == 1u && opcode == ValueOpcode::LoadBufferU32) ||
+			       (expected == 2u && opcode == ValueOpcode::LoadBufferU32x2);
+		}
 		return data_bits == 32u && ((!formatted && opcode == ValueOpcode::ReadConstBuffer) ||
 		       opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
 		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
@@ -215,6 +221,8 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	// Mirrors ResourceSpecialization::Sampler::force_unnormalized for the SPIR-V emitter.
+	bool     force_unnormalized    = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };
@@ -745,6 +753,11 @@ struct ResourcePlan {
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
+	// Walker loads whose value only fills flattened words: code offset, flattened indices. Index
+	// UINT32_MAX stands for the uniform fill, which is skipped when its value is unknown.
+	std::vector<std::pair<uint32_t, std::vector<uint32_t>>> srt_flat_loads;
+	// What the host needs the other loads for: code offset, SrtLoadUse bits.
+	std::vector<std::pair<uint32_t, uint32_t>> srt_host_loads;
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;

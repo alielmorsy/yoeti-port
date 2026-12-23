@@ -77,6 +77,9 @@ void Initialize() {
 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
 	g_renderer      = &presenter.Renderer();
 	g_renderer->InitializeGpu(&video_out);
+	// The Vulkan device (and any NVIDIA DLSS/NGX extensions) now exists; reserve the remaining
+	// guest Regions 1-2 and run the memory self-tests before driver startup and guest mappings.
+	Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(AgcDriver::Initialize() != OK);
 	ShaderInit();
@@ -315,6 +318,8 @@ struct Label {
 	uint64_t          m_reserved[3];
 };
 
+static std::atomic<uint32_t> g_agc_version {GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION};
+
 int KYTY_SYSV_ABI AgcInit(uint32_t* state, uint32_t ver) {
 	PRINT_NAME();
 
@@ -327,6 +332,8 @@ int KYTY_SYSV_ABI AgcInit(uint32_t* state, uint32_t ver) {
 	}
 
 	printf("version = %u\n", ver);
+
+	g_agc_version = ver;
 
 	return OK;
 }
@@ -347,6 +354,43 @@ void* KYTY_SYSV_ABI AgcGetRegisterDefaults2Internal(uint32_t ver) {
 		LOGF_COLOR(Log::Color::Red, "\t unsupported version %u\n", ver);
 	}
 	return get_internal_register_defaults(ver);
+}
+
+// Writes the default values of context registers [first, last) as an array indexed by register.
+// Games use it as the shadow of a reset context and skip sets that would not change it.
+int KYTY_SYSV_ABI AgcGetDefaultCxStateFlat(uint32_t* state, uint32_t first, uint32_t last,
+                                           uint32_t instance) {
+	PRINT_NAME();
+
+	AgcTrace("\t state    = 0x%016" PRIx64 "\n"
+	         "\t first    = 0x%" PRIx32 "\n"
+	         "\t last     = 0x%" PRIx32 "\n"
+	         "\t instance = %" PRIu32 "\n",
+	         reinterpret_cast<uint64_t>(state), first, last, instance);
+
+	constexpr uint32_t CX_REGISTER_COUNT      = 0x400;
+	constexpr int      ERROR_INVALID_ARGUMENT = static_cast<int>(0x8a6c0044u);
+
+	if (state == nullptr || first >= last || last > CX_REGISTER_COUNT) {
+		return ERROR_INVALID_ARGUMENT;
+	}
+
+	std::fill_n(state, last - first, 0u);
+
+	// shortcut: the instance is the state AgcInit leaves unwritten, so the last initialized version
+	// is used; track one version per instance if a game initializes several.
+	const auto version = normalize_register_defaults_version(g_agc_version);
+	for (const auto* defaults: {g_agc_public_reg_defaults_by_version[version],
+	                            g_agc_internal_reg_defaults_by_version[version]}) {
+		for (uint32_t i = 0; i < defaults->tbl0_register_count; i++) {
+			const auto& reg = defaults->tbl0_regs[i];
+			if (reg.offset >= first && reg.offset < last) {
+				state[reg.offset - first] = reg.value;
+			}
+		}
+	}
+
+	return OK;
 }
 
 static void dbg_dump_shader(const Shader* h) {
@@ -4229,11 +4273,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
 	return set_flip(buf, true, video_out_handle, display_buffer_index, flip_mode, flip_arg);
 }
 
-uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
-                                                        uint32_t       video_out_handle,
-                                                        int32_t        display_buffer_index) {
-	PRINT_NAME();
-
+// Graphics and compute queues differ in R and in the engine that waits.
+static uint32_t* wait_until_safe_for_rendering(CommandBuffer* buf, bool compute,
+                                               uint32_t video_out_handle,
+                                               int32_t  display_buffer_index) {
 	AgcTrace("\t video_out_handle     = %" PRIu32 "\n"
 	         "\t display_buffer_index = %" PRId32 "\n",
 	         video_out_handle, display_buffer_index);
@@ -4251,13 +4294,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
 		return nullptr;
 	}
 
-	const auto index = static_cast<uint32_t>(display_buffer_index) & 0x1fu;
-	write_agc_internal_data_packet(cmd, Pm4::USERDATA_TAG_WAIT_FLIP_DONE | index);
+	const auto index       = static_cast<uint32_t>(display_buffer_index) & 0x1fu;
+	const auto user_data_r = (compute ? 0u : 1u);
+	write_agc_internal_data_packet(cmd, Pm4::USERDATA_TAG_WAIT_FLIP_DONE | index, user_data_r);
 	if (shown) {
 		const auto label = reinterpret_cast<uint64_t>(labels + display_buffer_index);
-		// The PFP waits until the buffer's label is 0.
+		// The PFP, or the ME of a compute queue, waits until the buffer's label is 0.
 		cmd[3]  = KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0u);
-		cmd[4]  = wait_reg_mem64_control(3, 1, 3);
+		cmd[4]  = wait_reg_mem64_control(3, compute ? 0 : 1, 3);
 		cmd[5]  = static_cast<uint32_t>(label) & ~0x7u;
 		cmd[6]  = static_cast<uint32_t>(label >> 32u) & 0x3ffffu;
 		cmd[7]  = 0;
@@ -4268,10 +4312,27 @@ uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
 	} else {
 		cmd[3] = KYTY_PM4(9, Pm4::IT_NOP, 0u);
 	}
-	write_agc_internal_data_packet(cmd + 12, Pm4::USERDATA_TAG_WAIT_FLIP_DONE | 0x20u | index);
+	write_agc_internal_data_packet(cmd + 12, Pm4::USERDATA_TAG_WAIT_FLIP_DONE | 0x20u | index,
+	                               user_data_r);
 	cmd[15] = KYTY_PM4(Pm4::WAIT_FLIP_DONE_PACKET_DW - 15u, Pm4::IT_NOP, 0u);
 
 	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
+                                                        uint32_t       video_out_handle,
+                                                        int32_t        display_buffer_index) {
+	PRINT_NAME();
+
+	return wait_until_safe_for_rendering(buf, false, video_out_handle, display_buffer_index);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbWaitUntilSafeForRendering(CommandBuffer* buf,
+                                                        uint32_t       video_out_handle,
+                                                        int32_t        display_buffer_index) {
+	PRINT_NAME();
+
+	return wait_until_safe_for_rendering(buf, true, video_out_handle, display_buffer_index);
 }
 
 } // namespace Agc

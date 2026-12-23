@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -41,6 +42,7 @@ struct DrawIndirectArgs {
 	uint32_t              count   = 0;
 	uint32_t              stride  = 0;
 	ShaderIndirectOffsets offsets;
+	uint64_t              count_address = 0; // If nonzero, the GPU reads the count, up to count.
 };
 
 struct DrawIndexArgs {
@@ -90,6 +92,18 @@ struct SubmitInfo {
 	}
 };
 
+// Guest buffer ranges and images a dispatch accesses through its descriptors.
+struct ComputeAccess {
+	RangeSet             reads;
+	RangeSet             writes;
+	std::vector<ImageId> images_read;
+	std::vector<ImageId> images_written;
+	bool                 any_image = false; // Reads a resident image heap.
+
+	[[nodiscard]] bool Conflicts(const ComputeAccess& other) const;
+	void               Merge(const ComputeAccess& other);
+};
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -101,7 +115,22 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	// For recording any command: first orders it after the dispatches whose barrier is deferred.
+	[[nodiscard]] vk::CommandBuffer Handle() const {
+		if (m_compute_pending) {
+			FlushCompute();
+		}
+		m_synced = false;
+		return m_buffer;
+	}
+	// For state and image barriers of the draw or dispatch being recorded, which need no order
+	// against earlier dispatches or bring their own.
+	[[nodiscard]] vk::CommandBuffer Native() const noexcept { return m_buffer; }
+	// Around the dispatch commands. Consecutive dispatches without conflicting accesses share one
+	// barrier; a null access conflicts with everything. storage_writes asks for the order after
+	// earlier reads that a writer needs.
+	void BeginCompute(const ComputeAccess* access, bool storage_writes) const;
+	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -118,12 +147,19 @@ private:
 
 	void Begin();
 	void End() const;
+	void FlushCompute() const;
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	// Dispatches recorded since the last barrier.
+	mutable ComputeAccess m_compute_access;
+	mutable bool          m_compute_pending = false;
+	mutable bool          m_compute_writes  = false;
+	// Nothing but barriers and dispatches waiting for one follows a full barrier.
+	mutable bool          m_synced          = false;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

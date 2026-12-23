@@ -37,8 +37,15 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+		// Opt-in via KYTY_LAZY_COMMIT=1 (default OFF): reserve the ~12.4 GiB section with
+		// SEC_RESERVE instead of committing the entire budget up front, then commit backing
+		// pages on first map/zero/write. Mapped pages stay resident (Windows does not support
+		// MEM_DECOMMIT on MEM_MAPPED section views, and live GPU-DMA'd slabs must stay resident).
+		const auto* lazy_env = std::getenv("KYTY_LAZY_COMMIT");
+		m_lazy_commit        = lazy_env != nullptr && std::strcmp(lazy_env, "1") == 0;
+		const DWORD sec_flag = m_lazy_commit ? SEC_RESERVE : SEC_COMMIT;
+		m_handle             = CreateFileMappingA(
+		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | sec_flag,
 		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
 		if (m_handle == nullptr) {
 			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
@@ -46,11 +53,27 @@ public:
 			     "this up front, so the paging file is usually what needs to be larger.\n",
 			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
 		}
-		m_backing_base = static_cast<uint8_t*>(
-		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
+		// Place the internal writable alias strictly above all guest regions (Regions 0-2), so it
+		// can never collide with HOST_USER_MIN (0x1000000000) or any guest mapping.
+		MEM_ADDRESS_REQUIREMENTS addr_req {};
+		addr_req.LowestStartingAddress =
+		    reinterpret_cast<void*>(kExtendedMemoryBase + kExtendedMemorySize);
+		MEM_EXTENDED_PARAMETER ext_param {};
+		ext_param.Type    = MemExtendedParameterAddressRequirements;
+		ext_param.Pointer = &addr_req;
+		m_backing_base    = static_cast<uint8_t*>(
+		    MapViewOfFile3(m_handle, GetCurrentProcess(), nullptr, 0, m_size, 0, PAGE_READWRITE,
+		                   &ext_param, 1));
 		if (m_backing_base == nullptr) {
 			EXIT("direct-memory backing: writable alias failed: 0x%08" PRIx32 "\n",
 			     static_cast<uint32_t>(GetLastError()));
+		}
+		if (m_lazy_commit) {
+			m_committed = std::make_unique<std::atomic<bool>[]>((m_size + CommitChunk - 1) / CommitChunk);
+			LOGF_COLOR(Log::Color::Yellow,
+			           "\t direct-memory backing: KYTY_LAZY_COMMIT=1 (SEC_RESERVE, commit on "
+			           "first map/write; %" PRIu64 " MiB reserved at %p)\n",
+			           m_size / (1024U * 1024U), static_cast<void*>(m_backing_base));
 		}
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if defined(__APPLE__)
@@ -115,6 +138,7 @@ public:
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
+		EXIT_IF(!EnsureBackingCommitted(backing_offset, size));
 		std::memset(m_backing_base + backing_offset, 0, size);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		g_test_backing_bytes_zeroed += size;
@@ -128,6 +152,7 @@ public:
 		ForEachRun(
 		    vaddr, size,
 		    [&](uint64_t offset, uint64_t start, uint64_t bytes) {
+			    EXIT_IF(!EnsureBackingCommitted(offset, bytes));
 			    std::memcpy(m_backing_base + offset, source + (start - vaddr), bytes);
 		    },
 		    [](uint64_t, uint64_t) {});
@@ -181,6 +206,10 @@ public:
 		}
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (!EnsureBackingCommitted(backing_offset, size)) {
+			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
+			return false;
+		}
 		if (!ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason)) {
 			return false;
 		}
@@ -402,7 +431,48 @@ private:
 		return UnmapViewOfFile2(GetCurrentProcess(), vaddr, MEM_PRESERVE_PLACEHOLDER) != 0;
 	}
 
-	HANDLE m_handle = nullptr;
+	bool EnsureBackingCommitted(uint64_t backing_offset, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (!m_lazy_commit || size == 0) {
+			return true;
+		}
+		if (backing_offset > m_size || size > m_size - backing_offset) {
+			return false;
+		}
+		// Pages are never decommitted, so a chunk needs the call once.
+		const auto first = backing_offset / CommitChunk;
+		const auto last  = (backing_offset + size - 1) / CommitChunk;
+		bool       ready = true;
+		for (auto chunk = first; ready && chunk <= last; ++chunk) {
+			ready = m_committed[chunk].load(std::memory_order_acquire);
+		}
+		if (ready) {
+			return true;
+		}
+		backing_offset = first * CommitChunk;
+		size           = std::min((last + 1) * CommitChunk, m_size) - backing_offset;
+		void* ptr = VirtualAlloc(m_backing_base + backing_offset, size, MEM_COMMIT, PAGE_READWRITE);
+		if (ptr == nullptr) {
+			LOGF_COLOR(Log::Color::Red,
+			           "\t direct-memory backing: lazy MEM_COMMIT failed at offset 0x%016" PRIx64
+			           ", size 0x%016" PRIx64 ": 0x%08" PRIx32 "\n",
+			           backing_offset, size, static_cast<uint32_t>(GetLastError()));
+			return false;
+		}
+		for (auto chunk = first; chunk <= last; ++chunk) {
+			m_committed[chunk].store(true, std::memory_order_release);
+		}
+#else
+		(void)backing_offset;
+		(void)size;
+#endif
+		return true;
+	}
+
+	HANDLE m_handle      = nullptr;
+	bool   m_lazy_commit = false;
+	static constexpr uint64_t            CommitChunk = 64 * 1024;
+	std::unique_ptr<std::atomic<bool>[]> m_committed; // Per chunk, with lazy commit only.
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	static int GetProtect(VirtualMemory::Mode mode) {
 		switch (mode) {
@@ -454,8 +524,24 @@ public:
 		GetSystemInfo(&info);
 		m_granularity = info.dwAllocationGranularity;
 #endif
-		ReserveGuestRegions();
-		m_backing = new GuestBackingStore(backing_size);
+		// Reserve all guest address regions (Regions 0-2) up front before mapping the
+		// backing alias or initializing host drivers/Vulkan. Leaving Region 1 (0x1000000000..)
+		// unreserved lets Windows/Vulkan/SDL allocate at HOST_USER_MIN (0x1000000000), causing
+		// libc.prx's fixed heap BatchMap at 0x1000000000 to fail with EINVAL.
+		ReserveGuestRegions(0, 3);
+		m_remaining_reserved = true;
+		m_backing            = new GuestBackingStore(backing_size);
+	}
+
+	// Reserves the user address space and extended memory (Regions 1 and 2). Must be called
+	// after host GPU/DLSS initialization. Returns true if newly reserved on this call.
+	bool ReserveRemainingGuestRegions() {
+		if (m_remaining_reserved) {
+			return false;
+		}
+		ReserveGuestRegions(1, 3);
+		m_remaining_reserved = true;
+		return true;
 	}
 
 	~GuestAddressSpace() {
@@ -875,7 +961,7 @@ private:
 	}
 #endif
 
-	void ReserveGuestRegions() {
+	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 3) {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
@@ -885,7 +971,9 @@ private:
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
 		const auto         process           = GetCurrentProcess();
-		for (const auto& [guest_start, guest_end]: regions) {
+		for (size_t region_index = first_region;
+		     region_index < last_region && region_index < regions.size(); ++region_index) {
+			const auto [guest_start, guest_end] = regions[region_index];
 			auto next_addr = guest_start;
 			while (next_addr < guest_end) {
 				MEMORY_BASIC_INFORMATION info {};
@@ -1141,6 +1229,7 @@ private:
 	std::map<uint64_t, uint64_t>               m_free;
 	std::map<uint64_t, MappedRegion>            m_mapped;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
-	uint64_t                                   m_granularity = 0x10000;
-	GuestBackingStore*                         m_backing     = nullptr;
+	bool                                       m_remaining_reserved = false;
+	uint64_t                                   m_granularity        = 0x10000;
+	GuestBackingStore*                         m_backing            = nullptr;
 };

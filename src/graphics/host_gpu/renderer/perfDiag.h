@@ -1,0 +1,373 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PERFDIAG_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PERFDIAG_H_
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace Libs::Graphics::PerfDiag {
+
+enum class WaitReason : uint8_t {
+	Unknown = 0,
+	PriorityThread,
+	Finish,
+	ReadbackSrt,
+	ReadbackImageHeap,
+	ReadbackLdsIndirect,
+	ReadbackGuestFault,
+	ReadbackGuestWrite,
+	ReadbackMetadata,
+	ReadbackOther,
+	BufferGc,
+	FaultManager,
+	StreamWrap,
+	WriteBackWait,
+	ReadGuestMemory,
+	SrtWalkerFault,
+	GuestOffGpuThread,
+	GuestCopyOffGpuThread,
+	CommandProcessorRead,
+	Count
+};
+
+inline constexpr const char* WaitReasonName(WaitReason r) noexcept {
+	switch (r) {
+		case WaitReason::Unknown: return "Unknown";
+		case WaitReason::PriorityThread: return "PriorityThread";
+		case WaitReason::Finish: return "Finish";
+		case WaitReason::ReadbackSrt: return "ReadbackSrt";
+		case WaitReason::ReadbackImageHeap: return "ReadbackImageHeap";
+		case WaitReason::ReadbackLdsIndirect: return "ReadbackLdsIndirect";
+		case WaitReason::ReadbackGuestFault: return "ReadbackGuestFault";
+		case WaitReason::ReadbackGuestWrite: return "ReadbackGuestWrite";
+		case WaitReason::ReadbackMetadata: return "ReadbackMetadata";
+		case WaitReason::ReadbackOther: return "ReadbackOther";
+		case WaitReason::BufferGc: return "BufferGc";
+		case WaitReason::FaultManager: return "FaultManager";
+		case WaitReason::StreamWrap: return "StreamWrap";
+		case WaitReason::WriteBackWait: return "WriteBackWait";
+		case WaitReason::ReadGuestMemory: return "ReadGuestMemory";
+		case WaitReason::SrtWalkerFault: return "SrtWalkerFault";
+		case WaitReason::GuestOffGpuThread: return "GuestOffGpuThread";
+		case WaitReason::GuestCopyOffGpuThread: return "GuestCopyOffGpu";
+		case WaitReason::CommandProcessorRead: return "CommandProcRead";
+		case WaitReason::Count: break;
+	}
+	return "?";
+}
+
+inline constexpr size_t kReasonCount = static_cast<size_t>(WaitReason::Count);
+
+// How a buffer readback reached its bytes.
+enum class ReadbackPath : uint8_t {
+	TransferReady,   // The writes had finished: a copy-queue copy only.
+	TransferPending, // The GPU thread waited for the submission that wrote them.
+	Deferred,        // Another thread waited for that submission; counted again once it lands.
+	GuestTransfer,   // Another thread waited for the copy of finished writes.
+	Drain,           // Written by commands still being recorded: submit and wait for all of it.
+	Count
+};
+
+inline constexpr size_t kPathCount = static_cast<size_t>(ReadbackPath::Count);
+
+struct Stats {
+	std::array<std::atomic<uint64_t>, kPathCount>   readback_paths {};
+	std::array<std::atomic<uint64_t>, kReasonCount> wait_count {};
+	std::array<std::atomic<uint64_t>, kReasonCount> wait_ns {};
+	std::array<std::atomic<uint64_t>, kReasonCount> dl_count {};
+	std::array<std::atomic<uint64_t>, kReasonCount> dl_bytes {};
+	std::atomic<uint64_t>                           ordered_append_dispatches {0};
+	std::atomic<uint64_t>                           ordered_append_groups {0};
+	std::atomic<uint64_t>                           gc_calls {0};
+	std::atomic<uint64_t>                           idle_submits {0};
+	std::atomic<uint64_t>                           hot_submits {0};
+	std::atomic<uint64_t>                           gpu_srt_words {0}; // Copied on the GPU.
+	std::atomic<uint64_t>                           gpu_draw_counts {0};
+	std::atomic<uint64_t>                           compute_barriers {0};
+	std::atomic<uint64_t>                           compute_overlaps {0};
+	std::atomic<uint64_t>                           upload_frame_peak {0};
+	std::atomic<uint64_t>                           lds_peak {0};
+	std::atomic<uint64_t>                           scratch_peak {0};
+};
+
+// What wrote GPU-modified buffer bytes.
+enum class Writer : uint8_t { Unknown, Shader, Fill, Copy, Image, BufferMerge };
+
+struct GpuWrite {
+	uint64_t vaddr = 0;
+	uint64_t size  = 0;
+	uint64_t hash  = 0;
+	Writer   writer = Writer::Unknown;
+};
+
+// The latest noted writes, and what the GPU thread read back. GPU thread only.
+struct WriteHistory {
+	struct Reads {
+		uint32_t count     = 0;
+		uint32_t unchanged = 0; // Guest memory already held the first dword read back.
+		uint64_t vaddr     = 0;
+		uint64_t size      = 0; // Of the write.
+	};
+	std::array<GpuWrite, 8192>                                       writes {};
+	size_t                                                           next = 0;
+	// By reason, writer and its shader, reading shader and its use of the value.
+	std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, Reads> reads;
+	std::map<uint32_t, std::pair<uint32_t, uint64_t>> cp_reads; // PM4 opcode: count, last address.
+};
+
+struct Reader {
+	uint64_t shader = 0;
+	uint32_t uses   = 0; // SrtLoadUse bits.
+};
+inline thread_local Reader   g_reader;
+inline thread_local uint32_t g_cp_opcode = 0; // PM4 opcode being executed.
+
+inline WriteHistory& GetWriteHistory() {
+	static WriteHistory history;
+	return history;
+}
+
+inline void RecordCpRead(uint64_t vaddr) {
+	auto& [count, last] = GetWriteHistory().cp_reads[g_cp_opcode];
+	count++;
+	last = vaddr;
+}
+
+inline thread_local Writer   g_writer      = Writer::Unknown;
+inline thread_local uint64_t g_writer_hash = 0;
+
+struct ScopedWriter {
+	Writer   writer = g_writer;
+	uint64_t hash   = g_writer_hash;
+	explicit ScopedWriter(Writer w, uint64_t h = 0) noexcept {
+		g_writer      = w;
+		g_writer_hash = h;
+	}
+	~ScopedWriter() noexcept {
+		g_writer      = writer;
+		g_writer_hash = hash;
+	}
+};
+
+inline void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept {
+	auto& history = GetWriteHistory();
+	history.writes[history.next++ % history.writes.size()] = {vaddr, size, g_writer_hash, g_writer};
+}
+
+inline Stats& GetStats() noexcept {
+	static Stats s;
+	return s;
+}
+
+inline thread_local WaitReason g_current_reason = WaitReason::Unknown;
+
+inline WaitReason CurrentWaitReason() noexcept {
+	return g_current_reason;
+}
+
+struct ScopedWaitReason {
+	WaitReason prev;
+	explicit ScopedWaitReason(WaitReason r) noexcept: prev(g_current_reason) {
+		g_current_reason = r;
+	}
+	~ScopedWaitReason() noexcept { g_current_reason = prev; }
+};
+
+struct ScopedWaitReasonIfUnknown {
+	WaitReason prev;
+	explicit ScopedWaitReasonIfUnknown(WaitReason r) noexcept: prev(g_current_reason) {
+		if (g_current_reason == WaitReason::Unknown) {
+			g_current_reason = r;
+		}
+	}
+	~ScopedWaitReasonIfUnknown() noexcept { g_current_reason = prev; }
+};
+
+inline void RecordWait(WaitReason r, uint64_t ns) noexcept {
+	const auto idx = static_cast<size_t>(r);
+	if (idx < kReasonCount) {
+		auto& s = GetStats();
+		s.wait_count[idx].fetch_add(1, std::memory_order_relaxed);
+		s.wait_ns[idx].fetch_add(ns, std::memory_order_relaxed);
+	}
+}
+
+inline void RecordDownload(WaitReason r, uint64_t bytes) noexcept {
+	const auto idx = static_cast<size_t>(r);
+	if (idx < kReasonCount) {
+		auto& s = GetStats();
+		s.dl_count[idx].fetch_add(1, std::memory_order_relaxed);
+		s.dl_bytes[idx].fetch_add(bytes, std::memory_order_relaxed);
+	}
+}
+
+inline void RecordReadback(ReadbackPath path) noexcept {
+	GetStats().readback_paths[static_cast<size_t>(path)].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Readbacks by reason and 64 KiB guest block since the last print. GPU thread only.
+inline std::map<std::pair<uint64_t, WaitReason>, uint32_t>& ReadbackSites() {
+	static std::map<std::pair<uint64_t, WaitReason>, uint32_t> sites;
+	return sites;
+}
+
+inline void RecordReadbackSite(uint64_t vaddr) {
+	++ReadbackSites()[{vaddr >> 16u, g_current_reason}];
+}
+
+inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed) {
+	auto&    history = GetWriteHistory();
+	GpuWrite found;
+	for (size_t i = 1; i <= std::min(history.next, history.writes.size()); ++i) {
+		const auto& write = history.writes[(history.next - i) % history.writes.size()];
+		if (write.vaddr < vaddr + size && vaddr < write.vaddr + write.size) {
+			found = write;
+			break;
+		}
+	}
+	auto& reads = history.reads[{g_current_reason, found.writer, found.hash, g_reader.shader, g_reader.uses}];
+	reads.count++;
+	reads.unchanged += changed ? 0 : 1;
+	reads.vaddr = vaddr;
+	reads.size  = found.size;
+}
+
+inline void RecordPeak(std::atomic<uint64_t>& peak, uint64_t value) noexcept {
+	auto known = peak.load(std::memory_order_relaxed);
+	while (known < value && !peak.compare_exchange_weak(known, value, std::memory_order_relaxed)) {
+	}
+}
+
+inline void RecordOrderedAppend(uint64_t groups) noexcept {
+	auto& s = GetStats();
+	s.ordered_append_dispatches.fetch_add(1, std::memory_order_relaxed);
+	s.ordered_append_groups.fetch_add(groups, std::memory_order_relaxed);
+}
+
+inline bool TakePrintInterval(double& out_seconds) noexcept {
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point last = Clock::now();
+	const auto               now  = Clock::now();
+	const double             sec  = std::chrono::duration<double>(now - last).count();
+	if (sec < 2.0) {
+		return false;
+	}
+	last        = now;
+	out_seconds = sec;
+	return true;
+}
+
+inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
+	auto& s       = GetStats();
+	const auto gc = s.gc_calls.exchange(0, std::memory_order_relaxed);
+	const auto oa_d = s.ordered_append_dispatches.exchange(0, std::memory_order_relaxed);
+	const auto oa_g = s.ordered_append_groups.exchange(0, std::memory_order_relaxed);
+	std::fprintf(out, "\n[PERF_DIAG %.2fs] gc_calls=%llu (%.1f/s) ordered_append=%llu dispatches (%llu groups)\n",
+	             seconds, static_cast<unsigned long long>(gc), gc / seconds,
+	             static_cast<unsigned long long>(oa_d), static_cast<unsigned long long>(oa_g));
+	std::fprintf(out, "  WAITS:\n");
+	for (size_t i = 0; i < kReasonCount; ++i) {
+		const auto cnt = s.wait_count[i].exchange(0, std::memory_order_relaxed);
+		const auto ns  = s.wait_ns[i].exchange(0, std::memory_order_relaxed);
+		if (cnt == 0 && ns == 0) {
+			continue;
+		}
+		const double ms_total = static_cast<double>(ns) / 1e6;
+		const double ms_per_s = ms_total / seconds;
+		const double avg_ms   = cnt > 0 ? ms_total / static_cast<double>(cnt) : 0.0;
+		std::fprintf(out, "    %-20s: %6llu waits (%6.1f/s) | %7.1f ms/s (avg %.2f ms)\n",
+		             WaitReasonName(static_cast<WaitReason>(i)),
+		             static_cast<unsigned long long>(cnt), cnt / seconds, ms_per_s, avg_ms);
+	}
+	std::fprintf(out, "  BUFFER_DOWNLOADS:\n");
+	for (size_t i = 0; i < kReasonCount; ++i) {
+		const auto cnt   = s.dl_count[i].exchange(0, std::memory_order_relaxed);
+		const auto bytes = s.dl_bytes[i].exchange(0, std::memory_order_relaxed);
+		if (cnt == 0 && bytes == 0) {
+			continue;
+		}
+		const double mb_s = static_cast<double>(bytes) / (1024.0 * 1024.0) / seconds;
+		std::fprintf(out, "    %-20s: %6llu calls (%6.1f/s) | %7.2f MB/s\n",
+		             WaitReasonName(static_cast<WaitReason>(i)),
+		             static_cast<unsigned long long>(cnt), cnt / seconds, mb_s);
+	}
+	const auto path = [&](ReadbackPath p) {
+		return s.readback_paths[static_cast<size_t>(p)].exchange(0, std::memory_order_relaxed) /
+		       seconds;
+	};
+	std::fprintf(out,
+	             "  READBACK_PATHS: transfer_ready=%.1f/s transfer_pending=%.1f/s deferred=%.1f/s "
+	             "guest_transfer=%.1f/s drain=%.1f/s | early submits: idle=%.1f/s hot=%.1f/s\n",
+	             path(ReadbackPath::TransferReady), path(ReadbackPath::TransferPending),
+	             path(ReadbackPath::Deferred), path(ReadbackPath::GuestTransfer),
+	             path(ReadbackPath::Drain),
+	             s.idle_submits.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds);
+	constexpr double MB = 1024.0 * 1024.0;
+	std::fprintf(out,
+	             "  GPU_SRT_WORDS: %.1f/s copied without a wait | peaks since start: upload %.1f "
+	             "MB/frame, LDS %.1f MB, tiler scratch %.1f MB\n",
+	             s.gpu_srt_words.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.upload_frame_peak.load(std::memory_order_relaxed) / MB,
+	             s.lds_peak.load(std::memory_order_relaxed) / MB,
+	             s.scratch_peak.load(std::memory_order_relaxed) / MB);
+	auto&                                                            history = GetWriteHistory();
+	std::vector<std::pair<uint32_t, decltype(history.reads)::const_iterator>> readers;
+	for (auto it = history.reads.cbegin(); it != history.reads.cend(); ++it) {
+		readers.emplace_back(it->second.count, it);
+	}
+	std::ranges::sort(readers, std::greater {}, &decltype(readers)::value_type::first);
+	readers.resize(std::min<size_t>(readers.size(), 8));
+	constexpr const char* writer_names[] {"unknown", "shader", "fill", "copy", "image", "merge"};
+	std::fprintf(out, "  GPU_THREAD_READS by writer:\n");
+	for (const auto& [count, it]: readers) {
+		const auto& [reason, writer, hash, reader, uses] = it->first;
+		std::fprintf(out,
+		             "    %-16s <- %s 0x%016llx x%u (unchanged %u) last 0x%llx of a %.1f KB write | "
+		             "read by 0x%016llx as%s%s%s%s%s%s\n",
+		             WaitReasonName(reason), writer_names[static_cast<size_t>(writer)],
+		             static_cast<unsigned long long>(hash), count, it->second.unchanged,
+		             static_cast<unsigned long long>(it->second.vaddr), it->second.size / 1024.0,
+		             static_cast<unsigned long long>(reader), (uses & 1u) != 0 ? " pointer" : "",
+		             (uses & 2u) != 0 ? " condition" : "", (uses & 4u) != 0 ? " descriptor" : "",
+		             (uses & 8u) != 0 ? " selector" : "", (uses & 16u) != 0 ? " computed" : "",
+		             uses == 0 ? " table or arguments" : "");
+	}
+	history.reads.clear();
+	std::fprintf(out, "  COMMAND_PROCESSOR_READS of GPU data:");
+	for (const auto& [opcode, read]: history.cp_reads) {
+		std::fprintf(out, " op 0x%02x x%u last 0x%llx", opcode, read.first,
+		             static_cast<unsigned long long>(read.second));
+	}
+	history.cp_reads.clear();
+	std::fprintf(out,
+	             "\n  COMPUTE: barriers=%.1f/s overlapped=%.1f/s | draw counts read by the GPU=%.1f/s\n",
+	             s.compute_barriers.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds);
+	std::vector<std::pair<uint32_t, std::pair<uint64_t, WaitReason>>> top;
+	for (const auto& [site, count]: ReadbackSites()) {
+		top.emplace_back(count, site);
+	}
+	std::fprintf(out, "  READBACK_SITES (%zu 64K blocks):", top.size());
+	std::ranges::sort(top, std::greater {});
+	top.resize(std::min<size_t>(top.size(), 8));
+	for (const auto& [count, site]: top) {
+		std::fprintf(out, " 0x%llx/%s x%u", static_cast<unsigned long long>(site.first << 16u),
+		             WaitReasonName(site.second), count);
+	}
+	std::fprintf(out, "\n");
+	ReadbackSites().clear();
+}
+
+} // namespace Libs::Graphics::PerfDiag
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PERFDIAG_H_

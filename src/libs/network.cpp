@@ -3439,6 +3439,30 @@ int KYTY_SYSV_ABI HttpGetResponseContentLength(int request_id, int* result,
 	return send_result;
 }
 
+int KYTY_SYSV_ABI HttpReadData(int request_id, void* data, size_t size) {
+	PRINT_NAME();
+
+	LOGF("\t request_id = %d\n"
+	     "\t data       = 0x%016" PRIx64 "\n"
+	     "\t size       = %" PRIu64 "\n",
+	     request_id, reinterpret_cast<uint64_t>(data), static_cast<uint64_t>(size));
+
+	if (data == nullptr) {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+
+	EXIT_IF(g_net == nullptr);
+
+	int send_result = HTTP_ERROR_BEFORE_SEND;
+	if (!g_net->HttpGetRequestResponse(Network::Id(request_id), &send_result, nullptr, nullptr,
+	                                   nullptr, nullptr)) {
+		return HTTP_ERROR_INVALID_ID;
+	}
+
+	// Responses have no body, so a successful read is at its end (0 bytes).
+	return send_result;
+}
+
 int KYTY_SYSV_ABI HttpCreateConnection(int tmpl_id, const char* server_name, const char* scheme,
                                        uint16_t port, int enable_keep_alive) {
 	PRINT_NAME();
@@ -4300,6 +4324,29 @@ int KYTY_SYSV_ABI NpRegisterPlusEventCallback(void* /*callback*/, void* /*userda
 
 int KYTY_SYSV_ABI NpRegisterPremiumEventCallback(void* /*callback*/, void* /*userdata*/) {
 	PRINT_NAME();
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI NpUnregisterPremiumEventCallback() {
+	PRINT_NAME();
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI NpNotifyPremiumFeature(const NpCheckPremiumParameter* param) {
+	PRINT_NAME();
+
+	if (param == nullptr) {
+		return np_error_invalid_argument;
+	}
+	if (param->size < sizeof(NpCheckPremiumParameter)) {
+		return np_error_invalid_size;
+	}
+
+	LOGF("\t user_id  = %d\n"
+	     "\t features = 0x%016" PRIx64 "\n",
+	     param->user_id, param->features);
 
 	return OK;
 }

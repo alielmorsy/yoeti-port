@@ -247,6 +247,7 @@ LIB_DEFINE(InitAudio_1_AudioIn) {
 	LIB_FUNC("Jh6WbHhnI68", AudioIn::AudioInClose);
 	LIB_FUNC("LozEOU8+anM", AudioIn::AudioInInput);
 	LIB_FUNC("BohEAQ7DlUE", AudioIn::AudioInGetSilentState);
+	LIB_FUNC("X+4jdIS75P0", AudioIn::AudioInIsPadEmbeddedMic);
 }
 
 } // namespace LibAudioIn
@@ -259,6 +260,17 @@ namespace VoiceQoS = Audio::VoiceQoS;
 
 LIB_DEFINE(InitAudio_1_VoiceQoS) {
 	LIB_FUNC("U8IfNl6-Css", VoiceQoS::VoiceQoSInit);
+	LIB_FUNC("ATRGkmbolVM", VoiceQoS::VoiceQoSEnd);
+	LIB_FUNC("lvNClhNHzxI", VoiceQoS::VoiceQoSCreateLocalEndpoint);
+	LIB_FUNC("kE0kdvcHTiY", VoiceQoS::VoiceQoSDeleteLocalEndpoint);
+	LIB_FUNC("iqQQW2cBmWU", VoiceQoS::VoiceQoSCreateRemoteEndpoint);
+	LIB_FUNC("H4zqFaDhHW4", VoiceQoS::VoiceQoSDeleteRemoteEndpoint);
+	LIB_FUNC("kLU6hhXsa2A", VoiceQoS::VoiceQoSConnect);
+	LIB_FUNC("j9Xt85krooc", VoiceQoS::VoiceQoSDisconnect);
+	LIB_FUNC("F7wS7FbfumQ", VoiceQoS::VoiceQoSSetLocalEndpointAttribute);
+	LIB_FUNC("cpC-zyHoMik", VoiceQoS::VoiceQoSSetRemoteEndpointAttribute);
+	LIB_FUNC("PWokFqab5q4", VoiceQoS::VoiceQoSReadPacket);
+	LIB_FUNC("SpxLratrO1Q", VoiceQoS::VoiceQoSWritePacket);
 }
 
 } // namespace LibVoiceQoS

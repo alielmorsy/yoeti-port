@@ -7,13 +7,58 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <queue>
+#include <span>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader.
+class GpuTimer {
+public:
+	explicit GpuTimer(CommandScheduler& scheduler): m_scheduler(scheduler) {}
+	~GpuTimer();
+	KYTY_CLASS_NO_COPY(GpuTimer);
+
+	[[nodiscard]] static bool ProfileEnabled();
+	void                      BeginBuffer();
+	void                      EndBuffer();
+	// Returns the span for EndSpan, or 0 when it is not timed.
+	[[nodiscard]] uint32_t    BeginSpan(uint64_t shader);
+	void                      EndSpan(uint32_t span);
+	// Prints what finished since the last call.
+	void                      Print(FILE* out, double seconds, uint64_t frames);
+
+private:
+	static constexpr uint32_t Blocks      = 512;
+	static constexpr uint32_t SpansPerRun = 256; // Including the submission's own span.
+
+	struct Block {
+		uint64_t              tick = 0; // 0 while its queries are unused.
+		std::vector<uint64_t> shaders;
+	};
+
+	void Collect();
+
+	CommandScheduler&         m_scheduler;
+	vk::QueryPool             m_pool       = nullptr;
+	uint32_t                  m_spans      = 0; // Per block; 0 before the first use.
+	std::array<Block, Blocks> m_blocks;
+	uint32_t                  m_next       = 0;
+	uint32_t                  m_oldest     = 0;
+	bool                      m_open       = false;
+	uint64_t                  m_last_end   = 0;
+	uint64_t                  m_busy       = 0; // Device ticks.
+	uint64_t                  m_buffers    = 0;
+	uint64_t                  m_skipped    = 0;
+	std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> m_shaders; // Ticks, spans.
+};
 
 class CommandScheduler {
 public:
@@ -25,9 +70,23 @@ public:
 	void           EndRendering() { m_command.EndRendering(); }
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
+	void           FlushFrame();
+	void           QueueBuffer();
+	// Before a draw or dispatch: submits the recorded work once enough of it waits on an idle GPU,
+	// so that a later readback does not find all of it still ahead.
+	void           CountWork();
+	// Between packets: submits the recorded work if it holds enough draws or dispatches.
+	void           SubmitRecorded();
 	void           Finish();
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
+	[[nodiscard]] bool CoalesceSubmitEnabled() const noexcept { return m_coalesce_submit; }
+	[[nodiscard]] bool PoolReuseEnabled() const noexcept { return m_pool_reuse; }
+	[[nodiscard]] bool ParallelCpEnabled() const noexcept { return m_parallel_cp; }
+	[[nodiscard]] bool HasPendingSubmit() const noexcept { return !m_pending_buffers.empty(); }
+	// Caller-thread only: workers must never mutate command pools.
+	[[nodiscard]] vk::CommandBuffer AcquireThreadCommandBuffer(uint32_t thread_index);
+	void                            EnqueueRecordedBuffers(std::span<const vk::CommandBuffer> buffers);
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
@@ -46,6 +105,7 @@ public:
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
+	[[nodiscard]] GpuTimer&        GetGpuTimer() noexcept { return m_gpu_timer; }
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
@@ -54,23 +114,47 @@ public:
 private:
 	class CommandPool {
 	public:
-		CommandPool(GraphicContext& graphics, MasterSemaphore& master);
+		CommandPool(GraphicContext& graphics, MasterSemaphore& master, bool use_slots);
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
 		vk::CommandBuffer Commit();
+		// Caller-thread only: acquires from active slot's per-thread eTransient pool.
+		vk::CommandBuffer AcquireThreadBuffer(uint32_t thread_index);
+		void              AdvanceFrameSlot(uint64_t submitted_tick);
 
 	private:
-		static constexpr size_t GrowStep = 4;
+		static constexpr size_t GrowStep     = 4;
+		static constexpr size_t InitialSlots = 4;
 
-		size_t Grow();
+		struct ThreadPool {
+			vk::CommandPool                pool = nullptr;
+			std::vector<vk::CommandBuffer> buffers;
+			size_t                         next = 0;
+		};
+
+		struct PoolSlot {
+			vk::CommandPool                pool = nullptr;
+			std::vector<vk::CommandBuffer> buffers;
+			size_t                         next      = 0;
+			uint64_t                       last_tick = 0;
+			std::vector<ThreadPool>        thread_pools;
+		};
+
+		size_t   Grow();
+		PoolSlot CreateSlot(vk::CommandPoolCreateFlags flags);
+		void     GrowSlot(PoolSlot& slot);
+		void     GrowThreadPool(ThreadPool& tp);
 
 		GraphicContext&                m_graphics;
 		MasterSemaphore&               m_master;
-		vk::CommandPool                m_pool = nullptr;
+		bool                           m_use_slots = false;
+		vk::CommandPool                m_pool      = nullptr;
 		std::vector<vk::CommandBuffer> m_buffers;
 		std::vector<uint64_t>          m_ticks;
 		size_t                         m_hint = 0;
+		std::vector<PoolSlot>          m_slots;
+		size_t                         m_active_slot = 0;
 	};
 
 	enum class OperationState { Open, Draining, Closed };
@@ -80,17 +164,29 @@ private:
 		uint64_t                     tick = 0;
 	};
 
-	void BeginNext();
-	void PriorityOperationsThread(std::stop_token stop);
-	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
-	void RunOperation(Common::UniqueFunction<void>&& operation);
+	void     BeginNext();
+	uint64_t SubmitBatched2(SubmitInfo submit);
+	void     PriorityOperationsThread(std::stop_token stop);
+	void     QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
+	void     RunOperation(Common::UniqueFunction<void>&& operation);
 
-	MasterSemaphore              m_master;
-	RenderContext&               m_context;
-	GraphicContext&              m_graphics;
-	CommandPool                  m_command_pool;
-	CommandBuffer                m_command;
-	DynamicState                 m_dynamic_state;
+	MasterSemaphore                          m_master;
+	RenderContext&                           m_context;
+	GraphicContext&                          m_graphics;
+	bool                                     m_coalesce_submit = false;
+	bool                                     m_pool_reuse      = false;
+	bool                                     m_parallel_cp     = false;
+	bool                                     m_early_submit    = false;
+	uint64_t                                 m_work_tick       = 0; // Tick m_work counts for.
+	uint32_t                                 m_work            = 0; // Draws and dispatches.
+	CommandPool                              m_command_pool;
+	CommandBuffer                            m_command;
+	GpuTimer                                 m_gpu_timer;
+	DynamicState                             m_dynamic_state;
+	std::vector<vk::CommandBuffer>           m_pending_buffers;
+	std::vector<vk::CommandBufferSubmitInfo> m_submit_cmd_infos;
+	std::vector<vk::SemaphoreSubmitInfo>     m_submit_wait_infos;
+	std::vector<vk::SemaphoreSubmitInfo>     m_submit_signal_infos;
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

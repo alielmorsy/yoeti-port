@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -231,7 +233,7 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
 
 class Swapchain final {
 public:
-	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
+	enum class Status : uint8_t { Success, Recreate, SurfaceLost, ImageUnavailable };
 
 	explicit Swapchain(WindowContext& window): m_window(window) {}
 	~Swapchain();
@@ -285,6 +287,7 @@ private:
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
+	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
 };
 
 struct Presenter::Impl {
@@ -321,6 +324,18 @@ struct Presenter::Impl {
 		auto&      image      = cache.GetImage(image_id);
 		image.usage.video_out = true;
 		cache.UpdateImage(image_id);
+		// DIAG (black-screen hunt): is the presented image the game's GPU-modified render
+		// target, or an empty/black surface? If render_target/gpu_modified are true and extent
+		// is 3840x2160, the source holds content and the black is downstream (present/colorspace);
+		// if false, the lookup is not resolving to the drawn image. Remove once diagnosed.
+		if (Config::GraphicsDebugDumpEnabled()) {
+			LOGF("VideoOut resolve: addr=0x%016" PRIx64 " backing=%ux%u rt=%d vo=%d gpu_mod=%d "
+			     "cpu_dirty=%d buf_mod=%d\n",
+			     info.data.address, image.backing.extent.width, image.backing.extent.height,
+			     static_cast<int>(image.usage.render_target), static_cast<int>(image.usage.video_out),
+			     static_cast<int>(image.IsGpuModified()), static_cast<int>(image.IsCpuDirty()),
+			     static_cast<int>(image.IsBufferModified()));
+		}
 		return image;
 	}
 	void Present();
@@ -573,13 +588,38 @@ bool Swapchain::NeedsResize() const {
 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
 }
 
+// KYTY_PRESENT_ACQUIRE_TIMEOUT=1 (default off): bound native Vulkan image acquisition to 250 ms.
+// When WSI has no image, let the next guest flip retry acquisition without recreating the
+// swapchain or consuming the acquire semaphore.
+static bool PresentAcquireTimeoutEnabled() noexcept {
+	static const bool enabled = []() {
+		const char* env = std::getenv("KYTY_PRESENT_ACQUIRE_TIMEOUT");
+		return env != nullptr && std::strcmp(env, "1") == 0;
+	}();
+	return enabled;
+}
+
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
-	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
-	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
-	    &m_image_index);
+	const bool     bounded = PresentAcquireTimeoutEnabled();
+	const uint64_t timeout = bounded ? uint64_t {250'000'000} : std::numeric_limits<uint64_t>::max();
+	const auto     result  = m_window.graphic_ctx.device.acquireNextImageKHR(
+        m_handle, timeout, m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	if (bounded && (result == vk::Result::eTimeout || result == vk::Result::eNotReady)) {
+		// No image was acquired and the acquire semaphore was not signaled. Keep it and the
+		// swapchain intact and retry on the next flip instead of recreating.
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= m_next_acquire_timeout_log) {
+			m_next_acquire_timeout_log = now + std::chrono::seconds(5);
+			LOGF("Vulkan swapchain image unavailable after acquire wait (%s, minimized=%d)\n",
+			     vk::to_string(result).c_str(),
+			     static_cast<int>(m_window.graphic_ctx.screen_width == 0 ||
+			                      m_window.graphic_ctx.screen_height == 0));
+		}
+		return Status::ImageUnavailable;
+	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -995,6 +1035,11 @@ bool Presenter::PresentLastFrame() {
 	return true;
 }
 
+void Presenter::PresentOverlayOnly() {
+	Common::LockGuard lock(m_impl->present_mutex);
+	m_impl->Present();
+}
+
 bool Presenter::IsHdrSupported() const noexcept {
 	return m_impl->swapchain.IsHdrSupported();
 }
@@ -1062,6 +1107,12 @@ void Presenter::Impl::Present() {
 			ScopedTimer acquire_time(Counter::PresentAcquireNs);
 			return swapchain.AcquireNextImage(present_scheduler);
 		}();
+		if (status == Swapchain::Status::ImageUnavailable) {
+			// No image acquired and no acquire semaphore signaled. Keep the frame slot, swapchain
+			// and guest flip completion intact so the next flip can retry acquisition.
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
+			return;
+		}
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;

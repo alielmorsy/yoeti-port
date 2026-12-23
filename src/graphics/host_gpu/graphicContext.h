@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <span>
@@ -40,6 +41,7 @@ struct GraphicContext {
 	bool                               r4g4b4a4_render_targets               = false;
 	bool                               conditional_rendering_enabled         = false;
 	bool                               sampler_filter_minmax_enabled         = false;
+	bool                               draw_indirect_count_enabled           = false;
 	bool                               occlusion_queries_enabled             = false;
 	bool                               occlusion_query_precise_enabled       = false;
 	bool                               supports_block_texel_view              = false;
@@ -54,6 +56,11 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// A copy-only family's queue for buffer readbacks, or null. Only the GPU thread submits to it.
+	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
+	vk::Queue                          transfer_queue        = nullptr;
+	// Partially resident buffers whose unbound ranges read zero, bound on `queue`.
+	bool                               sparse_buffers_enabled = false;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -111,21 +118,39 @@ struct GraphicContext {
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	// Bytes of host-heap blocks the host cannot map. NVIDIA charges them to the device heap.
+	[[nodiscard]] uint64_t GetHiddenHostBlocks() const;
+	// The first copy-only queue family, or -1. KYTY_TRANSFER_READBACK=0 hides it.
+	[[nodiscard]] static uint32_t FindTransferQueueFamily(vk::PhysicalDevice device);
+	// Whether `family` can bind sparse buffers whose unbound ranges read zero.
+	// KYTY_SPARSE_BDA=0 turns them off.
+	[[nodiscard]] static bool SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t family);
 
 	struct HeapUsage {
 		uint64_t usage        = 0; // Whole process, as reported by VK_EXT_memory_budget.
 		uint64_t budget       = 0;
 		uint32_t allocations  = 0;
+		uint64_t allocated    = 0; // Bytes in VMA allocations.
+		uint64_t blocks       = 0; // Bytes in the VkDeviceMemory blocks holding them.
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
-	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// Block-compressed textures beyond their share of device memory go to system memory, so that
+	// render targets and buffers, which the GPU reads and writes far more, stay in device memory.
+	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
+	                                   bool texture = false);
+	[[nodiscard]] bool     IsDeviceLocal(uint32_t memory_type) const {
+		return static_cast<bool>(physical_device_memory_properties.memoryTypes[memory_type].propertyFlags &
+		                         vk::MemoryPropertyFlagBits::eDeviceLocal);
+	}
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
 
 private:
+	uint64_t              m_texture_device_limit = UINT64_MAX;
+	std::atomic<uint64_t> m_texture_device_bytes {0};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;
@@ -157,6 +182,7 @@ struct VulkanImage {
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
+	uint64_t                     texture_device_bytes = 0; // Counted against the textures' share.
 };
 
 

@@ -41,6 +41,9 @@ class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+	// A partially resident buffer; the owner binds its memory.
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::BufferUsageFlags flags,
+	       uint64_t size);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 

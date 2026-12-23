@@ -15,6 +15,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -647,6 +648,19 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
+			if (Libs::LibKernel::Memory::NeedsGpuReadback(info->r10, sizeof(value)) &&
+			    Libs::Graphics::ShaderRecompiler::IR::DeferSrtWalkerLoad(info->exception_address,
+			                                                             info->r10)) {
+				Libs::Graphics::PerfDiag::GetStats().gpu_srt_words.fetch_add(
+				    1, std::memory_order_relaxed);
+				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
+				return true;
+			}
+			Libs::Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
+			    Libs::Graphics::PerfDiag::WaitReason::SrtWalkerFault);
+			Libs::Graphics::PerfDiag::g_reader = {
+			    Libs::Graphics::ShaderRecompiler::IR::LastWalkedShader(),
+			    Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadUses(info->exception_address)};
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

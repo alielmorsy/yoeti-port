@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -21,6 +22,52 @@ struct SystemOverlayVisualState {
 	bool     active;
 	uint64_t revision;
 };
+
+enum class ShaderWarmUpPhase : uint8_t {
+	Idle,
+	ReadingCache,
+	LoadingModules,
+	CompilingPipelines,
+	SavingCache,
+};
+
+struct ShaderWarmUpSnapshot {
+	bool              active          = false;
+	ShaderWarmUpPhase phase           = ShaderWarmUpPhase::Idle;
+	uint32_t          loaded_programs = 0;
+	uint32_t          loaded_modules  = 0;
+	uint32_t          done_pipelines  = 0;
+	uint32_t          total_pipelines = 0;
+	uint32_t          threads         = 0;
+	uint64_t          elapsed_ms      = 0;
+	uint64_t          file_bytes      = 0;
+};
+
+struct ShaderCompileHudSnapshot {
+	uint64_t compiled_count         = 0;
+	uint32_t active_compiles        = 0;
+	uint32_t last_pipeline_ms       = 0;
+	int64_t  last_compile_steady_ms = 0;
+	uint64_t current_shader_id      = 0;
+	bool     upscaler               = false;
+};
+
+void                                   SetShaderWarmUpActive(bool active, uint32_t threads) noexcept;
+void                                   SetShaderWarmUpPhase(ShaderWarmUpPhase phase) noexcept;
+void                                   SetShaderWarmUpFileBytes(uint64_t file_bytes) noexcept;
+void                                   SetShaderWarmUpLoadedCounts(uint32_t programs,
+                                                                   uint32_t modules) noexcept;
+void                                   SetShaderWarmUpPipelineCounts(uint32_t done,
+                                                                     uint32_t total) noexcept;
+void                                   IncrementShaderWarmUpPipelinesDone() noexcept;
+[[nodiscard]] bool                     IsShaderWarmUpActive() noexcept;
+[[nodiscard]] ShaderWarmUpSnapshot     GetShaderWarmUpSnapshot() noexcept;
+
+void                                   BeginLiveShaderCompile(uint64_t shader_id = 0,
+                                                              bool     upscaler  = false) noexcept;
+void                                   EndLiveShaderCompile(uint32_t duration_ms,
+                                                            bool     count_as_compiled) noexcept;
+[[nodiscard]] ShaderCompileHudSnapshot GetShaderCompileHudSnapshot() noexcept;
 
 void                     InitializeSplashScreen(const std::filesystem::path& sce_sys);
 void                     HideSplashScreen();

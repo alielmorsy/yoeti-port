@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -48,6 +50,22 @@ bool GraphicContext::CreateAllocator() {
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
+	}
+	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		// Other device memory needs about 7.5 GiB, so cards up to 8 GiB reserve none for textures.
+		// NVIDIA drivers still keep host-placed textures in video memory while there is room.
+		constexpr uint64_t others = 7680ull << 20u;
+		uint64_t           local  = 0;
+		for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+			const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
+			if (properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+				local = std::max<uint64_t>(local, properties.size);
+			}
+		}
+		m_texture_device_limit = local > 8192ull << 20u ? local - others : 0;
+		if (const auto* limit = std::getenv("KYTY_TEXTURE_VRAM_MB"); limit != nullptr) {
+			m_texture_device_limit = std::strtoull(limit, nullptr, 10) << 20u;
+		}
 	}
 	return true;
 }
@@ -109,10 +127,53 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 		heaps[heap] = {.usage        = budgets[heap].usage,
 		               .budget       = budgets[heap].budget,
 		               .allocations  = budgets[heap].statistics.allocationCount,
+		               .allocated    = budgets[heap].statistics.allocationBytes,
+		               .blocks       = budgets[heap].statistics.blockBytes,
 		               .device_local = static_cast<bool>(properties.flags &
 		                                                 vk::MemoryHeapFlagBits::eDeviceLocal)};
 	}
 	return count;
+}
+
+static bool DisabledByEnvironment(const char* name) {
+	const auto* value = std::getenv(name);
+	return value != nullptr && value[0] == '0';
+}
+
+uint32_t GraphicContext::FindTransferQueueFamily(vk::PhysicalDevice device) {
+	if (DisabledByEnvironment("KYTY_TRANSFER_READBACK")) {
+		return static_cast<uint32_t>(-1);
+	}
+	const auto families = device.getQueueFamilyProperties();
+	for (uint32_t family = 0; family < families.size(); family++) {
+		const auto flags = families[family].queueFlags;
+		if (families[family].queueCount != 0 && (flags & vk::QueueFlagBits::eTransfer) &&
+		    !(flags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute))) {
+			return family;
+		}
+	}
+	return static_cast<uint32_t>(-1);
+}
+
+bool GraphicContext::SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t family) {
+	const auto families = device.getQueueFamilyProperties();
+	const auto features = device.getFeatures();
+	return !DisabledByEnvironment("KYTY_SPARSE_BDA") && family < families.size() &&
+	       (families[family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
+	       features.sparseBinding && features.sparseResidencyBuffer &&
+	       device.getProperties().sparseProperties.residencyNonResidentStrict;
+}
+
+uint64_t GraphicContext::GetHiddenHostBlocks() const {
+	VmaTotalStatistics statistics {};
+	vmaCalculateStatistics(allocator, &statistics);
+	uint64_t bytes = 0;
+	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
+		if (!physical_device_memory_properties.memoryTypes[type].propertyFlags) {
+			bytes += statistics.memoryType[type].statistics.blockBytes;
+		}
+	}
+	return bytes;
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
@@ -146,24 +207,33 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
+                                 bool texture) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
 	VmaAllocationCreateInfo alloc_info {};
-	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	// Not WITHIN_BUDGET: that would silently put late images, mostly render targets, in system
+	// memory.
+	alloc_info.usage = texture && m_texture_device_bytes >= m_texture_device_limit
+	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
+	VmaAllocationInfo allocated {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	const auto        result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	                   &alloc_info, &native_image, &image.allocation, &allocated));
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
 		return false;
 	}
 
+	if (texture && IsDeviceLocal(allocated.memoryType)) {
+		image.texture_device_bytes = allocated.size;
+		m_texture_device_bytes += allocated.size;
+	}
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
 	image.extent     = image_info.extent;
@@ -183,6 +253,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
 	vmaDestroyImage(allocator, image.image, image.allocation);
+	m_texture_device_bytes -= std::exchange(image.texture_device_bytes, 0);
 	image.image      = nullptr;
 	image.allocation = nullptr;
 }

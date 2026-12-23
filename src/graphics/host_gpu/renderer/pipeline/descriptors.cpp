@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -32,8 +33,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -43,7 +48,91 @@ namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
+struct DescriptorStats {
+	std::atomic<uint64_t> pipelines_push {0};
+	std::atomic<uint64_t> pipelines_fallback {0};
+	std::atomic<uint64_t> descriptor_count_sum {0};
+	std::atomic<uint64_t> descriptor_count_max {0};
+	std::atomic<uint64_t> commit_calls {0};
+	std::atomic<uint64_t> commit_empty {0};
+	std::atomic<uint64_t> draws_push {0};
+	std::atomic<uint64_t> draws_fallback {0};
+	std::atomic<uint64_t> update_descriptor_writes {0};
+	std::atomic<uint64_t> transit_barriers {0};
+	std::atomic<uint32_t> max_push_descriptors {0};
+	std::once_flag        init_once;
+};
+
+DescriptorStats& GetDescriptorStats() noexcept {
+	static DescriptorStats stats;
+	return stats;
+}
+
+void DumpDescriptorStats() {
+	const auto&    stats     = GetDescriptorStats();
+	const uint64_t p_push    = stats.pipelines_push.load(std::memory_order_relaxed);
+	const uint64_t p_fb      = stats.pipelines_fallback.load(std::memory_order_relaxed);
+	const uint64_t p_total   = p_push + p_fb;
+	const uint64_t desc_sum  = stats.descriptor_count_sum.load(std::memory_order_relaxed);
+	const uint64_t desc_max  = stats.descriptor_count_max.load(std::memory_order_relaxed);
+	const double   desc_avg  = p_total != 0 ? static_cast<double>(desc_sum) / static_cast<double>(p_total) : 0.0;
+	const uint64_t commits   = stats.commit_calls.load(std::memory_order_relaxed);
+	const uint64_t empty     = stats.commit_empty.load(std::memory_order_relaxed);
+	const uint64_t d_push    = stats.draws_push.load(std::memory_order_relaxed);
+	const uint64_t d_fb      = stats.draws_fallback.load(std::memory_order_relaxed);
+	const uint64_t upd_wr    = stats.update_descriptor_writes.load(std::memory_order_relaxed);
+	const uint64_t transits  = stats.transit_barriers.load(std::memory_order_relaxed);
+	LOGF("[DescStats] pipelines=%" PRIu64 " (push=%" PRIu64 " fallback=%" PRIu64
+	     ") desc_count avg=%.1f max=%" PRIu64 " | commits=%" PRIu64 " (empty=%" PRIu64
+	     " push=%" PRIu64 " fallback=%" PRIu64 ") update_writes=%" PRIu64 " transits=%" PRIu64 "\n",
+	     p_total, p_push, p_fb, desc_avg, desc_max, commits, empty, d_push, d_fb, upd_wr, transits);
+}
+
+void UpdateMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+	uint64_t cur = target.load(std::memory_order_relaxed);
+	while (value > cur &&
+	       !target.compare_exchange_weak(cur, value, std::memory_order_relaxed,
+	                                     std::memory_order_relaxed)) {
+	}
+}
+
 } // namespace
+
+bool DescriptorStatsEnabled() noexcept {
+	static const bool enabled = []() {
+		const char* env = std::getenv("KYTY_DESC_STATS");
+		return env != nullptr && std::strcmp(env, "1") == 0;
+	}();
+	return enabled;
+}
+
+// A/B measurement kill-switch ONLY (not a performance feature).
+// Default (unset or anything other than "0") keeps push descriptors enabled.
+bool PushDescriptorsAllowed() noexcept {
+	static const bool allowed = []() {
+		const char* env = std::getenv("KYTY_PUSH_DESCRIPTORS");
+		return env == nullptr || std::strcmp(env, "0") != 0;
+	}();
+	return allowed;
+}
+
+void RecordPipelineDescriptorLayout(uint64_t descriptor_count, uint32_t max_push_descriptors,
+                                    bool uses_push_descriptors) {
+	auto& stats = GetDescriptorStats();
+	std::call_once(stats.init_once, [max_push_descriptors, &stats]() {
+		stats.max_push_descriptors.store(max_push_descriptors, std::memory_order_relaxed);
+		LOGF("[DescStats] init max_push_descriptors=%u push_allowed=%d\n", max_push_descriptors,
+		     PushDescriptorsAllowed() ? 1 : 0);
+		std::atexit(DumpDescriptorStats);
+	});
+	if (uses_push_descriptors) {
+		stats.pipelines_push.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		stats.pipelines_fallback.fetch_add(1, std::memory_order_relaxed);
+	}
+	stats.descriptor_count_sum.fetch_add(descriptor_count, std::memory_order_relaxed);
+	UpdateMax(stats.descriptor_count_max, descriptor_count);
+}
 
 vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 	const auto image_class = ShaderRecompiler::IR::ImageBindingResourceClass(kind);
@@ -762,6 +851,9 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 		const auto& program  = prepared.runtime->module->info;
 		const auto& snapshot = *prepared.runtime->resources;
 		const auto& layout   = program.bindings;
+		for (const auto& [index, address]: snapshot.gpu_srt_words) {
+			(void)cache.FindBuffer(address, sizeof(uint32_t));
+		}
 		prepared.buffer_sources.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
 			continue;
@@ -815,6 +907,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
 
+	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Shader, program.shader_hash);
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
 	          prepared.shader_data.end(), 0);
@@ -836,6 +929,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
+		m_context.GetBufferCache().CopyWordsToStream(snapshot.gpu_srt_words,
+		                                             prepared.flattened_srt.offset);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
@@ -941,7 +1036,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
-	auto                           vk_buffer              = buffer.Handle();
+	auto                           vk_buffer              = buffer.Native();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -1016,6 +1111,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              range, vk_buffer);
 			} else {
 				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+			}
+			if (DescriptorStatsEnabled()) {
+				GetDescriptorStats().transit_barriers.fetch_add(1, std::memory_order_relaxed);
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -1102,12 +1200,32 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                        sizeof(push_data), push_data.dwords.data());
 	}
 
+	if (DescriptorStatsEnabled()) {
+		auto&          stats = GetDescriptorStats();
+		const uint64_t calls = stats.commit_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (m_descriptor_writes.empty()) {
+			stats.commit_empty.fetch_add(1, std::memory_order_relaxed);
+		}
+		if ((calls & 4095u) == 0u) {
+			DumpDescriptorStats();
+		}
+	}
+
 	if (!m_descriptor_writes.empty()) {
 		if (pipeline.uses_push_descriptors) {
+			if (DescriptorStatsEnabled()) {
+				GetDescriptorStats().draws_push.fetch_add(1, std::memory_order_relaxed);
+			}
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
+			if (DescriptorStatsEnabled()) {
+				auto& stats = GetDescriptorStats();
+				stats.draws_fallback.fetch_add(1, std::memory_order_relaxed);
+				stats.update_descriptor_writes.fetch_add(m_descriptor_writes.size(),
+				                                         std::memory_order_relaxed);
+			}
 			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;

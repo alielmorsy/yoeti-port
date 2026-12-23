@@ -68,6 +68,17 @@ int KYTY_SYSV_ABI MsgDialogProgressBarSetMsg(int target, const char* msg);
 
 } // namespace MsgDialog
 
+namespace PlayGoDialog {
+
+int KYTY_SYSV_ABI PlayGoDialogInitialize();
+int KYTY_SYSV_ABI PlayGoDialogTerminate();
+int KYTY_SYSV_ABI PlayGoDialogOpen(const void* param);
+int KYTY_SYSV_ABI PlayGoDialogClose();
+int KYTY_SYSV_ABI PlayGoDialogUpdateStatus();
+int KYTY_SYSV_ABI PlayGoDialogGetResult(void* result);
+
+} // namespace PlayGoDialog
+
 namespace SystemDialog {
 
 enum class Kind { Error, Signin };

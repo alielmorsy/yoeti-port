@@ -1192,6 +1192,13 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 	}
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
+	// S# bit 15 FORCE_UNNORMALIZED selects an unnormalizedCoordinates sampler; pin it per variant so
+	// the emitter can keep OpImageSample* Vulkan-legal (no LOD bias or texel offset, VUID-08611).
+	for (uint32_t i = 0; i < specialization.samplers.size(); i++) {
+		specialization.samplers[i].force_unnormalized =
+		    i < snapshot.samplers.size() && snapshot.samplers[i].dword_count != 0u &&
+		    ((snapshot.samplers[i].dwords[0] >> 15u) & 1u) != 0u;
+	}
 	return true;
 }
 
@@ -1651,7 +1658,13 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+	static const bool gpu_words = [] {
+		const auto* value = std::getenv("KYTY_GPU_SRT");
+		return value == nullptr || value[0] != '0';
+	}();
+	snapshot.gpu_srt_words.clear();
+	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr,
+	             gpu_words ? &snapshot.gpu_srt_words : nullptr)) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
 	}
@@ -1673,7 +1686,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	const auto& fill = program.uniform_fill;
 	auto words = fill.fill.words;
 	std::array<uint32_t, 4> stored {};
-	bool uniform_fill = words != 0;
+	// A fill whose value or size the GPU wrote runs as an ordinary dispatch.
+	const bool fill_known = std::erase_if(snapshot.gpu_srt_words, [](const auto& word) {
+		return word.first == UINT32_MAX;
+	}) == 0u;
+	bool uniform_fill = words != 0 && fill_known;
 	if (uniform_fill && !fill.pattern_size.IsEmpty())
 		uniform_fill = WalkedValue(program, fill.pattern_size, words) && words >= 1 && words <= 4;
 	uint32_t elements = 0;
@@ -1971,6 +1988,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].indirect_root = source.indirect_root;
 		samplers[index].indirect_mapping_offset = source.indirect_mapping_offset;
 		samplers[index].indirect_search_iterations = source.indirect_search_iterations;
+		samplers[index].force_unnormalized = source.force_unnormalized;
 	}
 	for (uint32_t index = 0; index < samplers.size(); ++index) {
 		const auto root = samplers[index].indirect_root;
@@ -2200,7 +2218,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_flat_loads, srt_host_loads, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

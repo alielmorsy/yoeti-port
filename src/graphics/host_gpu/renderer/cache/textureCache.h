@@ -93,7 +93,10 @@ public:
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
+	// GPU thread: returns once every recorded image download over the range is in guest memory.
+	void WaitImageDownloads(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	void DumpDiagStats(FILE* out);
 
 private:
 	struct MetaDataInfo {
@@ -260,8 +263,12 @@ private:
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
+	void ConfigureGarbageCollectionBudget(uint64_t available_budget);
 
-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	// Caller holds m_lock. With unlocked_copy, m_lock is released while the guest bytes are copied
+	// and the download is dropped if the image changed meanwhile, so the caller must not keep
+	// references or iterators into the cache across the call.
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool unlocked_copy = false);
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;
@@ -278,6 +285,7 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	std::vector<WriteBack>                            m_image_downloads; // Not yet published.
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;

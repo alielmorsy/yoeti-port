@@ -3,17 +3,84 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
+#include <functional>
 #include <optional>
 
 namespace Libs::Graphics {
 
+namespace {
+
+[[nodiscard]] bool ReadSchedulerEnvFlag(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+[[nodiscard]] bool ReadSchedulerEnvFlagOff(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && value[0] == '0';
+}
+
+[[nodiscard]] vk::PipelineStageFlags2 ToStageFlags2(vk::PipelineStageFlags stage) {
+	return static_cast<vk::PipelineStageFlags2>(
+	    static_cast<VkPipelineStageFlags2>(static_cast<VkPipelineStageFlags>(stage)));
+}
+
+} // namespace
+
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
-CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
-    : m_graphics(graphics), m_master(master) {
+CommandScheduler::CommandPool::PoolSlot
+CommandScheduler::CommandPool::CreateSlot(vk::CommandPoolCreateFlags flags) {
+	EXIT_IF(m_graphics.queue_family == static_cast<uint32_t>(-1));
+	PoolSlot                  slot {};
+	vk::CommandPoolCreateInfo create {};
+	create.queueFamilyIndex = m_graphics.queue_family;
+	create.flags            = flags;
+	const auto result       = m_graphics.device.createCommandPool(&create, nullptr, &slot.pool);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || slot.pool == nullptr);
+	return slot;
+}
+
+void CommandScheduler::CommandPool::GrowSlot(PoolSlot& slot) {
+	const auto first = slot.buffers.size();
+	slot.buffers.resize(first + GrowStep);
+
+	vk::CommandBufferAllocateInfo allocate {};
+	allocate.commandPool        = slot.pool;
+	allocate.level              = vk::CommandBufferLevel::ePrimary;
+	allocate.commandBufferCount = static_cast<uint32_t>(GrowStep);
+	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, slot.buffers.data() + first) !=
+	        vk::Result::eSuccess);
+}
+
+void CommandScheduler::CommandPool::GrowThreadPool(ThreadPool& tp) {
+	const auto first = tp.buffers.size();
+	tp.buffers.resize(first + GrowStep);
+
+	vk::CommandBufferAllocateInfo allocate {};
+	allocate.commandPool        = tp.pool;
+	allocate.level              = vk::CommandBufferLevel::ePrimary;
+	allocate.commandBufferCount = static_cast<uint32_t>(GrowStep);
+	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, tp.buffers.data() + first) !=
+	        vk::Result::eSuccess);
+}
+
+CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master,
+                                           bool use_slots)
+    : m_graphics(graphics), m_master(master), m_use_slots(use_slots) {
 	EXIT_IF(graphics.queue_family == static_cast<uint32_t>(-1));
+	if (m_use_slots) {
+		m_slots.reserve(InitialSlots);
+		for (size_t i = 0; i < InitialSlots; ++i) {
+			m_slots.push_back(CreateSlot(vk::CommandPoolCreateFlagBits::eTransient));
+		}
+		return;
+	}
 	vk::CommandPoolCreateInfo create {};
 	create.queueFamilyIndex = graphics.queue_family;
 	create.flags            = vk::CommandPoolCreateFlagBits::eTransient |
@@ -23,6 +90,19 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 }
 
 CommandScheduler::CommandPool::~CommandPool() {
+	if (m_use_slots) {
+		for (auto& slot: m_slots) {
+			for (auto& tp: slot.thread_pools) {
+				if (tp.pool != nullptr) {
+					m_graphics.device.destroyCommandPool(tp.pool, nullptr);
+				}
+			}
+			if (slot.pool != nullptr) {
+				m_graphics.device.destroyCommandPool(slot.pool, nullptr);
+			}
+		}
+		return;
+	}
 	m_graphics.device.destroyCommandPool(m_pool, nullptr);
 }
 
@@ -40,7 +120,82 @@ size_t CommandScheduler::CommandPool::Grow() {
 	return first;
 }
 
+void CommandScheduler::CommandPool::AdvanceFrameSlot(uint64_t submitted_tick) {
+	if (!m_use_slots) {
+		return;
+	}
+	auto& current     = m_slots[m_active_slot];
+	current.last_tick = std::max(current.last_tick, submitted_tick);
+
+	auto       gpu_tick = m_master.KnownGpuTick();
+	const auto find_free = [this, &gpu_tick]() -> std::optional<size_t> {
+		for (size_t offset = 1; offset <= m_slots.size(); ++offset) {
+			const size_t candidate = (m_active_slot + offset) % m_slots.size();
+			if (m_slots[candidate].last_tick == 0 || gpu_tick >= m_slots[candidate].last_tick) {
+				return candidate;
+			}
+		}
+		return std::nullopt;
+	};
+
+	auto found = find_free();
+	if (!found) {
+		m_master.Refresh();
+		gpu_tick = m_master.KnownGpuTick();
+		found    = find_free();
+	}
+	if (!found) {
+		m_slots.push_back(CreateSlot(vk::CommandPoolCreateFlagBits::eTransient));
+		found = m_slots.size() - 1;
+	}
+
+	m_active_slot = *found;
+	auto& next    = m_slots[m_active_slot];
+	const auto reset_result =
+	    m_graphics.device.resetCommandPool(next.pool, vk::CommandPoolResetFlags {});
+	EXIT_NOT_IMPLEMENTED(reset_result != vk::Result::eSuccess);
+	next.next = 0;
+
+	for (auto& tp: next.thread_pools) {
+		if (tp.pool != nullptr) {
+			const auto tp_reset =
+			    m_graphics.device.resetCommandPool(tp.pool, vk::CommandPoolResetFlags {});
+			EXIT_NOT_IMPLEMENTED(tp_reset != vk::Result::eSuccess);
+			tp.next = 0;
+		}
+	}
+}
+
+vk::CommandBuffer CommandScheduler::CommandPool::AcquireThreadBuffer(uint32_t thread_index) {
+	EXIT_IF(!m_use_slots);
+	auto& slot = m_slots[m_active_slot];
+	if (thread_index >= slot.thread_pools.size()) {
+		slot.thread_pools.resize(static_cast<size_t>(thread_index) + 1);
+	}
+	auto& tp = slot.thread_pools[thread_index];
+	if (tp.pool == nullptr) {
+		vk::CommandPoolCreateInfo create {};
+		create.queueFamilyIndex = m_graphics.queue_family;
+		create.flags            = vk::CommandPoolCreateFlagBits::eTransient;
+		const auto result       = m_graphics.device.createCommandPool(&create, nullptr, &tp.pool);
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || tp.pool == nullptr);
+	}
+	if (tp.next >= tp.buffers.size()) {
+		GrowThreadPool(tp);
+	}
+	slot.last_tick = std::max(slot.last_tick, m_master.CurrentTick());
+	return tp.buffers[tp.next++];
+}
+
 vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
+	if (m_use_slots) {
+		auto& slot = m_slots[m_active_slot];
+		if (slot.next >= slot.buffers.size()) {
+			GrowSlot(slot);
+		}
+		slot.last_tick = std::max(slot.last_tick, m_master.CurrentTick());
+		return slot.buffers[slot.next++];
+	}
 	auto       gpu_tick = m_master.KnownGpuTick();
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
@@ -76,11 +231,145 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master), m_command(*this),
+      m_coalesce_submit(ReadSchedulerEnvFlag("KYTY_COALESCE_SUBMIT")),
+      m_pool_reuse(ReadSchedulerEnvFlag("KYTY_POOL_REUSE")),
+      m_parallel_cp(ReadSchedulerEnvFlag("KYTY_PARALLEL_CP")),
+      m_early_submit(!ReadSchedulerEnvFlagOff("KYTY_EARLY_SUBMIT") && !m_coalesce_submit &&
+                     !m_parallel_cp),
+      m_command_pool(graphics, m_master, m_pool_reuse || m_parallel_cp), m_command(*this), m_gpu_timer(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+}
+
+GpuTimer::~GpuTimer() {
+	m_scheduler.Graphics().device.destroyQueryPool(m_pool, nullptr);
+}
+
+bool GpuTimer::ProfileEnabled() {
+	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_PROFILE");
+	return enabled;
+}
+
+void GpuTimer::BeginBuffer() {
+	auto& graphics = m_scheduler.Graphics();
+	if (m_spans == 0) {
+		const auto families = graphics.physical_device.getQueueFamilyProperties();
+		if (families[graphics.queue_family].timestampValidBits < 64) {
+			return; // Shorter counters wrap.
+		}
+		m_spans = ProfileEnabled() ? SpansPerRun : 1;
+		const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
+		                                    .queryCount = Blocks * m_spans * 2};
+		RequireVulkanSuccess(graphics.device.createQueryPool(&info, nullptr, &m_pool),
+		                     "create GPU timestamp queries");
+	}
+	auto& block = m_blocks[m_next];
+	if (block.tick != 0) {
+		Collect();
+	}
+	if (block.tick != 0) {
+		m_skipped++;
+		return;
+	}
+	const auto command = m_scheduler.Current().Native();
+	const auto first   = m_next * m_spans * 2;
+	command.resetQueryPool(m_pool, first, m_spans * 2);
+	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, first);
+	block.shaders.assign(1, 0);
+	m_open = true;
+}
+
+void GpuTimer::EndBuffer() {
+	if (!m_open) {
+		return;
+	}
+	m_open = false;
+	m_scheduler.EndRendering();
+	auto& block = m_blocks[m_next];
+	m_scheduler.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
+	                                              m_next * m_spans * 2 + 1);
+	block.tick = m_scheduler.CurrentTick();
+	m_next     = (m_next + 1) % Blocks;
+}
+
+uint32_t GpuTimer::BeginSpan(uint64_t shader) {
+	if (!m_open || m_blocks[m_next].shaders.size() >= m_spans) {
+		return 0;
+	}
+	auto&      shaders = m_blocks[m_next].shaders;
+	const auto span    = static_cast<uint32_t>(shaders.size());
+	shaders.push_back(shader);
+	m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool,
+	                                              (m_next * m_spans + span) * 2);
+	return span;
+}
+
+void GpuTimer::EndSpan(uint32_t span) {
+	if (span != 0) {
+		m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+		                                              m_pool, (m_next * m_spans + span) * 2 + 1);
+	}
+}
+
+void GpuTimer::Collect() {
+	std::vector<uint64_t> times;
+	for (; m_blocks[m_oldest].tick != 0 && m_scheduler.IsFree(m_blocks[m_oldest].tick);
+	     m_oldest = (m_oldest + 1) % Blocks) {
+		auto& block = m_blocks[m_oldest];
+		times.resize(block.shaders.size() * 2);
+		RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
+		                         m_pool, m_oldest * m_spans * 2, static_cast<uint32_t>(times.size()),
+		                         times.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
+		                         vk::QueryResultFlagBits::e64),
+		                     "read GPU timestamps");
+		// A submission can start before the last one ends, so count the overlap once.
+		const auto begin = std::max(times[0], m_last_end);
+		m_busy += times[1] > begin ? times[1] - begin : 0;
+		m_last_end = std::max(m_last_end, times[1]);
+		m_buffers++;
+		for (size_t span = 1; span < block.shaders.size(); ++span) {
+			auto& [ticks, count] = m_shaders[block.shaders[span]];
+			ticks += times[span * 2 + 1] - std::min(times[span * 2], times[span * 2 + 1]);
+			count++;
+		}
+		block.tick = 0;
+	}
+}
+
+void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
+	if (m_spans == 0) {
+		return;
+	}
+	Collect();
+	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
+	const auto ms     = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6; };
+	const auto busy   = ms(m_busy);
+	std::fprintf(out,
+	             "  GPU_TIME: busy=%.1f ms/s (%.1f ms/frame) | submits=%.1f/s (avg %.2f ms/submit) | "
+	             "untimed=%llu\n",
+	             busy / seconds, frames != 0 ? busy / static_cast<double>(frames) : 0.0,
+	             static_cast<double>(m_buffers) / seconds,
+	             m_buffers != 0 ? busy / static_cast<double>(m_buffers) : 0.0,
+	             static_cast<unsigned long long>(m_skipped));
+	if (!m_shaders.empty()) {
+		std::vector<std::pair<uint64_t, uint64_t>> top; // Ticks, shader.
+		for (const auto& [shader, time]: m_shaders) {
+			top.emplace_back(time.first, shader);
+		}
+		std::ranges::sort(top, std::greater {});
+		top.resize(std::min<size_t>(top.size(), 20));
+		std::fprintf(out, "  GPU_PROFILE (draws overlap, so their times can add up to more than busy):\n");
+		for (const auto& [ticks, shader]: top) {
+			std::fprintf(out, "    0x%016llx: %7.2f ms/frame in %u spans\n",
+			             static_cast<unsigned long long>(shader),
+			             frames != 0 ? ms(ticks) / static_cast<double>(frames) : ms(ticks),
+			             m_shaders[shader].second);
+		}
+	}
+	m_busy = m_buffers = m_skipped = 0;
+	m_shaders.clear();
 }
 
 void CommandScheduler::Shutdown() {
@@ -103,7 +392,7 @@ void CommandScheduler::Shutdown() {
 		}
 		m_operation_state = OperationState::Draining;
 	}
-	if (!m_command.IsInvalid()) {
+	if (!m_command.IsInvalid() || !m_pending_buffers.empty()) {
 		Submit();
 	}
 	m_master.Wait(CurrentTick() - 1);
@@ -146,12 +435,67 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 	BeginNext();
 }
 
+void CommandScheduler::FlushFrame() {
+	const auto tick = Submit();
+	m_command_pool.AdvanceFrameSlot(tick);
+	BeginNext();
+}
+
+vk::CommandBuffer CommandScheduler::AcquireThreadCommandBuffer(uint32_t thread_index) {
+	return m_command_pool.AcquireThreadBuffer(thread_index);
+}
+
+void CommandScheduler::EnqueueRecordedBuffers(std::span<const vk::CommandBuffer> buffers) {
+	m_pending_buffers.insert(m_pending_buffers.end(), buffers.begin(), buffers.end());
+}
+
+void CommandScheduler::QueueBuffer() {
+	if (!m_coalesce_submit && !m_parallel_cp) {
+		Flush();
+		return;
+	}
+	EXIT_IF(m_command.IsInvalid());
+	m_command.End();
+	m_pending_buffers.push_back(m_command.m_buffer);
+	m_command.m_buffer = nullptr;
+	BeginNext();
+}
+
+void CommandScheduler::CountWork() {
+	constexpr uint32_t WorkPerCheck = 16;
+	if (!m_early_submit) {
+		return;
+	}
+	if (const auto tick = CurrentTick(); m_work_tick != tick) {
+		m_work_tick = tick;
+		m_work      = 0;
+	}
+	if (m_work != 0 && m_work % WorkPerCheck == 0 && IsFree(m_work_tick - 1)) {
+		PerfDiag::GetStats().idle_submits.fetch_add(1, std::memory_order_relaxed);
+		Flush();
+		m_work_tick = CurrentTick();
+		m_work      = 0;
+	}
+	m_work++;
+}
+
+void CommandScheduler::SubmitRecorded() {
+	constexpr uint32_t MinimumWork = 1;
+	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork) {
+		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
+		Flush();
+	}
+}
+
 void CommandScheduler::Finish() {
 	CheckActive();
-	if (!m_command.IsInvalid()) {
+	if (!m_command.IsInvalid() || !m_pending_buffers.empty()) {
 		Submit();
 	}
-	m_master.Wait(CurrentTick() - 1);
+	{
+		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::Finish);
+		m_master.Wait(CurrentTick() - 1);
+	}
 	BeginNext();
 	PopPendingOperations();
 }
@@ -237,7 +581,10 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			m_priority_operations.pop();
 			m_priority_active_tick = operation.tick;
 		}
-		m_master.Wait(operation.tick);
+		{
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::PriorityThread);
+			m_master.Wait(operation.tick);
+		}
 		if (!stop.stop_requested()) {
 			RunOperation(std::move(operation.callback));
 		}
@@ -297,12 +644,18 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
+	m_gpu_timer.BeginBuffer();
 	return m_command;
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	if (m_coalesce_submit || m_parallel_cp) {
+		return SubmitBatched2(std::move(submit));
+	}
+	EXIT_IF(HasPendingSubmit());
 	EXIT_IF(m_command.IsInvalid());
 
+	m_gpu_timer.EndBuffer();
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -340,6 +693,77 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 
 	m_command.m_buffer = nullptr;
+	return tick;
+}
+
+uint64_t CommandScheduler::SubmitBatched2(SubmitInfo submit) {
+	if (!m_command.IsInvalid()) {
+		m_command.End();
+		m_pending_buffers.push_back(m_command.m_buffer);
+		m_command.m_buffer = nullptr;
+	}
+	EXIT_IF(m_pending_buffers.empty() && submit.num_wait_semaphores == 0 &&
+	        submit.num_signal_semaphores == 0);
+
+	auto& graphics = m_graphics;
+	EXIT_IF(graphics.queue == nullptr);
+
+	m_submit_cmd_infos.clear();
+	m_submit_cmd_infos.reserve(m_pending_buffers.size());
+	for (const auto buffer: m_pending_buffers) {
+		vk::CommandBufferSubmitInfo cmd_info {};
+		cmd_info.commandBuffer = buffer;
+		m_submit_cmd_infos.push_back(cmd_info);
+	}
+
+	m_submit_wait_infos.clear();
+	m_submit_wait_infos.reserve(submit.num_wait_semaphores);
+	for (uint32_t i = 0; i < submit.num_wait_semaphores; ++i) {
+		vk::SemaphoreSubmitInfo wait_info {};
+		wait_info.semaphore = submit.wait_semaphores[i];
+		wait_info.value     = submit.wait_ticks[i];
+		wait_info.stageMask = ToStageFlags2(submit.wait_stages[i]);
+		m_submit_wait_infos.push_back(wait_info);
+	}
+
+	vk::Result result;
+	uint64_t   tick;
+	{
+		Common::LockGuard lock(graphics.queue_mutex);
+		tick = m_master.NextTick();
+		submit.AddSignal(m_master.Handle(), tick);
+
+		m_submit_signal_infos.clear();
+		m_submit_signal_infos.reserve(submit.num_signal_semaphores);
+		for (uint32_t i = 0; i < submit.num_signal_semaphores; ++i) {
+			vk::SemaphoreSubmitInfo signal_info {};
+			signal_info.semaphore = submit.signal_semaphores[i];
+			signal_info.value     = submit.signal_ticks[i];
+			signal_info.stageMask = vk::PipelineStageFlagBits2::eAllCommands;
+			m_submit_signal_infos.push_back(signal_info);
+		}
+
+		vk::SubmitInfo2 submit_info {};
+		submit_info.waitSemaphoreInfoCount = static_cast<uint32_t>(m_submit_wait_infos.size());
+		submit_info.pWaitSemaphoreInfos =
+		    m_submit_wait_infos.empty() ? nullptr : m_submit_wait_infos.data();
+		submit_info.commandBufferInfoCount = static_cast<uint32_t>(m_submit_cmd_infos.size());
+		submit_info.pCommandBufferInfos =
+		    m_submit_cmd_infos.empty() ? nullptr : m_submit_cmd_infos.data();
+		submit_info.signalSemaphoreInfoCount = static_cast<uint32_t>(m_submit_signal_infos.size());
+		submit_info.pSignalSemaphoreInfos =
+		    m_submit_signal_infos.empty() ? nullptr : m_submit_signal_infos.data();
+
+		result = graphics.queue.submit2(1, &submit_info, nullptr);
+	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkQueueSubmit2 failed: %s, tick=%" PRIu64 ", buffers=%zu\n",
+		     vk::to_string(result).c_str(), tick, m_pending_buffers.size());
+	}
+
+	m_pending_buffers.clear();
 	return tick;
 }
 

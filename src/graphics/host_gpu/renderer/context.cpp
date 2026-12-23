@@ -7,6 +7,8 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -29,6 +31,72 @@ void CommandBuffer::Begin() {
 	auto result = buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+}
+
+bool ComputeAccess::Conflicts(const ComputeAccess& other) const {
+	const auto ranges = [](const RangeSet& writes, const RangeSet& accesses) {
+		bool found = false;
+		writes.ForEach([&](uint64_t begin, uint64_t end) {
+			found = found || accesses.Intersects(begin, end - begin);
+		});
+		return found;
+	};
+	const auto images = [](const std::vector<ImageId>& writes, const std::vector<ImageId>& accesses) {
+		return std::ranges::find_first_of(writes, accesses) != writes.end();
+	};
+	return ranges(writes, other.writes) || ranges(writes, other.reads) ||
+	       ranges(other.writes, reads) || images(images_written, other.images_written) ||
+	       images(images_written, other.images_read) || images(other.images_written, images_read) ||
+	       (any_image && !other.images_written.empty()) ||
+	       (other.any_image && !images_written.empty());
+}
+
+void ComputeAccess::Merge(const ComputeAccess& other) {
+	other.reads.ForEach([&](uint64_t begin, uint64_t end) { reads.Add(begin, end - begin); });
+	other.writes.ForEach([&](uint64_t begin, uint64_t end) { writes.Add(begin, end - begin); });
+	images_read.insert(images_read.end(), other.images_read.begin(), other.images_read.end());
+	images_written.insert(images_written.end(), other.images_written.begin(),
+	                      other.images_written.end());
+	any_image |= other.any_image;
+}
+
+void CommandBuffer::FlushCompute() const {
+	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
+	m_compute_pending = false;
+	m_compute_writes  = false;
+	m_compute_access  = {};
+	PerfDiag::GetStats().compute_barriers.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes) const {
+	// The deferred barrier orders only dispatches. m_synced tells whether anything else still
+	// needs the full barrier a writer takes.
+	if (m_compute_pending) {
+		if (access != nullptr && (!storage_writes || m_synced) &&
+		    !m_compute_access.Conflicts(*access)) {
+			PerfDiag::GetStats().compute_overlaps.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		FlushCompute();
+	}
+	if (storage_writes && !m_synced) {
+		// Preserves read-before-write ordering against draws, copies and indirect arguments.
+		ShaderWriteHazardBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		m_synced = true;
+	}
+}
+
+void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
+                               bool indirect) const {
+	m_compute_pending = true;
+	m_compute_writes |= writes_memory;
+	// The deferred barrier's source is the compute stage, not the argument read.
+	m_synced &= !indirect;
+	if (access == nullptr) {
+		FlushCompute();
+	} else {
+		m_compute_access.Merge(*access);
+	}
 }
 
 void CommandBuffer::End() const {

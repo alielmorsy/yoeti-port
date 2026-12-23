@@ -54,6 +54,11 @@ struct PreparedBindings {
 	std::vector<uint32_t>                 shader_data;
 };
 
+[[nodiscard]] bool DescriptorStatsEnabled() noexcept;
+[[nodiscard]] bool PushDescriptorsAllowed() noexcept;
+void RecordPipelineDescriptorLayout(uint64_t descriptor_count, uint32_t max_push_descriptors,
+                                    bool uses_push_descriptors);
+
 [[nodiscard]] vk::DescriptorType
 NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);
 [[nodiscard]] vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture,

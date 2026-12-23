@@ -10,8 +10,10 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -258,14 +261,15 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
+		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackLdsIndirect);
 		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
 	}
 	// LDS has no contents to preserve between dispatches. The existing shader hazard
 	// barriers also order other users of this GPU-only utility buffer.
-	auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-	const auto limit = std::min<uint64_t>(storage.Size(),
+	constexpr uint64_t MaxStorage = 128ull << 20u;
+	const auto limit = std::min<uint64_t>(MaxStorage,
 	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
 	uint64_t size = sizeof(uint32_t);
 	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
@@ -276,6 +280,8 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 			size *= count;
 		}
 	}
+	PerfDiag::RecordPeak(PerfDiag::GetStats().lds_peak, size);
+	auto& storage = cache.GetDeviceBuffer(size);
 	bindings.shared_memory = {storage.Handle(), 0, size};
 }
 
@@ -287,6 +293,40 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 		       return image.written &&
 			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	       });
+}
+
+// The dispatch's descriptor accesses, or none when it reaches memory another way.
+static std::optional<ComputeAccess> DescribeAccess(const ShaderComputeInputInfo& input_info,
+                                                   const PreparedBindings&       bindings) {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_COMPUTE_OVERLAP");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto& program = input_info.stage.module->info;
+	const auto& info    = program.info;
+	if (!enabled || GpuTimer::ProfileEnabled() || info.uses_dma || info.uses_gds ||
+	    program.has_address_writes || bindings.shared_memory.buffer != nullptr ||
+	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		return std::nullopt;
+	}
+	ComputeAccess access {.any_image = info.uses_image_heap};
+	for (const auto& resource: info.buffers) {
+		if (resource.descriptor_index == UINT32_MAX) {
+			continue;
+		}
+		const auto& source = bindings.buffer_sources[resource.descriptor_index];
+		if (source.address != 0 && source.size != 0) {
+			auto& ranges = resource.written || resource.atomic ? access.writes : access.reads;
+			ranges.Add(source.address, source.size);
+		}
+	}
+	for (uint32_t i = 0; i < info.images.size(); ++i) {
+		if (const auto id = bindings.images[i].image_id; id) {
+			const bool written = info.images[i].written || info.images[i].atomic;
+			(written ? access.images_written : access.images_read).push_back(id);
+		}
+	}
+	return access;
 }
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
@@ -396,14 +436,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
-	const auto vk_buffer = buffer.Handle();
+	const auto vk_buffer = buffer.Native();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
-		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
-		// while allowing the queue to execute asynchronously.
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	}
+	const auto access = DescribeAccess(input_info, bindings);
+	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
+	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -473,6 +511,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                                   std::max(input_info.threads_num[2], 1u);
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+		PerfDiag::RecordOrderedAppend(uint64_t {thread_group_x} * thread_group_y * thread_group_z);
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -490,8 +529,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
-	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	// The removed host fence also ordered read-only dispatches before later writers. A read-only
+	// dispatch needs the ordering only, so skip the memory-visibility operation then.
+	const bool writes_memory =
+	    HasStorageWrites(input_info, bindings) || program.info.uses_dma || program.info.uses_gds ||
+	    std::ranges::any_of(program.info.buffers,
+	                        [](const auto& r) { return r.written || r.atomic; }) ||
+	    std::ranges::any_of(program.info.images,
+	                        [](const auto& r) { return r.written || r.atomic; });
+	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
+	buffer.EndCompute(access ? &*access : nullptr, writes_memory, false);
 	ResetBindings();
 }
 
@@ -540,14 +587,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	RebindBuffers(bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	const auto vk_buffer = buffer.Native();
+	auto       access    = DescribeAccess(input_info, bindings);
+	if (access) {
+		access->reads.Add(args_addr, sizeof(vk::DispatchIndirectCommand));
 	}
+	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
+	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
+	buffer.EndCompute(access ? &*access : nullptr, true, true);
 	ResetBindings();
 }
 

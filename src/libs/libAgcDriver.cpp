@@ -13,6 +13,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("23LRUSvYu1M", AgcInit);
 	LIB_FUNC("2JtWUUiYBXs", AgcGetRegisterDefaults2);
 	LIB_FUNC("wRbq6ZjNop4", AgcGetRegisterDefaults2Internal);
+	LIB_FUNC("AAeX-U5-P3M", AgcGetDefaultCxStateFlat);
 	LIB_FUNC("f3dg2CSgRKY", AgcCreateShader);
 	LIB_FUNC("dolOmWH+huQ", AgcGetFusedShaderSize);
 	LIB_FUNC("fd5Bp5tGTgo", AgcFuseShaderHalves_0200);
@@ -85,6 +86,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("6mFxkVqdmbQ", AgcAcbPopMarker);
 	LIB_FUNC("TRO721eVt4g", AgcDcbResetQueue);
 	LIB_FUNC("MWiElSNE8j8", AgcDcbWaitUntilSafeForRendering);
+	LIB_FUNC("GPbUp9jXQa8", AgcAcbWaitUntilSafeForRendering);
 	LIB_FUNC("LFSPFmGc9Hg", AgcDcbSetWorkloadsActive);
 	LIB_FUNC("hEK26Wdny6s", AgcDcbSetWorkloadComplete);
 	LIB_FUNC("rVOmPz2RBlg", AgcAcbSetWorkloadsActive);

@@ -358,6 +358,35 @@ uint32_t PackedOffset(ValueEmitContext& ctx, IR::Value value, ImageDimension dim
 	return result;
 }
 
+// An unnormalizedCoordinates sampler forbids a texel Offset operand (VUID-08611). Its coordinate is
+// already in texels, so the signed six-bit offsets add straight onto it. Matches the coordinate's
+// component layout, with the 1D host row and any non-spatial slot left at zero.
+uint32_t FoldUnnormalizedOffset(ValueEmitContext& ctx, uint32_t coord, IR::Value offset_value,
+                                ImageDimension dimension) {
+	auto&       state   = ctx.state;
+	const auto& info    = ImageDimensionInfoFor(dimension);
+	// 1D images are host 2D images one texel high, so the coordinate carries an extra row component.
+	const auto  count   = info.coordinate_components + (info.one_dimensional ? 1u : 0u);
+	uint32_t    values[3] {ZeroF32(state), ZeroF32(state), ZeroF32(state)};
+	for (uint32_t axis = 0; axis < info.spatial_components; axis++) {
+		const auto slot = info.one_dimensional && axis != 0u ? axis + 1u : axis;
+		if (offset_value.IsImmediate()) {
+			const auto bits = (offset_value.U32() >> (axis * 8u)) & 0x3fu;
+			values[slot] = ConstantF32Value(state, static_cast<float>(static_cast<int32_t>(bits ^ 0x20u) - 0x20));
+		} else {
+			const auto packed = Unary(state, spv::OpBitcast, TypeI32(state), ctx.Def(offset_value));
+			const auto texels = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitFieldSExtract, TypeI32(state), texels, packed,
+			                          ConstantU32(state, axis * 8u), ConstantU32(state, 6));
+			values[slot] = Unary(state, spv::OpConvertSToF, TypeF32(state), texels);
+		}
+	}
+	const auto offset = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, count), offset,
+	                          std::span(values).first(count));
+	return Binary(state, spv::OpFAdd, TypeF32Vector(state, count), coord, offset);
+}
+
 uint32_t HorizontalOffsets(EmitterState& state) {
 	const auto count      = ConstantU32(state, 4);
 	const auto array_type = state.builder.Type(spv::OpTypeArray, TypeI32Vector(state, 2), count);
@@ -1042,10 +1071,18 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.Define(inst, EmitImageResult(ctx, inst, EmitGather));
 			return;
 		}
+		// An unnormalizedCoordinates sampler always samples base level 0 and may not carry a LOD
+		// bias, implicit LOD, or texel offset (VUID-08610/08611). Any involved sampler being
+		// unnormalized forces the Vulkan-legal explicit-LOD-0 path below.
+		const auto& root_sampler = state.program.info.samplers.at(mem.sampler);
+		bool unnormalized = root_sampler.force_unnormalized;
+		for (const auto candidate: root_sampler.indirect_resources) {
+			unnormalized = unnormalized || state.program.info.samplers[candidate].force_unnormalized;
+		}
 		const bool explicit_lod = HasFlag(mem, Decoder::ImageSampleFlagDerivative) ||
 		                          HasFlag(mem, Decoder::ImageSampleFlagLod) ||
 		                          HasFlag(mem, Decoder::ImageSampleFlagLevelZero) ||
-		                          state.program.stage != ShaderType::Pixel;
+		                          state.program.stage != ShaderType::Pixel || unnormalized;
 		auto       opcode       = spv::OpImageSampleImplicitLod;
 		if (explicit_lod) {
 			opcode = dref ? spv::OpImageSampleDrefExplicitLod : spv::OpImageSampleExplicitLod;
@@ -1066,7 +1103,13 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		}
 		std::array<uint32_t, 5> operands {};
 		size_t operand_count = 0;
-		if (HasFlag(mem, Decoder::ImageSampleFlagDerivative)) {
+		if (unnormalized) {
+			// LOD is pinned to 0; drop any bias, derivative, explicit LOD and LOD clamp.
+			operands[0]   = spv::ImageOperandsLodMask;
+			operands[1]   = ZeroF32(state);
+			operand_count = 2;
+			min_lod       = 0;
+		} else if (HasFlag(mem, Decoder::ImageSampleFlagDerivative)) {
 			// A 1D image's host row does not vary.
 			const auto row = dimension_info.one_dimensional ? ZeroF32(state) : 0u;
 			operands[0]    = spv::ImageOperandsGradMask;
@@ -1093,7 +1136,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			operands[1] = AddressF32(ctx, mem, *address, layout.bias);
 			operand_count = 2;
 		}
-		if (layout.offset != NoImageComponent && !offset_value.IsImmediate() &&
+		if (layout.offset != NoImageComponent && !unnormalized && !offset_value.IsImmediate() &&
 		    !state.profile.maintenance8) {
 			ctx.Fail(inst, "requires maintenance8 for a dynamic sample texel offset");
 		}
@@ -1103,7 +1146,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 			auto sample_operands = operands;
 			auto sample_operand_count = operand_count;
-			if (layout.offset != NoImageComponent) {
+			if (layout.offset != NoImageComponent && !unnormalized) {
 				sample_operand_count = std::max(size_t{1}, sample_operand_count);
 				sample_operands[sample_operand_count++] = PackedOffset(
 				    ctx, offset_value, candidate.dimension, sample_operands[0]);
@@ -1115,10 +1158,13 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				sample_operands[0] |= spv::ImageOperandsMinLodMask;
 				sample_operands[sample_operand_count++] = min_lod;
 			}
-			const auto coord =
+			auto coord =
 			    CoordF32(ctx, mem, *address, layout.coord,
 			             ImageDimensionInfoFor(candidate.dimension).coordinate_components,
 			             candidate.cube, RowCenter(state, candidate.dimension));
+			if (layout.offset != NoImageComponent && unnormalized) {
+				coord = FoldUnnormalizedOffset(ctx, coord, offset_value, candidate.dimension);
+			}
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
 			                                      sampler.dynamic);
 			const auto sample = state.builder.AllocateId();

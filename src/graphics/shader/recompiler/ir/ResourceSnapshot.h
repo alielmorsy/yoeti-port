@@ -35,6 +35,9 @@ struct ResourceSnapshot {
 	std::vector<DescriptorValue> images;
 	std::vector<DescriptorValue> samplers;
 	std::vector<uint32_t>        flattened_srt;
+	// Flattened words only the shader reads, as {index, guest address}, whose guest bytes the GPU
+	// wrote: the host copies them on the GPU before the draw instead of waiting for them.
+	std::vector<std::pair<uint32_t, uint64_t>> gpu_srt_words;
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;

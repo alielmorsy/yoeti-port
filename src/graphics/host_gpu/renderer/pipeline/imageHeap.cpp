@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -25,6 +26,7 @@ namespace IR = ShaderRecompiler::IR;
 // Smaller tables leave after one idle frame, larger ones after LargeTableIdleFrames.
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames = 32;
+constexpr uint32_t PressedTableIdleFrames = 8; // While device memory exceeds its budget.
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
 
 template <typename Pred, typename Fn>
@@ -138,6 +140,22 @@ ImageHeap::~ImageHeap() {
 	graphics.device.destroyDescriptorSetLayout(m_layout, nullptr);
 }
 
+void ImageHeap::DumpDiagStats(FILE* out) {
+	size_t views = 0;
+	for (const auto& m: m_memories) {
+		views += m->views.size();
+	}
+	size_t live = 0, stale = 0, buried = 0;
+	for (const auto& e: m_elements) {
+		if (e.refs == 0) continue;
+		if (e.state == State::Live) ++live;
+		else if (e.state == State::Stale) ++stale;
+		else ++buried;
+	}
+	std::fprintf(out, "  IMAGE_HEAP: tables=%zu views=%zu elements=%zu (live=%zu stale=%zu buried=%zu retired=%zu)\n",
+	             m_memories.size(), views, m_elements.size(), live, stale, buried, m_retired.size());
+}
+
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
 	KYTY_PROFILER_FUNCTION();
 	const auto size = request.size & ~uint64_t {3};
@@ -231,12 +249,15 @@ bool ImageHeap::Refresh(Memory& memory) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
 		m_scratch.resize((end - address) / 4u);
-		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
-			std::scoped_lock lock {m_mutex};
-			for (; run < m_runs.size(); ++run) {
-				MarkDirty(memory, m_runs[run].first, m_runs[run].second);
+		{
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackImageHeap);
+			if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
+				std::scoped_lock lock {m_mutex};
+				for (; run < m_runs.size(); ++run) {
+					MarkDirty(memory, m_runs[run].first, m_runs[run].second);
+				}
+				return false;
 			}
-			return false;
 		}
 		const auto words = std::span(memory.words).subspan((address - memory.base) / 4u,
 		                                                   m_scratch.size());
@@ -630,10 +651,10 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 			return false;
 		}
 		image->Transit(image->ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
-		               buffer.Handle());
+		               buffer.Native());
 		return true;
 	});
-	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
+	buffer.Native().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }
 
@@ -661,10 +682,15 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::RunGarbageCollector() {
+	const auto& graphics    = m_context.GetGraphics();
+	const auto  idle_frames = graphics.CanReportMemoryUsage() &&
+	                                 graphics.GetDeviceMemoryUsage() > graphics.GetTotalMemoryBudget()
+	                              ? PressedTableIdleFrames
+	                              : LargeTableIdleFrames;
 	std::scoped_lock lock {m_mutex};
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
-		if (memory->idle < (memory->size < MinTableBytes ? 1u : LargeTableIdleFrames)) {
+		if (memory->idle < (memory->size < MinTableBytes ? 1u : idle_frames)) {
 			return false;
 		}
 		Drop(*memory);

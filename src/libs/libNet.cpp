@@ -12,8 +12,14 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 
 namespace Libs {
+
+namespace WebBrowserDialog {
+void SetStatus(int status);
+}
 
 namespace LibGameUpdate {
 void InitNet_1_GameUpdate(Loader::SymbolDatabase* s);
@@ -357,6 +363,8 @@ LIB_DEFINE(InitNet_1_NpManager) {
 	LIB_FUNC("uFJpaKNBAj4", NpManager::NpRegisterGamePresenceCallback);
 	LIB_FUNC("GImICnh+boA", NpManager::NpRegisterPlusEventCallback);
 	LIB_FUNC("+yqjab2fUJA", NpManager::NpRegisterPremiumEventCallback);
+	LIB_FUNC("-Rjp3-YViXc", NpManager::NpUnregisterPremiumEventCallback);
+	LIB_FUNC("P6piso307SE", NpManager::NpNotifyPremiumFeature);
 	LIB_FUNC("hw5KNqAAels", NpManager::NpRegisterNpReachabilityStateCallback);
 	LIB_FUNC("p-o74CnoNzY", NpManager::NpGetNpId);
 	LIB_FUNC("XDncXQIJUSk", NpManager::NpGetOnlineId);
@@ -436,10 +444,48 @@ LIB_NAME("NpSessionSignaling", "NpSessionSignaling");
 
 constexpr int NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED     = -2141900031; /* 0x80553301 */
 constexpr int NP_SESSION_SIGNALING_ERROR_ALREADY_INITIALIZED = -2141900030; /* 0x80553302 */
+constexpr int NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT    = -2141900029; /* 0x80553303 */
+constexpr int NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT       = -2141900025; /* 0x80553307 */
+constexpr int NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND   = -2141900024; /* 0x80553308 */
+constexpr int NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND     = -2141900022; /* 0x8055330A */
+constexpr int NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND      = -2141900020; /* 0x8055330C */
+constexpr int NP_SESSION_SIGNALING_ERROR_UNAVAILABLE         = -2141901562; /* 0x80552D06 */
 
 // While initialized, the library keeps its command event queue and both ends of its event socket
 // pair open.
 static std::array<int, 3> g_descriptors {};
+
+struct NpSessionSignalingContextParam2 {
+	int32_t  user_id;
+	uint32_t service_label;
+	void*    prepare_callback;
+	void*    prepare_userdata;
+	void*    session_callback;
+	void*    session_userdata;
+	void*    connection_callback;
+	void*    connection_userdata;
+};
+
+static_assert(sizeof(NpSessionSignalingContextParam2) == 56);
+
+// Context id to its user. There is no peer-to-peer network, so contexts never get a connection and
+// their callbacks are never called.
+static std::mutex                  g_contexts_mutex;
+static std::map<uint32_t, int32_t> g_contexts;
+
+// Checks shared by every call on a context: `result` is what it returns on a valid one.
+static int CheckContext(uint32_t context_id, bool valid_arguments, int result) {
+	LOGF("\t context_id = %" PRIu32 "\n", context_id);
+
+	if (g_descriptors[0] == 0) {
+		return NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+	}
+	if (!valid_arguments) {
+		return NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+	}
+	std::lock_guard lock(g_contexts_mutex);
+	return g_contexts.contains(context_id) ? result : NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+}
 
 static int KYTY_SYSV_ABI NpSessionSignalingInitialize(void* param) {
 	PRINT_NAME();
@@ -465,12 +511,127 @@ static int KYTY_SYSV_ABI NpSessionSignalingTerminate() {
 		LibKernel::Descriptors::Release(d);
 		d = 0;
 	}
+	std::lock_guard lock(g_contexts_mutex);
+	g_contexts.clear();
 	return OK;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingCreateContext2(
+    const NpSessionSignalingContextParam2* param, uint32_t* context_id) {
+	PRINT_NAME();
+
+	if (g_descriptors[0] == 0) {
+		return NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+	}
+	if (param == nullptr || context_id == nullptr) {
+		return NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+	}
+
+	LOGF("\t user_id       = %" PRId32 "\n"
+	     "\t service_label = %" PRIu32 "\n",
+	     param->user_id, param->service_label);
+
+	std::lock_guard lock(g_contexts_mutex);
+	for (const auto& [id, user_id]: g_contexts) {
+		if (user_id == param->user_id) {
+			return NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
+		}
+	}
+	static uint32_t next_id = 1000;
+	*context_id             = next_id++;
+	g_contexts[*context_id] = param->user_id;
+	return OK;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingDestroyContext(uint32_t context_id) {
+	PRINT_NAME();
+
+	const int result = CheckContext(context_id, true, OK);
+	if (result == OK) {
+		std::lock_guard lock(g_contexts_mutex);
+		g_contexts.erase(context_id);
+	}
+	return result;
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingRequestPrepare(uint32_t        context_id,
+                                                          const uint32_t* request_id) {
+	PRINT_NAME();
+
+	return CheckContext(context_id, request_id != nullptr, NP_SESSION_SIGNALING_ERROR_UNAVAILABLE);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingActivateUser(uint32_t        context_id,
+                                                        const void*     peer_address,
+                                                        const uint32_t* connection_id) {
+	PRINT_NAME();
+
+	return CheckContext(context_id, peer_address != nullptr && connection_id != nullptr,
+	                    NP_SESSION_SIGNALING_ERROR_UNAVAILABLE);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingDeactivate(uint32_t context_id, uint32_t group_id) {
+	PRINT_NAME();
+
+	LOGF("\t group_id   = %" PRIu32 "\n", group_id);
+
+	return CheckContext(context_id, true, NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetLocalNetInfo(uint32_t context_id, const void* info) {
+	PRINT_NAME();
+
+	return CheckContext(context_id, info != nullptr, NP_SESSION_SIGNALING_ERROR_UNAVAILABLE);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionStatus(uint32_t       context_id,
+                                                               uint32_t       connection_id,
+                                                               const int32_t* status,
+                                                               const uint32_t* /*peer_address*/,
+                                                               const uint16_t* /*peer_port*/) {
+	PRINT_NAME();
+
+	LOGF("\t connection_id = %" PRIu32 "\n", connection_id);
+
+	return CheckContext(context_id, status != nullptr, NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionInfo(uint32_t    context_id,
+                                                             uint32_t    connection_id,
+                                                             uint32_t    code,
+                                                             const void* info) {
+	PRINT_NAME();
+
+	LOGF("\t connection_id = %" PRIu32 "\n"
+	     "\t code          = %" PRIu32 "\n",
+	     connection_id, code);
+
+	return CheckContext(context_id, info != nullptr, NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND);
+}
+
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionFromPeerAddress2(
+    uint32_t context_id, uint32_t group_id, const void* peer_address,
+    const uint32_t* connection_id) {
+	PRINT_NAME();
+
+	LOGF("\t group_id   = %" PRIu32 "\n", group_id);
+
+	return CheckContext(context_id, peer_address != nullptr && connection_id != nullptr,
+	                    NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND);
 }
 
 LIB_DEFINE(InitNet_1_NpSessionSignaling) {
 	LIB_FUNC("ysmw6J-P8Ak", NpSessionSignalingInitialize);
 	LIB_FUNC("CqJuNXo5yiM", NpSessionSignalingTerminate);
+	LIB_FUNC("aBuX0PX-T7I", NpSessionSignalingCreateContext2);
+	LIB_FUNC("Z9Q9LzQDXf0", NpSessionSignalingDestroyContext);
+	LIB_FUNC("r8mVMwlafF8", NpSessionSignalingRequestPrepare);
+	LIB_FUNC("9r7dM3puxMk", NpSessionSignalingActivateUser);
+	LIB_FUNC("cQkBH-pXhF0", NpSessionSignalingDeactivate);
+	LIB_FUNC("OTilStjd9L8", NpSessionSignalingGetLocalNetInfo);
+	LIB_FUNC("n1fn2KFeLDA", NpSessionSignalingGetConnectionStatus);
+	LIB_FUNC("yJw2m6UWDYU", NpSessionSignalingGetConnectionInfo);
+	LIB_FUNC("DicBhsm2iR4", NpSessionSignalingGetConnectionFromPeerAddress2);
 }
 
 } // namespace LibNpSessionSignaling
@@ -596,11 +757,15 @@ LIB_NAME("WebBrowserDialog", "WebBrowserDialog");
 static int KYTY_SYSV_ABI WebBrowserDialogInitialize() {
 	PRINT_NAME();
 
+	WebBrowserDialog::SetStatus(1); // INITIALIZED
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI WebBrowserDialogTerminate() {
 	PRINT_NAME();
+
+	WebBrowserDialog::SetStatus(0); // NONE
 
 	return 0;
 }

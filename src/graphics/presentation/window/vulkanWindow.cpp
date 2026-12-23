@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/parallelFor.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -25,12 +26,14 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -486,6 +489,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto features12                     = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
 	features12.samplerFilterMinmax      = supported12.samplerFilterMinmax;
+	features12.drawIndirectCount        = supported12.drawIndirectCount;
+	graphics.draw_indirect_count_enabled = supported12.drawIndirectCount;
 	if (!features12.shaderSharedInt64Atomics || !workgroup_layout.workgroupMemoryExplicitLayout) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "WARNING: Native 64-bit LDS atomics are unavailable: shaderSharedInt64Atomics={}, "
@@ -628,12 +633,24 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
+	graphics.transfer_queue_family = GraphicContext::FindTransferQueueFamily(physical_device);
+	graphics.sparse_buffers_enabled =
+	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
+	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
+	device_features.sparseResidencyBuffer = graphics.sparse_buffers_enabled;
+	const bool transfer_queue = graphics.transfer_queue_family != static_cast<uint32_t>(-1);
+	std::fprintf(stderr, "Vulkan: transfer-queue readbacks %s, sparse BDA page table %s\n",
+	             transfer_queue ? "on" : "off", graphics.sparse_buffers_enabled ? "on" : "off");
+
 	const float                     queue_priority = 1.0f;
-	const vk::DeviceQueueCreateInfo queue_create_info {
-	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+	const vk::DeviceQueueCreateInfo queue_create_infos[] {
+	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority},
+	    {.queueFamilyIndex = graphics.transfer_queue_family,
+	     .queueCount       = 1,
+	     .pQueuePriorities = &queue_priority}};
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
-	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = 1,
-	                                        .pQueueCreateInfos       = &queue_create_info,
+	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = transfer_queue ? 2u : 1u,
+	                                        .pQueueCreateInfos       = queue_create_infos,
 	                                        .enabledExtensionCount   = extension_count,
 	                                        .ppEnabledExtensionNames = device_extensions.data(),
 	                                        .pEnabledFeatures        = &device_features};
@@ -1008,6 +1025,10 @@ void WindowContext::CreateVulkan() {
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.transfer_queue_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
+		                            &graphic_ctx.transfer_queue);
+	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
@@ -1016,9 +1037,40 @@ void WindowContext::CreateVulkan() {
 		EXIT("Could not create Vulkan memory allocator");
 	}
 
-	render_context = std::make_unique<RenderContext>(graphic_ctx);
+	const auto shader_store = ShaderStorePath();
+	render_context          = std::make_unique<RenderContext>(graphic_ctx, shader_store, false);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);
+	if (!shader_store.empty()) {
+		const auto threads = static_cast<uint32_t>(Common::ParallelThreads());
+		SetShaderWarmUpActive(true, threads);
+		std::atomic_bool warmup_done {false};
+		std::jthread     warmup_thread([&](std::stop_token stop) {
+			render_context->WarmUpShaders(stop);
+			warmup_done.store(true, std::memory_order_release);
+		});
+		while (!warmup_done.load(std::memory_order_acquire)) {
+			SDL_Event event {};
+			while (SDL_PollEvent(&event)) {
+				if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_TERMINATING ||
+				    event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+					loop.need_exit = true;
+					warmup_thread.request_stop();
+				} else if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+					Resize(event.window.data1, event.window.data2);
+				} else if (event.type >= SDL_EVENT_WINDOW_FIRST &&
+				           event.type <= SDL_EVENT_WINDOW_LAST) {
+					ProcessWindowEvent(event.window);
+				}
+			}
+			presenter->PresentOverlayOnly();
+			if (!warmup_done.load(std::memory_order_acquire)) {
+				SDL_Delay(16);
+			}
+		}
+		warmup_thread.join();
+		SetShaderWarmUpActive(false, 0);
+	}
 	Vr::OpenXrStartSession(graphic_ctx);
 }
 

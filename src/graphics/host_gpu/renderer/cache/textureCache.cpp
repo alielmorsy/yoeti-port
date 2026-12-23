@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -22,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -140,15 +142,24 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
 	if (m_graphics.CanReportMemoryUsage()) {
-		constexpr int64_t GiB = 1024ll * 1024 * 1024;
-		const auto        budget =
-		    static_cast<int64_t>(std::min<uint64_t>(m_graphics.GetTotalMemoryBudget(), INT64_MAX));
-		const auto threshold = std::min<int64_t>(budget, 8 * GiB);
-		m_pressure_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
-		m_critical_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
-		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
+		ConfigureGarbageCollectionBudget(m_graphics.GetTotalMemoryBudget());
+	}
+}
+
+void TextureCache::ConfigureGarbageCollectionBudget(uint64_t available_budget) {
+	constexpr int64_t GiB = 1024ll * 1024 * 1024;
+	const auto budget = static_cast<int64_t>(std::min<uint64_t>(available_budget, INT64_MAX));
+	const auto threshold = std::min<int64_t>(budget, 8 * GiB);
+	m_pressure_gc_memory = static_cast<uint64_t>(
+	    std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
+	m_critical_gc_memory = static_cast<uint64_t>(
+	    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
+	// Keep reusable images resident until memory is actually under pressure.
+	m_trigger_gc_memory = m_pressure_gc_memory;
+	if (const auto* legacy = std::getenv("KYTY_TEXTURE_CACHE_EARLY_GC");
+	    legacy != nullptr && std::strcmp(legacy, "1") == 0) {
+		m_trigger_gc_memory =
+		    static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
 	}
 }
 
@@ -1166,7 +1177,18 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::DebugCounters::ScopedTimer timer(
 		    Common::DebugCounters::Counter::ColorMetadataReadbacks,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
+		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackMetadata);
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
+	}
+	// A compressed video-out present draws its final pixels from the native GPU render target
+	// (FindImage enforces native_current for it). Never let a guest-DCC fast-clear decoded from
+	// backing overwrite that image: a title can register display DCC metadata at an address the
+	// GPU never writes (e.g. GoY: render DCC at 0x..7140000 vs registered display DCC at
+	// 0x..7168000), whose zero bytes decode as a uniform 0x00 "clear to black" and would blank
+	// the composited frame every flip. The GPU-conditional path above still reflects a legitimate
+	// GPU-modified DCC clear.
+	if (desc.type == BindingType::VideoOut) {
+		return;
 	}
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
@@ -1334,9 +1356,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 
 		for (const auto id: candidates) {
 			const auto& image = m_slot_images[id];
-			// Stencil descriptors name the associated plane; its depth owner supplies
-			// the native image and the canonical guest tiling.
-			if ((desc.type == BindingType::Texture || desc.type == BindingType::Storage) &&
+			// A sampled stencil descriptor names the associated plane; its depth owner supplies the
+			// native image and canonical guest tiling. A storage stencil access cannot use that
+			// combined depth/stencil image (Vulkan has no color storage view of a depth/stencil
+			// format), so it falls through to a standalone color image instead.
+			if (desc.type == BindingType::Texture &&
 			    image.depth_id && image.info.data == desc.info.data &&
 			    m_slot_images[image.depth_id].info.samples == desc.info.samples &&
 			    image.info.extent == desc.info.extent && image.info.type == desc.info.type &&
@@ -1898,28 +1922,45 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		return false;
 	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
+	{
+		PerfDiag::ScopedWriter writer(PerfDiag::Writer::Image);
+		NoteGpuWrite(image.info.data.address, copy_size);
+	}
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (image.depth_id) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
+	auto* image = &m_slot_images[id];
+	if (image->depth_id) {
 		return false;
 	}
-	if (!image.SafeToDownload() || !CanDownload(image)) {
+	if (!image->SafeToDownload() || !CanDownload(*image)) {
 		return false;
 	}
-	const auto range = image.info.data;
+	const auto range = image->info.data;
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
-	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
+	                    .MapDownload(range.size, std::max<uint64_t>(image->info.bytes_per_block, 4));
+	if (unlocked_copy) {
+		// Guest write faults wait for m_lock in InvalidateMemory and would spin for the whole copy.
+		// A write that lands meanwhile marks the image CPU dirty, and a freed slot can be reused,
+		// so look the image up again before recording the download.
+		const auto serial = image->serial;
+		m_lock.unlock();
+		const bool read = LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size);
+		m_lock.lock();
+		image = m_slot_images.try_get(id);
+		if (!read || image == nullptr || image->serial != serial || !image->registered ||
+		    !image->SafeToDownload()) {
+			return false;
+		}
+	} else if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
 	download.buffer->Flush(download.offset, range.size);
 
-	DownloadImage(image, *download.buffer, download.offset, range.size,
-	              image.info.resources.levels);
+	DownloadImage(*image, *download.buffer, download.offset, range.size,
+	              image->info.resources.levels);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
@@ -1934,6 +1975,10 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
+	{
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		m_image_downloads.push_back({range, m_scheduler.CurrentTick()});
+	}
 	// With storage readback, guest accesses to its pages wait until the stored data lands.
 	if (m_readback_storage_images) {
 		{
@@ -1946,6 +1991,10 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                                    trapped = m_readback_storage_images] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		{
+			std::scoped_lock write_back_lock {m_write_back_mutex};
+			m_image_downloads.erase(m_image_downloads.begin());
+		}
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
@@ -1971,6 +2020,22 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 		}
 	}
 	return tick;
+}
+
+void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
+	uint64_t tick = 0;
+	{
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		for (const auto& download: m_image_downloads) {
+			if (download.range.address < address + size && address < download.range.End()) {
+				tick = download.tick;
+			}
+		}
+	}
+	if (tick != 0) {
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
@@ -2137,9 +2202,134 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+void TextureCache::DumpDiagStats(FILE* out) {
+	std::scoped_lock lock {m_lock};
+	uint64_t total_imgs   = 0;
+	uint64_t total_bytes  = 0;
+	uint64_t pinned_imgs  = 0;
+	uint64_t pinned_bytes = 0;
+	uint64_t gpumod_imgs  = 0;
+	uint64_t gpumod_bytes = 0;
+	uint64_t reg_imgs     = 0;
+	uint64_t reg_bytes    = 0;
+	uint64_t host_bytes   = 0;
+	std::pair<uint64_t, uint64_t> placement[2][2] {}; // [texture, other][device, system].
+	std::vector<const Image*>     gpu_images;
+	m_slot_images.ForEach([&](ImageId, const Image& img) {
+		const uint64_t sz = img.AccountedSize();
+		total_imgs++;
+		if (img.backing.allocation != nullptr) {
+			VmaAllocationInfo allocation {};
+			vmaGetAllocationInfo(m_graphics.allocator, img.backing.allocation, &allocation);
+			host_bytes += allocation.size;
+			auto& placed = placement[img.info.IsBlock() ? 0 : 1]
+			                        [m_graphics.IsDeviceLocal(allocation.memoryType) ? 0 : 1];
+			placed.first++;
+			placed.second += allocation.size;
+		}
+		total_bytes += sz;
+		if (img.registered) {
+			reg_imgs++;
+			reg_bytes += sz;
+		}
+		if (img.heap_refs.load(std::memory_order_relaxed) != 0u) {
+			pinned_imgs++;
+			pinned_bytes += sz;
+		}
+		if (img.IsGpuModified()) {
+			gpumod_imgs++;
+			gpumod_bytes += sz;
+			gpu_images.push_back(&img);
+		}
+	});
+	std::fprintf(
+	    out,
+	    "  TEXTURE_CACHE: total=%llu (%.1f MB) reg=%llu (%.1f MB) heap_pinned=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu\n",
+	    static_cast<unsigned long long>(total_imgs), total_bytes / (1024.0 * 1024.0),
+	    static_cast<unsigned long long>(reg_imgs), reg_bytes / (1024.0 * 1024.0),
+	    static_cast<unsigned long long>(pinned_imgs), pinned_bytes / (1024.0 * 1024.0),
+	    static_cast<unsigned long long>(gpumod_imgs), gpumod_bytes / (1024.0 * 1024.0),
+	    m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
+	    m_critical_gc_memory / (1024.0 * 1024.0), static_cast<unsigned long long>(m_gc_tick));
+
+	// Why the collector keeps images no frame used for its 80-tick age.
+	struct Kept {
+		const char* reason;
+		uint64_t    count = 0;
+		uint64_t    bytes = 0;
+	};
+	std::array<Kept, 5> kept {{{"heap"}, {"stencil_plane"}, {"has_stencil"}, {"no_download"}, {"evictable"}}};
+	m_lru_cache.ForEachItemBelow(m_gc_tick - std::min<uint64_t>(80, m_gc_tick), [&](ImageId id) {
+		const auto& img  = m_slot_images[id];
+		const bool  heap = img.heap_refs.load(std::memory_order_relaxed) != 0u;
+		const auto  slot = heap                                          ? 0
+		                   : img.depth_id                                ? 1
+		                   : !img.SafeToDownload()                       ? 4
+		                   : img.info.HasStencil()                       ? 2
+		                   : !CanDownload(img)                           ? 3
+		                                                                 : 4;
+		kept[slot].count++;
+		kept[slot].bytes += img.AccountedSize();
+	});
+	std::fprintf(out, "    host image memory=%.1f MB (guest-size total above) | idle>=80:",
+	             host_bytes / (1024.0 * 1024.0));
+	for (const auto& entry: kept) {
+		std::fprintf(out, " %s=%llu (%.1f MB)", entry.reason,
+		             static_cast<unsigned long long>(entry.count), entry.bytes / (1024.0 * 1024.0));
+	}
+	std::fprintf(out, "\n    placement:");
+	for (const auto kind: {0, 1}) {
+		for (const auto where: {0, 1}) {
+			std::fprintf(out, " %s/%s=%llu (%.1f MB)", kind == 0 ? "bc_texture" : "other",
+			             where == 0 ? "vram" : "sysmem",
+			             static_cast<unsigned long long>(placement[kind][where].first),
+			             placement[kind][where].second / (1024.0 * 1024.0));
+		}
+	}
+	const auto age = [&](const Image& img) {
+		return img.registered ? m_gc_tick - m_lru_cache.LastTick(img.lru_id) : 0;
+	};
+	constexpr std::array<uint64_t, 5> age_limits {2, 16, 40, 80, UINT64_MAX};
+	std::array<std::pair<uint64_t, uint64_t>, age_limits.size()> ages {};
+	for (const auto* img: gpu_images) {
+		const auto slot = std::ranges::upper_bound(age_limits, age(*img)) - age_limits.begin();
+		auto&      bucket = ages[std::min<size_t>(slot, ages.size() - 1)];
+		bucket.first++;
+		bucket.second += img->AccountedSize();
+	}
+	std::fprintf(out, "\n    gpu_mod age in frames:");
+	constexpr const char* age_names[] {"<2", "2-15", "16-39", "40-79", ">=80"};
+	for (size_t i = 0; i < ages.size(); ++i) {
+		std::fprintf(out, " %s=%llu (%.1f MB)", age_names[i],
+		             static_cast<unsigned long long>(ages[i].first),
+		             ages[i].second / (1024.0 * 1024.0));
+	}
+	RangeSet guest_ranges;
+	for (const auto* img: gpu_images) {
+		guest_ranges.Add(img->info.data.address, img->info.data.size);
+	}
+	uint64_t guest_bytes = 0;
+	guest_ranges.ForEach([&](uint64_t begin, uint64_t end) { guest_bytes += end - begin; });
+	std::fprintf(out, "\n    gpu_mod guest memory: %.1f MB distinct of %.1f MB in images",
+	             guest_bytes / (1024.0 * 1024.0), gpumod_bytes / (1024.0 * 1024.0));
+	std::ranges::sort(gpu_images, std::greater {}, &Image::AccountedSize);
+	gpu_images.resize(std::min<size_t>(gpu_images.size(), 12));
+	std::fprintf(out, "\n    largest gpu_mod:");
+	for (const auto* img: gpu_images) {
+		std::fprintf(out, " [%ux%ux%u %s l%u m%u s%u %.0fMB age%llu]", img->info.extent.width,
+		             img->info.extent.height, img->info.extent.depth,
+		             vk::to_string(img->info.pixel_format).c_str(), img->info.resources.layers,
+		             img->info.resources.levels, img->info.samples,
+		             img->AccountedSize() / (1024.0 * 1024.0),
+		             static_cast<unsigned long long>(age(*img)));
+	}
+	std::fprintf(out, "\n");
+}
+
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
@@ -2152,7 +2342,7 @@ void TextureCache::RunGarbageCollector() {
 		uint64_t age        = 16;
 		size_t   deletions  = 10;
 		if (aggressive) {
-			age       = 160;
+			age       = 20;
 			deletions = 40;
 		} else if (pressured) {
 			age       = 80;
@@ -2178,8 +2368,9 @@ void TextureCache::RunGarbageCollector() {
 			}
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
+			// DownloadImageMemory drops m_lock for the copy, so owner is not used after this.
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
 				continue;
 			}
 			--deletions;

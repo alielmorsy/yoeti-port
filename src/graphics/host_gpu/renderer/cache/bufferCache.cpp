@@ -9,12 +9,15 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <memory>
@@ -117,6 +120,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
+		BackBdaPageTable(table_offset, size_pages * sizeof(vk::DeviceAddress));
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
@@ -145,14 +149,279 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 void BufferCache::DeleteBuffer(BufferId id) {
 	Unregister(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
+		m_scheduler.DeferOperation([this, id] {
+			WaitGuestTransfers();
+			m_slot_buffers.erase(id);
+		});
 	} else {
+		WaitGuestTransfers();
 		m_slot_buffers.erase(id);
 	}
 }
 
-template <bool async>
-bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
+	if (m_bda_backing.empty()) {
+		return;
+	}
+	const auto last = (offset + size - 1) / BDA_BACKING_SIZE;
+	for (auto chunk = offset / BDA_BACKING_SIZE; chunk <= last; ++chunk) {
+		auto& backing = m_bda_backing[chunk];
+		if (backing != nullptr) {
+			continue;
+		}
+		// New memory holds garbage until the fill below, so no submitted shader may read it.
+		if (m_scheduler.Active()) {
+			m_scheduler.Wait(m_scheduler.CurrentTick());
+		}
+		const auto table = m_bda_pagetable_buffer.Handle();
+		auto       requirements = static_cast<VkMemoryRequirements>(
+		    m_graphics.device.getBufferMemoryRequirements(table));
+		EXIT_IF(BDA_BACKING_SIZE % requirements.alignment != 0);
+		requirements.size = BDA_BACKING_SIZE;
+		VmaAllocationCreateInfo allocation_info {};
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		VmaAllocationInfo memory {};
+		RequireVulkanSuccess(
+		    static_cast<vk::Result>(vmaAllocateMemory(m_graphics.allocator, &requirements,
+		                                              &allocation_info, &backing, &memory)),
+		    "allocate BDA page table memory");
+		const vk::SparseMemoryBind bind {.resourceOffset = chunk * BDA_BACKING_SIZE,
+		                                 .size           = BDA_BACKING_SIZE,
+		                                 .memory         = memory.deviceMemory,
+		                                 .memoryOffset   = memory.offset};
+		const vk::SparseBufferMemoryBindInfo buffer_bind {
+		    .buffer = table, .bindCount = 1, .pBinds = &bind};
+		const vk::BindSparseInfo info {.bufferBindCount = 1, .pBufferBinds = &buffer_bind};
+		vk::Fence                fence;
+		const vk::FenceCreateInfo fence_info {};
+		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &fence),
+		                     "create BDA page table fence");
+		{
+			Common::LockGuard lock(m_graphics.queue_mutex);
+			RequireVulkanSuccess(m_graphics.queue.bindSparse(1, &info, fence),
+			                     "bind BDA page table memory");
+		}
+		RequireVulkanSuccess(m_graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX),
+		                     "wait for BDA page table memory");
+		m_graphics.device.destroyFence(fence, nullptr);
+		m_bda_pagetable_buffer.Fill(chunk * BDA_BACKING_SIZE, BDA_BACKING_SIZE, 0);
+	}
+}
+
+StreamBuffer& BufferCache::GetDeviceBuffer(uint64_t size) {
+	if (m_device_buffer->Size() < size) {
+		m_scheduler.DeferOperation([old = std::move(m_device_buffer)] {});
+		m_device_buffer = std::make_unique<StreamBuffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, std::bit_ceil(size));
+	}
+	return *m_device_buffer;
+}
+
+void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
+	if (m_graphics.transfer_queue != nullptr) {
+		m_unstamped_writes.Add(vaddr, size);
+		PerfDiag::RecordGpuWrite(vaddr, size);
+	}
+}
+
+bool BufferCache::LogGpuWrites() {
+	bool awaited = false;
+	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
+		awaited |= m_awaited_pages.Intersects(begin, end - begin);
+	});
+	auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	for (const auto& transfer: m_guest_transfers) {
+		if (transfer.busy) {
+			known = std::min(known, transfer.floor - 1);
+		}
+	}
+	while (!m_write_log.empty() && m_write_log.front().tick <= known) {
+		m_write_log.pop_front();
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	if (m_write_log.empty() || m_write_log.back().tick != tick) {
+		m_write_log.push_back({tick, std::exchange(m_unstamped_writes, {})});
+		return awaited;
+	}
+	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
+		m_write_log.back().ranges.Add(begin, end - begin);
+	});
+	m_unstamped_writes = {};
+	return awaited;
+}
+
+uint64_t BufferCache::PendingWriteTick(uint64_t vaddr, uint64_t size) {
+	// The scheduler can submit while a draw is prepared, so a noted write's tick is known only
+	// at the next packet.
+	if (m_unstamped_writes.Intersects(vaddr, size)) {
+		return m_scheduler.CurrentTick();
+	}
+	const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	for (auto batch = m_write_log.rbegin(); batch != m_write_log.rend(); ++batch) {
+		if (batch->tick <= known) {
+			break;
+		}
+		if (batch->ranges.Intersects(vaddr, size)) {
+			return batch->tick;
+		}
+	}
+	return 0;
+}
+
+void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Download& download,
+                                 std::span<const vk::BufferCopy> copies, uint64_t size,
+                                 uint64_t write_tick) {
+	const vk::CommandBufferBeginInfo begin {
+	    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+	RequireVulkanSuccess(m_transfer_command.begin(&begin), "begin readback commands");
+	m_transfer_command.copyBuffer(source.Handle(), download.buffer->Handle(),
+	                              static_cast<uint32_t>(copies.size()), copies.data());
+	const vk::BufferMemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                       .dstAccessMask = vk::AccessFlagBits::eHostRead,
+	                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	                                       .buffer = download.buffer->Handle(),
+	                                       .offset = download.offset,
+	                                       .size   = size};
+	m_transfer_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                   vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+	                                   &barrier, 0, nullptr);
+	RequireVulkanSuccess(m_transfer_command.end(), "end readback commands");
+
+	SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
+	                                         Common::DebugCounters::Counter::GpuWaitNs);
+	const auto start = std::chrono::steady_clock::now();
+	RequireVulkanSuccess(
+	    m_graphics.device.waitForFences(1, &m_transfer_fence, VK_TRUE, UINT64_MAX),
+	    "wait for readback");
+	PerfDiag::RecordWait(PerfDiag::CurrentWaitReason(),
+	                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                               std::chrono::steady_clock::now() - start)
+	                                               .count()));
+}
+
+void BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence,
+                                        uint64_t write_tick) {
+	// The semaphore wait also makes the finished graphics-queue writes visible to the copy.
+	const auto                            master = m_scheduler.GetMasterSemaphore().Handle();
+	const vk::PipelineStageFlags          stage  = vk::PipelineStageFlagBits::eTransfer;
+	const vk::TimelineSemaphoreSubmitInfo timeline {.waitSemaphoreValueCount = 1,
+	                                                .pWaitSemaphoreValues    = &write_tick};
+	const vk::SubmitInfo submit {.pNext              = &timeline,
+	                             .waitSemaphoreCount = 1,
+	                             .pWaitSemaphores    = &master,
+	                             .pWaitDstStageMask  = &stage,
+	                             .commandBufferCount = 1,
+	                             .pCommandBuffers    = &command};
+	RequireVulkanSuccess(m_graphics.device.resetFences(1, &fence), "reset readback fence");
+	RequireVulkanSuccess(m_graphics.transfer_queue.submit(1, &submit, fence), "submit readback");
+}
+
+BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
+                                                             uint64_t size, uint64_t write_tick) {
+	const auto slot = std::ranges::find(m_guest_transfers, false, &GuestTransfer::busy);
+	if (slot == m_guest_transfers.end() || size > DownloadWindowSize) {
+		return nullptr;
+	}
+	slot->ranges.clear();
+	m_memory_tracker.ForEachDownloadRange<false>(
+	    start, size, [&](uint64_t address, uint64_t bytes) noexcept {
+		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t begin, uint64_t end) {
+			    slot->ranges.emplace_back(begin, end);
+		    });
+	    });
+	if (slot->ranges.empty()) {
+		return nullptr;
+	}
+	if (slot->staging == nullptr) {
+		slot->staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                         vk::BufferUsageFlagBits::eTransferDst,
+		                                         DownloadWindowSize);
+		const vk::CommandBufferAllocateInfo command_info {
+		    .commandPool        = m_transfer_pool,
+		    .level              = vk::CommandBufferLevel::ePrimary,
+		    .commandBufferCount = 1};
+		RequireVulkanSuccess(
+		    m_graphics.device.allocateCommandBuffers(&command_info, &slot->command),
+		    "allocate guest readback commands");
+		const vk::FenceCreateInfo fence_info {};
+		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &slot->fence),
+		                     "create guest readback fence");
+	}
+	slot->start = start;
+	slot->size  = size;
+	slot->first = slot->ranges.front().first;
+	slot->floor = m_scheduler.CurrentTick();
+	// One copy of the whole span is cheaper than one per island; only the islands are published.
+	// Graphics work recorded later may write the span during the copy. Validation reports that
+	// race, but it is harmless: FinishGuestTransfer drops a span the GPU rewrote, and other
+	// writes there are uploads into bytes it does not publish.
+	const auto          span = slot->ranges.back().second - slot->first;
+	const vk::BufferCopy copy {buffer.Offset(slot->first), 0, span};
+	const vk::CommandBufferBeginInfo begin {
+	    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+	RequireVulkanSuccess(slot->command.begin(&begin), "begin guest readback commands");
+	slot->command.copyBuffer(buffer.Handle(), slot->staging->Handle(), 1, &copy);
+	const vk::BufferMemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                       .dstAccessMask = vk::AccessFlagBits::eHostRead,
+	                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	                                       .buffer = slot->staging->Handle(),
+	                                       .size   = span};
+	slot->command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                              vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
+	                              nullptr);
+	RequireVulkanSuccess(slot->command.end(), "end guest readback commands");
+	SubmitTransferCommand(slot->command, slot->fence, write_tick);
+	slot->busy = true;
+	return &*slot;
+}
+
+void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
+	// Another readback may have published the bytes, after which the CPU can have written them.
+	bool valid = std::ranges::all_of(transfer.ranges, [&](const auto& range) {
+		return m_gpu_modified_ranges.Contains(range.first, range.second - range.first);
+	});
+	valid &= !m_unstamped_writes.Intersects(transfer.start, transfer.size);
+	for (auto batch = m_write_log.rbegin();
+	     valid && batch != m_write_log.rend() && batch->tick >= transfer.floor; ++batch) {
+		valid = !batch->ranges.Intersects(transfer.start, transfer.size);
+	}
+	transfer.busy = false;
+	if (!valid) {
+		return;
+	}
+	// Older write-backs over the range publish first.
+	m_scheduler.WaitPriorityOperations(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+	m_texture_cache.WaitImageDownloads(transfer.start, transfer.size);
+	transfer.staging->Invalidate(0, transfer.ranges.back().second - transfer.first);
+	uint64_t bytes = 0;
+	for (const auto& [begin, end]: transfer.ranges) {
+		LibKernel::Memory::WriteBacking(
+		    begin, transfer.staging->Mapped().data() + (begin - transfer.first), end - begin);
+		m_gpu_modified_ranges.Subtract(begin, end - begin);
+		ForgetColorMetadataChecks(begin, end - begin);
+		bytes += end - begin;
+	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, bytes);
+	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), bytes);
+	m_memory_tracker.UnmarkRegionAsGpuModified(transfer.start, transfer.size);
+}
+
+void BufferCache::WaitGuestTransfers() {
+	for (const auto& transfer: m_guest_transfers) {
+		if (transfer.busy) {
+			RequireVulkanSuccess(
+			    m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX),
+			    "wait for guest readback");
+		}
+	}
+}
+
+template <BufferCache::DownloadMode mode>
+bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                       uint64_t write_tick) {
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
@@ -172,10 +441,29 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), total_size);
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
 		copy.dstOffset += download.offset;
+	}
+
+	const auto publish_ranges = [total_size, buffer_address](const auto& source,
+	                                                         const auto& ranges) {
+		source.buffer->Invalidate(source.offset, total_size);
+		for (const auto& copy: ranges) {
+			Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
+			                                      source.mapped + (copy.dstOffset - source.offset),
+			                                      copy.size);
+		}
+	};
+	if constexpr (mode == DownloadMode::Transfer) {
+		SubmitTransfer(buffer, download, copies, total_size, write_tick);
+		// Older write-backs over the range publish first.
+		m_scheduler.WaitPriorityOperations(write_tick);
+		m_texture_cache.WaitImageDownloads(vaddr, size);
+		publish_ranges(download, copies);
+		return true;
 	}
 
 	auto& command = m_scheduler.Current();
@@ -205,18 +493,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
-	auto publish = [total_size, buffer_address, copies = std::move(copies),
-	                download = std::move(download)] {
-		download.buffer->Invalidate(download.offset, total_size);
-		for (const auto& copy: copies) {
-			Libs::LibKernel::Memory::WriteBacking(
-			    buffer_address + copy.srcOffset,
-			    download.mapped + (copy.dstOffset - download.offset), copy.size);
-		}
+	auto publish = [publish_ranges, copies = std::move(copies), download = std::move(download)] {
+		publish_ranges(download, copies);
 	};
-	if constexpr (async) {
+	if constexpr (mode == DownloadMode::Async) {
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
+		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::ReadbackOther);
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
@@ -229,21 +512,48 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
-      m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                             BDA_PAGETABLE_SIZE),
+      m_bda_pagetable_buffer(
+          graphics.sparse_buffers_enabled
+              ? Buffer(graphics, scheduler, AllFlags, BDA_PAGETABLE_SIZE)
+              : Buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+                       BDA_PAGETABLE_SIZE)),
       m_memory_tracker(page_manager),
-      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
+      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+      m_device_buffer(std::make_unique<StreamBuffer>(graphics, scheduler, MemoryUsage::DeviceLocal,
+                                                     16 * MiB)),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
 	m_scheduler.BeginCommand();
-	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
-		buffer->Fill(0, buffer->Size(), 0);
+	auto* fault_buffer = m_fault_manager.GetFaultBuffer();
+	fault_buffer->Fill(0, fault_buffer->Size(), 0);
+	if (m_graphics.sparse_buffers_enabled) {
+		m_bda_backing.resize(BDA_PAGETABLE_SIZE / BDA_BACKING_SIZE);
+	} else {
+		m_bda_pagetable_buffer.Fill(0, m_bda_pagetable_buffer.Size(), 0);
+	}
+	if (m_graphics.transfer_queue != nullptr) {
+		const vk::CommandPoolCreateInfo pool_info {
+		    .flags            = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+		    .queueFamilyIndex = m_graphics.transfer_queue_family};
+		RequireVulkanSuccess(
+		    m_graphics.device.createCommandPool(&pool_info, nullptr, &m_transfer_pool),
+		    "create readback command pool");
+		const vk::CommandBufferAllocateInfo command_info {
+		    .commandPool        = m_transfer_pool,
+		    .level              = vk::CommandBufferLevel::ePrimary,
+		    .commandBufferCount = 1};
+		RequireVulkanSuccess(
+		    m_graphics.device.allocateCommandBuffers(&command_info, &m_transfer_command),
+		    "allocate readback commands");
+		const vk::FenceCreateInfo fence_info {};
+		RequireVulkanSuccess(
+		    m_graphics.device.createFence(&fence_info, nullptr, &m_transfer_fence),
+		    "create readback fence");
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -274,11 +584,21 @@ BufferCache::~BufferCache() {
 			EXIT("BufferCache: destroyed with GPU-modified buffer\n");
 		}
 	}
+	m_graphics.device.destroyFence(m_transfer_fence, nullptr);
+	for (const auto& transfer: m_guest_transfers) {
+		m_graphics.device.destroyFence(transfer.fence, nullptr);
+	}
+	m_graphics.device.destroyCommandPool(m_transfer_pool, nullptr);
+	for (const auto backing: m_bda_backing) {
+		vmaFreeMemory(m_graphics.allocator, backing);
+	}
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	m_memory_tracker.InvalidateRegion(vaddr, size, [this, vaddr, size] {
+		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::ReadbackGuestWrite);
+		ReadMemory(vaddr, size, true);
+	});
 	QueueBdaSync(vaddr, size);
 }
 
@@ -288,25 +608,115 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
-		if (is_write && !IsRegionRegistered(vaddr, size)) {
+	const auto reason = PerfDiag::CurrentWaitReason();
+	// Another thread waits for writes and copies itself, so the GPU thread keeps recording. The
+	// last attempt blocks the GPU thread, which ends a race with writes that never stop.
+	constexpr uint32_t MaxDeferrals = 64;
+	const bool         other_thread =
+	    m_graphics.transfer_queue != nullptr && !GuestGpu::IsGpuThread();
+	GuestWait wait;
+	for (uint32_t attempt = 0;; ++attempt) {
+		bool       done      = false;
+		const bool may_defer = other_thread && attempt < MaxDeferrals;
+		m_scheduler.Context().GetGpu().SendCommandSync([&] {
+			PerfDiag::ScopedWaitReason scope(reason);
+			if (other_thread) {
+				// Commands from other threads run between packets.
+				(void)StampGpuWrites();
+			}
+			if (wait.transfer != nullptr) {
+				FinishGuestTransfer(*wait.transfer);
+			}
+			wait = {};
+			done = ReadMemoryOnGpuThread(vaddr, size, is_write, may_defer ? &wait : nullptr);
+		});
+		if (done) {
 			return;
 		}
-		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
-		if (IsRegionGpuModified(vaddr, size)) {
-			const auto start =
-			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
-			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
-			                          buffer.CpuAddress() + buffer.Size());
-			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::GuestOffGpuThread);
+		if (wait.transfer != nullptr) {
+			const auto start = std::chrono::steady_clock::now();
+			RequireVulkanSuccess(
+			    m_graphics.device.waitForFences(1, &wait.transfer->fence, VK_TRUE, UINT64_MAX),
+			    "wait for guest readback");
+			PerfDiag::RecordWait(
+			    PerfDiag::WaitReason::GuestCopyOffGpuThread,
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              std::chrono::steady_clock::now() - start)
+			                              .count()));
+		} else {
+			m_scheduler.GetMasterSemaphore().Wait(wait.tick);
+		}
+	}
+}
+
+bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_write,
+                                        GuestWait* wait) {
+	if (is_write && !IsRegionRegistered(vaddr, size)) {
+		return true;
+	}
+	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+	if (IsRegionGpuModified(vaddr, size)) {
+		const auto buffer_end = buffer.CpuAddress() + buffer.Size();
+		auto       start =
+		    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+		auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer_end);
+		auto tick = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
+		                                                 : m_scheduler.CurrentTick();
+		if (tick != 0 && m_graphics.transfer_queue != nullptr) {
+			// Leave out neighbours that would delay the requested pages.
+			const auto first     = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			const auto last      = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+			const auto requested = PendingWriteTick(first, last - first);
+			for (auto window = DownloadWindowSize / 2; tick != requested; window /= 2) {
+				start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+				end   = std::min(std::max(start + window, last), buffer_end);
+				if (window <= TRACKER_PAGE_SIZE) {
+					start = first;
+					end   = last;
+				}
+				tick = PendingWriteTick(start, end - start);
 			}
 		}
-		if (is_write) {
-			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
-			QueueBdaSync(vaddr, size);
+		const bool recording = tick == m_scheduler.CurrentTick();
+		const bool pending   = tick != 0 && !m_scheduler.IsFree(tick);
+		const auto known     = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		if (wait != nullptr) {
+			if (pending) {
+				PerfDiag::RecordReadback(PerfDiag::ReadbackPath::Deferred);
+				if (recording) {
+					m_scheduler.Flush();
+				}
+				wait->tick = tick;
+				return false;
+			}
+			wait->transfer = SubmitGuestTransfer(buffer, start, end - start, std::max(tick, known));
+			if (wait->transfer != nullptr) {
+				PerfDiag::RecordReadback(PerfDiag::ReadbackPath::GuestTransfer);
+				PerfDiag::RecordReadbackSite(vaddr);
+				return false;
+			}
+		} else if (pending && m_graphics.transfer_queue != nullptr) {
+			const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			m_awaited_pages.Add(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first);
 		}
-	});
+		PerfDiag::RecordReadback(recording ? PerfDiag::ReadbackPath::Drain
+		                         : pending ? PerfDiag::ReadbackPath::TransferPending
+		                                   : PerfDiag::ReadbackPath::TransferReady);
+		PerfDiag::RecordReadbackSite(vaddr);
+		const bool downloaded =
+		    recording ? DownloadBufferMemory<DownloadMode::Sync>(buffer, start, end - start)
+		              : DownloadBufferMemory<DownloadMode::Transfer>(buffer, start, end - start,
+		                                                             std::max(tick, known));
+		if (downloaded) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+		}
+	}
+	if (is_write) {
+		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+		QueueBdaSync(vaddr, size);
+	}
+	return true;
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
@@ -387,6 +797,10 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	}
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+	{
+		PerfDiag::ScopedWriter writer(PerfDiag::Writer::BufferMerge);
+		NoteGpuWrite(overlap.CpuAddress(), overlap.Size());
+	}
 	DeleteBuffer(overlap_id);
 }
 
@@ -517,12 +931,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		m_gpu_modified_ranges.Add(vaddr, size);
+		NoteGpuWrite(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
+	// An evicted image's contents may still be on their way to the guest memory read here.
+	m_texture_cache.WaitImageDownloads(vaddr, size);
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
@@ -568,8 +985,73 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Fill);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+}
+
+bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size) {
+	// An older image download must not land on top of the new bytes.
+	m_texture_cache.WaitImageDownloads(vaddr, size);
+	if (!IsRegionGpuModified(vaddr, size)) {
+		// The write fault route updates every cache.
+		std::memcpy(reinterpret_cast<void*>(vaddr), data, size);
+		return true;
+	}
+	if (!LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
+		return false;
+	}
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+	TouchBuffer(buffer);
+	(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+	WriteDataBuffer(buffer, vaddr, data, size);
+	m_gpu_modified_ranges.Subtract(vaddr, size);
+	ForgetColorMetadataChecks(vaddr, size);
+	m_scheduler.Context().GetImageHeap().InvalidateMemory(vaddr, size);
+	// A page without GPU-written bytes has nothing to download, so a read fault on it would never
+	// be resolved.
+	const auto end = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	for (auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < end;
+	     page += TRACKER_PAGE_SIZE) {
+		if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) &&
+		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+		}
+	}
+	return true;
+}
+
+void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words,
+                                    uint64_t offset) {
+	if (words.empty()) {
+		return;
+	}
+	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
+	copies.reserve(words.size());
+	for (const auto& [index, address]: words) {
+		const auto [source, source_offset] = ObtainBuffer(address, sizeof(uint32_t), false);
+		copies.emplace_back(source->Handle(),
+		                    vk::BufferCopy {source_offset, offset + index * sizeof(uint32_t),
+		                                    sizeof(uint32_t)});
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = vk::AccessFlagBits::eTransferRead |
+	                                                 vk::AccessFlagBits::eTransferWrite};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
+	                       nullptr);
+	for (const auto& [source, copy]: copies) {
+		native.copyBuffer(source, m_stream_buffer.Handle(), 1, &copy);
+	}
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
+	                       nullptr);
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -602,6 +1084,20 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
+	// Bytes only the host wrote stay readable on the host, even beside GPU-written ones.
+	constexpr uint64_t MaxKnownCopy = 64 * 1024;
+	if (src_memory && dst_memory && size <= MaxKnownCopy && !HasGpuDirtyBytes(src_vaddr, size) &&
+	    m_texture_cache.WriteBackTick(src_vaddr, size) == 0 &&
+	    !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+		m_texture_cache.WaitImageDownloads(src_vaddr, size);
+		std::vector<uint8_t> bytes(size);
+		if (LibKernel::Memory::TryReadBacking(src_vaddr, bytes.data(), size) &&
+		    WriteKnownBytes(dst_vaddr, bytes.data(), size)) {
+			return;
+		}
+	}
+
+	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Copy);
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
 	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
@@ -664,8 +1160,43 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+void BufferCache::DumpDiagStats(FILE* out) {
+	uint64_t total_count = 0;
+	uint64_t total_bytes = 0;
+	uint64_t dirty_count = 0;
+	uint64_t dirty_bytes = 0;
+	for (const auto& [vaddr, id]: m_buffers) {
+		(void)vaddr;
+		if (IsBufferInvalid(id)) {
+			continue;
+		}
+		const auto& b = m_slot_buffers[id];
+		total_count++;
+		total_bytes += b.Size();
+		if (m_memory_tracker.IsRegionGpuModified(b.CpuAddress(), b.Size())) {
+			dirty_count++;
+			dirty_bytes += b.Size();
+		}
+	}
+	std::fprintf(out,
+	             "  BUFFER_CACHE: count=%llu (%.1f MB) gpu_mod=%llu (%.1f MB) | gc_used=%.1f MB trig=%.1f MB crit=%.1f MB tick=%llu\n",
+	             static_cast<unsigned long long>(total_count), total_bytes / (1024.0 * 1024.0),
+	             static_cast<unsigned long long>(dirty_count), dirty_bytes / (1024.0 * 1024.0),
+	             m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
+	             m_critical_gc_memory / (1024.0 * 1024.0),
+	             static_cast<unsigned long long>(m_gc_tick));
+}
+
 void BufferCache::RunGarbageCollector() {
+	PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::BufferGc);
 	const auto tick = m_gc_tick++;
+	if (tick % 256 == 0) {
+		// Forget pages the GPU thread no longer waits for.
+		m_awaited_pages = {};
+	}
+	const auto uploaded = m_staging_buffer.Position() - std::exchange(m_upload_position,
+	                                                                  m_staging_buffer.Position());
+	PerfDiag::RecordPeak(PerfDiag::GetStats().upload_frame_peak, uploaded);
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
@@ -688,7 +1219,8 @@ void BufferCache::RunGarbageCollector() {
 			return false;
 		}
 		if (dirty) {
-			EXIT_NOT_IMPLEMENTED(!DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size()));
+			EXIT_NOT_IMPLEMENTED(!DownloadBufferMemory<DownloadMode::Async>(
+			    buffer, buffer.CpuAddress(), buffer.Size()));
 			dirty_buffers.push_back(id);
 		} else {
 			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
@@ -710,6 +1242,7 @@ void BufferCache::RunGarbageCollector() {
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
+		WaitGuestTransfers();
 		m_slot_buffers.erase(id);
 	}
 }

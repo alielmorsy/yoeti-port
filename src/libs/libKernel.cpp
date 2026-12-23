@@ -2325,6 +2325,52 @@ int KYTY_SYSV_ABI sceCoredumpUnregisterCoredumpHandler() {
 	return OK;
 }
 
+// The remaining calls are only valid inside the registered handler, which is never invoked.
+
+// Games treat this result as "no stop information" and carry on.
+constexpr int COREDUMP_ERROR_NO_STOP_INFO = static_cast<int>(0x81180005u);
+
+int64_t KYTY_SYSV_ABI sceCoredumpWriteUserData(const void* /*data*/, size_t size) {
+	PRINT_NAME();
+
+	return static_cast<int64_t>(size);
+}
+
+int KYTY_SYSV_ABI sceCoredumpSetUserDataType(int type) {
+	PRINT_NAME();
+
+	LOGF("\t type = %d\n", type);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpAttachMemoryRegionAsUserFile(int type, const void* address,
+                                                          size_t size, const char* file_name) {
+	PRINT_NAME();
+
+	LOGF("\t type      = %d\n"
+	     "\t address   = 0x%016" PRIx64 "\n"
+	     "\t size      = 0x%016" PRIx64 "\n"
+	     "\t file_name = %s\n",
+	     type, reinterpret_cast<uint64_t>(address), static_cast<uint64_t>(size),
+	     file_name != nullptr ? file_name : "(null)");
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI sceCoredumpGetStopInfoCpu(void* /*info*/, size_t /*size*/) {
+	PRINT_NAME();
+
+	return COREDUMP_ERROR_NO_STOP_INFO;
+}
+
+// Unidentified; called like sceCoredumpGetStopInfoCpu with an 8-byte output.
+int KYTY_SYSV_ABI Jrs7UUkGOFo(void* /*info*/, size_t /*size*/) {
+	PRINT_NAME();
+
+	return COREDUMP_ERROR_NO_STOP_INFO;
+}
+
 } // namespace Coredump
 
 namespace Fiber {
@@ -3155,6 +3201,11 @@ namespace Coredump {
 LIB_DEFINE(InitCoredump_1) {
 	LIB_FUNC("8zLSfEfW5AU", Coredump::sceCoredumpRegisterCoredumpHandler);
 	LIB_FUNC("fFkhOgztiCA", Coredump::sceCoredumpUnregisterCoredumpHandler);
+	LIB_FUNC("Dbbkj6YHWdo", Coredump::sceCoredumpWriteUserData);
+	LIB_FUNC("Uxqkdta7wEg", Coredump::sceCoredumpSetUserDataType);
+	LIB_FUNC("MEJ7tc7ThwM", Coredump::sceCoredumpAttachMemoryRegionAsUserFile);
+	LIB_FUNC("kK0DUW1Ukgc", Coredump::sceCoredumpGetStopInfoCpu);
+	LIB_FUNC("Jrs7UUkGOFo", Coredump::Jrs7UUkGOFo);
 }
 
 } // namespace Coredump

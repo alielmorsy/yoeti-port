@@ -7,15 +7,17 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
-#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -42,6 +44,19 @@ public:
 	void              WaitForIdle();
 	[[nodiscard]] int GetFrameNum() const;
 
+	struct ParallelStats {
+		uint64_t threads_used       = 0;
+		uint64_t batches_dispatched = 0;
+		uint64_t slices_parallel    = 0;
+	};
+	[[nodiscard]] ParallelStats GetParallelStats() const noexcept {
+		return {
+		    .threads_used       = m_parallel_threads_used,
+		    .batches_dispatched = m_parallel_batches_total.load(std::memory_order_relaxed),
+		    .slices_parallel    = m_parallel_slices_total.load(std::memory_order_relaxed),
+		};
+	}
+
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
 private:
@@ -65,6 +80,9 @@ private:
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	void              StartParallelWorkers();
+	void              StopParallelWorkers();
+	void              DispatchParallelBatch(std::vector<Submission>& batch);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
@@ -78,10 +96,12 @@ private:
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
-	bool                                           m_processing        = false;
-	bool                                           m_accepting         = true;
-	bool                                           m_stopping          = false;
-	bool                                           m_shutdown_complete = false;
+	bool                                           m_processing          = false;
+	bool                                           m_accepting           = true;
+	bool                                           m_stopping            = false;
+	bool                                           m_shutdown_complete   = false;
+	bool                                           m_pending_flush       = false;
+	uint32_t                                       m_pending_flush_queue = 0;
 	std::binary_semaphore                          m_suspend_point_ready {1};
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
@@ -89,6 +109,21 @@ private:
 
 	std::atomic_int m_done_num = 0;
 	std::jthread    m_thread;
+
+	// KYTY_PARALLEL_CP=1 worker pool and A/B telemetry (empty / 0 threads when disabled).
+	bool                                m_parallel_cp       = false;
+	bool                                m_parallel_unlocked = false;
+	uint32_t                            m_parallel_threads_used = 0;
+	std::mutex                          m_parallel_mutex;
+	std::condition_variable             m_parallel_cv;
+	std::condition_variable             m_parallel_done_cv;
+	std::deque<std::function<void()>>   m_parallel_tasks;
+	size_t                              m_parallel_inflight = 0;
+	bool                                m_parallel_stopping = false;
+	std::mutex                          m_parallel_record_mutex;
+	std::vector<std::jthread>           m_parallel_workers;
+	std::atomic<uint64_t>               m_parallel_batches_total {0};
+	std::atomic<uint64_t>               m_parallel_slices_total {0};
 
 	friend class CommandProcessor;
 };
