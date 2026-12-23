@@ -280,10 +280,12 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 	                                     VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 	if (all.aspectMask == vk::ImageAspectFlagBits::eColor) {
 		const vk::ClearColorValue zero {};
+		GpuTimer::Note(GpuTimer::Clear);
 		command.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &zero, 1,
 		                        &all);
 	} else {
 		const vk::ClearDepthStencilValue zero {};
+		GpuTimer::Note(GpuTimer::Clear);
 		command.clearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                               &zero, 1, &all);
 	}
@@ -2036,9 +2038,11 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		native_range.layerCount     = 1;
 	}
 	if (range.aspectMask == vk::ImageAspectFlagBits::eColor) {
+		GpuTimer::Note(GpuTimer::Clear);
 		command.Handle().clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                                 &clear.color, 1, &native_range);
 	} else {
+		GpuTimer::Note(GpuTimer::Clear);
 		command.Handle().clearDepthStencilImage(image.backing.image,
 		                                        vk::ImageLayout::eTransferDstOptimal,
 		                                        &clear.depthStencil, 1, &native_range);

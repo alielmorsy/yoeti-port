@@ -5,6 +5,8 @@
 #include "graphics/shader/recompiler/ir/IREmitter.h"
 
 #include <array>
+#include <optional>
+#include <span>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -33,9 +35,9 @@ class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
 	           const LaneSpills& lane_spills, uint8_t float_mode,
-	           const ShaderPixelInputInfo* pixel = nullptr)
+	           const ShaderPixelInputInfo* pixel = nullptr, bool native_f16 = false)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      float_mode(float_mode), pixel(pixel) {}
+	      float_mode(float_mode), pixel(pixel), native_f16(native_f16) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
@@ -170,6 +172,10 @@ private:
 	void V_CVT_PK_U8_F32(const Decoder::Instruction& inst);
 	void V_CVT_PK_16_32(const Decoder::Instruction& inst, bool signed_value);
 	void V_PACK_B32_F16(const Decoder::Instruction& inst);
+	// The f16 operation on packed lanes when native_f16 covers it; packed selects both lanes.
+	std::optional<IR::U32> NativeFloat16(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
+	                                     std::span<const Decoder::Operand> operands, bool packed);
+	IR::U32 ReadPackedLanes(const Decoder::Operand& operand);
 	void PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool accumulator,
 	                   bool quiet_snan);
 	void Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
@@ -284,6 +290,7 @@ private:
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
 	const ShaderPixelInputInfo* pixel;
+	bool              native_f16;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

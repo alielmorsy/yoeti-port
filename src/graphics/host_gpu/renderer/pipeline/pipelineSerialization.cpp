@@ -45,7 +45,7 @@ struct Frame {
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
 // Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
 // same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 5;
+constexpr uint64_t kShaderStoreVersion = 6;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {

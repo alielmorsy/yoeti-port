@@ -97,11 +97,9 @@ void DefineBvhStack(EmitterState& s) {
 	std::vector<uint32_t> types {u, u, vec4, vec4, u};
 	if (local) types.push_back(TypeU32ArrayPointer(s, spv::StorageClassFunction, LdsDwordCount(s)));
 	if (buffer) types.push_back(u);
-	const auto signature = s.builder.Type(spv::OpTypeFunction, pair, types);
 	s.bvh_stack_function = s.builder.AllocateId();
 	s.builder.AddName(s.bvh_stack_function, "trinity_bvh_stack");
-	s.builder.AddFunction(spv::OpFunction, pair, s.bvh_stack_function,
-	                      spv::FunctionControlDontInlineMask, signature);
+	EmitHelperFunction(s, s.bvh_stack_function, pair, types);
 	std::vector<uint32_t> args;
 	for (const auto type: types) {
 		args.push_back(s.builder.AllocateId());
@@ -175,7 +173,7 @@ void DefineBvhStack(EmitterState& s) {
 	s.builder.PatchDeferredPhi(high_phi, 0, ConstantBool(s, false), entry);
 	s.builder.PatchDeferredPhi(high_phi, 1, next_high, cont);
 	EmitLabel(s, merge);
-	s.builder.AddFunction(spv::OpReturnValue, StackPop(s, memory, control, capacity));
+	EmitHelperReturn(s, StackPop(s, memory, control, capacity));
 	s.builder.AddFunction(spv::OpFunctionEnd);
 	if (local) s.lds_variable = old_lds;
 	if (buffer) s.lds_base_dwords = old_base;
@@ -196,13 +194,10 @@ uint32_t EmitBvhStack(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const std::array values {ctx.Arg(inst, 0), ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 3)};
 	return EmitValueOrDefaultIfCondition(s, ctx.Arg(inst, 4), TypeU32Pair(s),
 	    ConstantU32CompositeZero(s, 2), [&] {
-		const auto result = s.builder.AllocateId();
-		std::vector<uint32_t> call {spv::OpFunctionCall, TypeU32Pair(s), result,
-		    s.bvh_stack_function, values[0], values[1], values[2], values[3], ConstantU32(s, capacity)};
+		std::vector<uint32_t> call {values[0], values[1], values[2], values[3], ConstantU32(s, capacity)};
 		if (s.lds_storage_class == spv::StorageClassFunction) call.push_back(s.lds_variable);
 		if (s.lds_storage_class == spv::StorageClassStorageBuffer) call.push_back(s.lds_base_dwords);
-		s.builder.AddFunction(call);
-		return result;
+		return EmitHelperCall(s, TypeU32Pair(s), s.bvh_stack_function, call);
 	});
 }
 

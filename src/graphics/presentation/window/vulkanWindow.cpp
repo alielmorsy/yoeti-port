@@ -616,6 +616,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
+	// KYTY_NATIVE_F16=0 keeps f16 maths in f32. A change rebuilds the stored shaders. NVIDIA only:
+	// --native-f16-only tests that f16 denormals survive there without DenormPreserve 16.
+	const auto* native_f16 = std::getenv("KYTY_NATIVE_F16");
+	graphics.native_f16_enabled =
+	    graphics.physical_device_properties.vendorID == 0x10deu && supported12.shaderFloat16 &&
+	    float_controls.shaderRoundingModeRTEFloat16 &&
+	    float_controls.shaderSignedZeroInfNanPreserveFloat16 &&
+	    float_controls.roundingModeIndependence == vk::ShaderFloatControlsIndependence::eAll &&
+	    (native_f16 == nullptr || std::strcmp(native_f16, "0") != 0);
+	features12.shaderFloat16 = graphics.native_f16_enabled;
+	LOGF("Vulkan native f16: %s\n", graphics.native_f16_enabled ? "true" : "false");
+
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
 	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;

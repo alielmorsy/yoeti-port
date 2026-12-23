@@ -104,6 +104,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <ranges>
 #include <semaphore>
 #include <set>
@@ -2346,7 +2347,12 @@ class VulkanHarness {
 public:
   VulkanHarness() { Init(); }
   ~VulkanHarness() { Destroy(); }
-  // Host float min/max is used on AMD GPUs, as in Kyty.
+  [[nodiscard]] bool IsNvidia() const {
+    vk::PhysicalDeviceProperties properties;
+    m_physical_device.getProperties(&properties);
+    return properties.vendorID == 0x10deu;
+  }
+  // AMD GPUs keep even the payload of two NaNs; CheckHostFloatRules covers NVIDIA.
   [[nodiscard]] bool SupportsNativeFloatMinMax() const {
     vk::PhysicalDeviceProperties properties;
     m_physical_device.getProperties(&properties);
@@ -26399,6 +26405,7 @@ private:
     device_info.pQueueCreateInfos = queue_info.data();
     auto device_features11 = WindowContext::RequiredVulkan11Features();
     auto device_features12 = WindowContext::RequiredVulkan12Features();
+    device_features12.shaderFloat16 = IsNvidia();
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
     device_features12.drawIndirectCount = true;
@@ -34589,6 +34596,206 @@ TestCase VectorMinMaxF32RuntimeEdges(u32 wave) {
   return test;
 }
 
+// The profile bits NVIDIA gets: NMin/NMax give the guest's min, max and med3 (denormals flushed,
+// -0 below +0, one NaN gives the other operand), and rcp, rsq, sqrt, log and compares give the same
+// bits with the host's own f32 denormal flush as with the flush in the shader.
+void CheckHostFloatRules(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  static constexpr ShaderProfile host{
+      .maintenance8 = true, .native_float_min_max = true, .flushes_f32_denorms = true};
+  constexpr u32 threads = 512u, output = threads * 16u;
+  constexpr u32 edges[] = {0u, 1u, 0x007fffffu, 0x00400000u, 0x00800000u, 0x3f800000u, 0x7f7fffffu,
+                           0x7f800000u, 0x7fc00000u, 0x7fa00001u, 0x7f800001u, 0x7fc01234u};
+  const auto nan = [](u32 v) { return (v & 0x7fffffffu) > 0x7f800000u; };
+  const auto flushed = [](u32 v) { return (v & 0x7f800000u) == 0u ? v & 0x80000000u : v; };
+  // Orders floats by their bits, with -0 below +0.
+  const auto less = [](u32 a, u32 b) {
+    const auto key = [](u32 v) { return (v & 0x80000000u) != 0u ? ~v : v | 0x80000000u; };
+    return key(a) < key(b);
+  };
+  const auto pick2 = [&](u32 a, u32 b, bool max) {
+    return nan(b) ? a : nan(a) ? b : less(a, b) != max ? a : b;
+  };
+  std::mt19937 random(20261224u);
+  const auto pick = [&](u32 lane) {
+    const u32 bits = random();
+    if (lane % 4u == 0u) return edges[bits % std::size(edges)] | (bits & 0x80000000u);
+    return lane % 4u == 1u ? bits & 0x807fffffu : bits; // denormals of both signs, then anything
+  };
+  for (const u32 wave : {32u, 64u}) {
+    for (u32 round = 0; round < 8u; ++round) {
+      TestCase test;
+      test.name = "HostFloatRules";
+      auto &code = test.code;
+      code.insert(code.end(), {EncodeVop2(0x1a, 20, InlineU32(4), 0), EncodeVop2(0x1a, 21, InlineU32(5), 0),
+                               EncodeVop2(0x25, 21, 255, 21), output,
+                               EncodeMubuf0(0x0fu), EncodeMubuf1(0, 0, 20),
+                               EncodeVop2(0x0f, 4, Vgpr(0), 1), EncodeVop2(0x10, 5, Vgpr(0), 1)});
+      AppendVop3(&code, 0x157, 6, Vgpr(0), Vgpr(1), Vgpr(2));
+      for (const auto [opcode, dst] : {std::pair{0x2au, 7u}, std::pair{0x2eu, 8u}, std::pair{0x33u, 9u},
+                                       std::pair{0x27u, 10u}})
+        code.push_back(EncodeVop1(opcode, dst, Vgpr(0)));
+      AppendVMovU32(&code, 11, 0);
+      u32 bit = 1u;
+      for (const u32 opcode : {0x01u, 0x02u, 0x03u, 0x05u, 0x09u, 0x0du}) { // lt eq le lg nge neq
+        AppendVMovU32(&code, 12, bit);
+        code.insert(code.end(), {EncodeVopc(opcode, Vgpr(0), 1), EncodeVop2(0x01, 13, InlineU32(0), 12),
+                                 EncodeVop2(0x1c, 11, Vgpr(13), 11)});
+        bit <<= 1u;
+      }
+      code.insert(code.end(), {EncodeMubuf0(0x1eu), EncodeMubuf1(4, 12, 21),
+                               EncodeMubuf0(0x1eu, 16), EncodeMubuf1(8, 12, 21)});
+      AppendEnd(&code);
+      test.initial.resize(output / 4u + threads * 8u);
+      for (u32 thread = 0; thread < threads; ++thread)
+        for (u32 i = 0; i < 3u; ++i) test.initial[thread * 4u + i] = pick(random());
+      test.compute_info.threads_num[0] = threads;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+      test.compute_info.thread_ids_num = 1;
+      test.compute_info.wave_size = static_cast<uint8_t>(wave);
+      test.compute_info.float_mode = 0xc0;
+      test.has_compute_info = true;
+      test.opcodes = {O::V_MIN_F32, O::V_MAX_F32, O::V_MED3_F32, O::V_RCP_F32,
+                      O::V_RSQ_F32, O::V_SQRT_F32, O::V_LOG_F32, O::V_CMP_LT_F32};
+      std::array<std::vector<u32>, 2> results;
+      for (const bool native : {false, true}) {
+        test.profile = native ? &host : &Maintenance8Profile;
+        auto compiled = CompileCase(test, vulkan.SubgroupSize());
+        auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+        vulkan.Dispatch(test, compiled, buffer);
+        results[native] = vulkan.ReadBuffer(test.name, buffer, test.initial.size());
+        vulkan.DestroyBuffer(&buffer);
+      }
+      for (u32 index = 0; index < threads * 8u; ++index) {
+        const u32 result = index % 8u;
+        const auto *in = &test.initial[index / 8u * 4u];
+        const u32 a = flushed(in[0]), b = flushed(in[1]), c = flushed(in[2]);
+        u32 want = results[0][output / 4u + index], got = results[1][output / 4u + index];
+        if (result < 3u) got = flushed(got);
+        if (result < 2u) want = pick2(a, b, result == 1u);
+        if (result == 2u) {
+          const u32 low = pick2(a, b, false);
+          want = nan(a) || nan(b) || nan(c) ? pick2(low, c, false)
+                                            : pick2(low, pick2(pick2(a, b, true), c, false), true);
+        }
+        // The payload of a NaN result is not kept.
+        const bool same = want == got || (result < 7u && nan(want) && nan(got));
+        Require(test.name, "host and emulated float rules", same,
+                ("result " + std::to_string(result) + " of " + Hex(in[0]) + ", " + Hex(in[1]) + ", " +
+                 Hex(in[2]) + ": expected " + Hex(want) + ", host " + Hex(got)).c_str());
+      }
+    }
+  }
+  std::printf("[compute] %-32s ok\n", "HostFloatRules");
+}
+
+// Native f16vec2 maths against the f32 path: the same bits for add, multiply, min and max, f16
+// denormals included. An FMA rounds once, so it is compared with an exact sum instead.
+void CheckNativeFloat16(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  static constexpr ShaderProfile native{
+      .maintenance8 = true, .native_float_min_max = true, .flushes_f32_denorms = true, .native_f16 = true};
+  constexpr u32 threads = 512u, output = threads * 16u, results = 16u;
+  constexpr u32 edges[] = {0u, 1u, 0x3ffu, 0x200u, 0x400u, 0x3c00u, 0x7bffu, 0x7c00u, 0x7e00u, 0x7c01u, 0x7d55u, 0x7e12u};
+  const auto nan = [](u32 half) { return (half & 0x7fffu) > 0x7c00u; };
+  const auto value = [](u32 half) {
+    const double magnitude = (half & 0x7c00u) == 0u
+        ? std::ldexp(double(half & 0x3ffu), -24)
+        : std::ldexp(double((half & 0x3ffu) | 0x400u), int((half >> 10u) & 31u) - 25);
+    return (half & 0x8000u) != 0u ? -magnitude : magnitude;
+  };
+  // a * b + c rounded once to f16; finite inputs only.
+  const auto fma_half = [&](u32 a, u32 b, u32 c) -> u32 {
+    const double product = value(a) * value(b), addend = value(c);
+    double sum = product + addend;
+    const double back = sum - product, error = (product - (sum - back)) + (addend - back);
+    if (error != 0.0 && (std::bit_cast<uint64_t>(sum) & 1u) == 0u)
+      sum = std::nextafter(sum, error > 0.0 ? INFINITY : -INFINITY); // round to odd
+    if (sum == 0.0) return std::signbit(sum) ? 0x8000u : 0u;
+    const u32 sign = std::signbit(sum) ? 0x8000u : 0u;
+    const double magnitude = std::fabs(sum);
+    const int exponent = std::max(std::ilogb(magnitude), -14);
+    const auto units = static_cast<u32>(std::nearbyint(std::ldexp(magnitude, 10 - exponent)));
+    const u32 half = (static_cast<u32>(exponent + 14) << 10u) + units;
+    return sign | std::min(half, 0x7c00u);
+  };
+  std::mt19937 random(16161616u);
+  const auto lane = [&] {
+    const u32 bits = random(), kind = random() % 4u;
+    if (kind == 0u) return edges[bits % std::size(edges)] | (bits & 0x8000u);
+    return kind == 1u ? bits & 0x83ffu : kind == 2u ? (bits & 0x9fffu) : bits & 0xffffu;
+  };
+  for (const u32 wave : {32u, 64u}) {
+    for (u32 round = 0; round < 24u; ++round) {
+      TestCase test;
+      test.name = "NativeFloat16";
+      auto &code = test.code;
+      code.insert(code.end(), {EncodeVop2(0x1a, 20, InlineU32(4), 0), EncodeVop2(0x1a, 21, InlineU32(6), 0),
+                               EncodeVop2(0x25, 21, 255, 21), output,
+                               EncodeMubuf0(0x0fu), EncodeMubuf1(0, 0, 20)});
+      for (u32 i = 4; i < 20; ++i) AppendVMovU32(&code, i, 0);
+      AppendVop3p(&code, 0x0f, 4, Vgpr(0), Vgpr(1), 0, 3);              // v_pk_add_f16
+      AppendVop3p(&code, 0x10, 5, Vgpr(0), Vgpr(1), 0, 3);              // v_pk_mul_f16
+      AppendVop3p(&code, 0x11, 6, Vgpr(0), Vgpr(1), 0, 3);              // v_pk_min_f16
+      AppendVop3p(&code, 0x12, 7, Vgpr(0), Vgpr(1), 0, 3);              // v_pk_max_f16
+      AppendVop3p(&code, 0x0f, 8, Vgpr(0), Vgpr(1), 0, 1, 2, 2, 1);     // swapped lanes, negated
+      code.insert(code.end(), {EncodeVop3pWord0(0x0f, 9, 3, 0, 0, true),
+                               EncodeVop3pWord1(Vgpr(0), Vgpr(1), 0, 3)}); // clamp
+      AppendVop3p(&code, 0x10, 10, Vgpr(0), 242, 0, 3);                 // times inline 1.0
+      code.insert(code.end(), {EncodeVop2(0x32, 11, Vgpr(0), 1), EncodeVop2(0x33, 12, Vgpr(0), 1),
+                               EncodeVop2(0x35, 13, Vgpr(0), 1), EncodeVop2(0x39, 14, Vgpr(0), 1),
+                               EncodeVop2(0x3a, 15, Vgpr(0), 1)}); // v_add, sub, mul, max, min_f16
+      AppendVop3(&code, 0x351, 16, Vgpr(0), Vgpr(1), Vgpr(2));          // v_min3_f16
+      AppendVop3(&code, 0x354, 17, Vgpr(0), Vgpr(1), Vgpr(2));          // v_max3_f16
+      AppendVop3p(&code, 0x0e, 18, Vgpr(0), Vgpr(1), Vgpr(2), 7);       // v_pk_fma_f16
+      AppendVop3(&code, 0x34b, 19, Vgpr(0), Vgpr(1), Vgpr(2));          // v_fma_f16
+      for (u32 i = 0; i < 4u; ++i)
+        code.insert(code.end(), {EncodeMubuf0(0x1eu, i * 16u), EncodeMubuf1(4u + i * 4u, 12, 21)});
+      AppendEnd(&code);
+      test.initial.resize(output / 4u + threads * results);
+      for (u32 thread = 0; thread < threads; ++thread)
+        for (u32 i = 0; i < 3u; ++i) test.initial[thread * 4u + i] = lane() | (lane() << 16u);
+      test.compute_info.threads_num[0] = threads;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+      test.compute_info.thread_ids_num = 1;
+      test.compute_info.wave_size = static_cast<uint8_t>(wave);
+      test.has_compute_info = true;
+      test.opcodes = {O::V_PK_ADD_F16, O::V_PK_MUL_F16, O::V_PK_MIN_F16, O::V_PK_MAX_F16, O::V_PK_FMA_F16,
+                      O::V_ADD_F16, O::V_SUB_F16, O::V_MUL_F16, O::V_MAX_F16, O::V_MIN_F16,
+                      O::V_MIN3_F16, O::V_MAX3_F16, O::V_FMA_F16};
+      std::array<std::vector<u32>, 2> outputs;
+      for (const bool half : {false, true}) {
+        test.profile = half ? &native : &Maintenance8Profile;
+        if (half) {
+          test.required_spirv = {"Float16", "RoundingModeRTE 16", "SignedZeroInfNanPreserve 16"};
+          test.forbidden_spirv = {"DenormPreserve", "PackHalf2x16"};
+        }
+        auto compiled = CompileCase(test, vulkan.SubgroupSize());
+        auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+        vulkan.Dispatch(test, compiled, buffer);
+        outputs[half] = vulkan.ReadBuffer(test.name, buffer, test.initial.size());
+        vulkan.DestroyBuffer(&buffer);
+      }
+      for (u32 index = 0; index < threads * results; ++index) {
+        const auto *in = &test.initial[index / results * 4u];
+        const u32 result = index % results;
+        for (const u32 shift : {0u, 16u}) {
+          const auto half = [&](u32 word) { return (word >> shift) & 0xffffu; };
+          u32 want = half(outputs[0][output / 4u + index]);
+          const u32 got = half(outputs[1][output / 4u + index]);
+          const u32 a = half(in[0]), b = half(in[1]), c = half(in[2]);
+          const bool finite = ((a & 0x7c00u) != 0x7c00u) && ((b & 0x7c00u) != 0x7c00u) && ((c & 0x7c00u) != 0x7c00u);
+          if (finite && (result == 14u || (result == 15u && shift == 0u))) want = fma_half(a, b, c);
+          Require(test.name, "native and f32 half maths", want == got || (nan(want) && nan(got)),
+                  "result " + std::to_string(result) + (shift != 0u ? " high" : " low") + " of " + Hex(a) + ", " +
+                      Hex(b) + ", " + Hex(c) + ": expected " + Hex(want) + ", native " + Hex(got));
+        }
+      }
+    }
+  }
+  std::printf("[compute] %-32s ok\n", "NativeFloat16");
+}
+
 TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
   using O = ShaderOpcode;
   // Runtime inputs keep every MED3 in the emitted module; compare raw result bits.
@@ -38744,6 +38951,62 @@ TestCase BufferTailAccesses(u32 wave_size, bool robust) {
   return test;
 }
 
+// Robust loads have no branch around EXEC: lanes that are off hold wild addresses and keep their
+// registers, and an active lane past the range still reads zero.
+TestCase RobustLoadsRunInEveryLane(u32 wave) {
+  using O = ShaderOpcode;
+  constexpr u32 canary = 0xa5a5a5a5u;
+  const u32 input_bytes = (wave - 2u) * 16u, output = wave * 16u;
+  TestCase test;
+  test.name = wave == 64u ? "RobustLoadsRunInEveryLane64" : "RobustLoadsRunInEveryLane32";
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 24, InlineU32(5), 0), EncodeVop2(0x1a, 20, InlineU32(4), 0)});
+  for (u32 i = 4; i < 11; ++i) AppendVMovLiteral(&code, i, canary);
+  AppendSMovLiteral(&code, 126, 0xaaaaaaaau);
+  AppendSMovLiteral(&code, 127, wave == 64u ? 0x55555555u : 0u);
+  AppendVMovLiteral(&code, 20, 0xfffffff3u);
+  AppendSMovLiteral(&code, 126, 0x55555555u);
+  AppendSMovLiteral(&code, 127, wave == 64u ? 0xaaaaaaaau : 0u);
+  code.insert(code.end(), {EncodeMubuf0(0x0eu), EncodeMubuf1(4, 0, 20),
+                           EncodeMubuf0(0x0cu, 4, false, true, true), EncodeMubuf1(8, 0, 20),
+                           EncodeMubuf0(0x08u, 5), EncodeMubuf1(9, 0, 20),
+                           EncodeMubuf0(0x0au, 6), EncodeMubuf1(10, 0, 20)});
+  AppendSMovLiteral(&code, 126, UINT32_MAX);
+  AppendSMovLiteral(&code, 127, wave == 64u ? UINT32_MAX : 0u);
+  code.insert(code.end(), {EncodeMubuf0(0x1eu), EncodeMubuf1(4, 12, 24),
+                           EncodeMubuf0(0x1fu, 16), EncodeMubuf1(8, 12, 24)});
+  AppendEnd(&code);
+  test.initial.resize(wave * 12u, canary);
+  for (u32 i = 0; i < wave * 4u; ++i) test.initial[i] = 0x81828384u + i * 0x01010101u;
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < wave; ++lane) {
+    if ((lane & 1u) != (lane < 32u ? 0u : 1u)) continue;
+    const bool inside = lane < wave - 2u;
+    const auto *row = &test.initial[lane * 4u];
+    auto *out = &test.expected[output / 4u + lane * 8u];
+    for (u32 i = 0; i < 4u; ++i) out[i] = inside ? row[i] : 0u;
+    out[4] = inside ? row[1] : 0u;
+    out[5] = inside ? (row[1] >> 8u) & 0xffu : 0u;
+    out[6] = inside ? row[1] >> 16u : 0u;
+  }
+  test.user_data = MakeStructuredStorageBufferData(0, input_bytes);
+  test.user_data[50] = wave * 32u;
+  test.user_data[51] = test.user_data[3];
+  test.has_user_data = true;
+  test.storage_buffer_ranges = {{0, input_bytes}, {output, wave * 32u}};
+  test.compute_info.threads_num[0] = wave;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = static_cast<uint8_t>(wave);
+  test.has_compute_info = true;
+  test.profile = &RobustBufferProfile;
+  test.forbidden_spirv = {"OpPhi"};
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::S_MOV_B32, O::BUFFER_LOAD_DWORDX4,
+                  O::BUFFER_LOAD_DWORD, O::BUFFER_LOAD_UBYTE, O::BUFFER_LOAD_USHORT,
+                  O::BUFFER_STORE_DWORDX4, O::BUFFER_STORE_DWORDX3, O::S_ENDPGM};
+  return test;
+}
+
 // Robust pipelines leave out-of-range atomic results undefined, so atomics keep their checks.
 TestCase RobustBufferAtomicOutOfRange() {
   using O = ShaderOpcode;
@@ -39528,7 +39791,8 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
                     profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
-                    profile.reads == profile.components,
+                    profile.reads == (name.starts_with("load_indirect_buffer_32x") && !name.ends_with("_formatted")
+                                          ? std::min(profile.components, 2u) : profile.components),
                 "indirect load helpers duplicated definitions, calls or component reads");
       auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
       vulkan.Dispatch(test, compiled, buffer);
@@ -39538,6 +39802,139 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
     }
   }
   std::printf("[compute] %-32s ok\n", "SharedIndirectBufferLoads");
+}
+
+// Some NVIDIA drivers give lanes 32-63 the values of lanes 0-31 when a wave64 shader with two lanes
+// per invocation calls a DontInline load function. The loaded words are right; a carry add on them
+// is wrong. Consumer code and layout: AnyPS5 5d8d0efed1 (ale), Wave64SpanReadLanes.cpp.
+enum class LaneHelper { Raw, Formatted, Global, GlobalUnaligned };
+
+TestCase TwoLaneHelperCarry(LaneHelper helper, u32 wave) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 threads = 512u, input = 4096u, output = 16384u;
+  const bool global = helper == LaneHelper::Global || helper == LaneHelper::GlobalUnaligned;
+  const bool unaligned = helper == LaneHelper::GlobalUnaligned;
+  constexpr const char *names[] = {"TwoLaneRawBufferCarry", "TwoLaneFormattedBufferCarry",
+                                   "TwoLaneGlobalCarry", "TwoLaneUnalignedGlobalCarry"};
+  TestCase test;
+  test.name = names[static_cast<u32>(helper)];
+  test.initial.assign((output + threads * 8u) / 4u, 0u);
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 1, InlineU32(4), 0), EncodeVop2(0x1a, 2, InlineU32(3), 0),
+                           EncodeVop2(0x25, 2, 255, 2), output});
+  if (global) {
+    AppendSMovLiteral(&code, 12, static_cast<u32>(GuestBase + input));
+    AppendSMovLiteral(&code, 13, static_cast<u32>(GuestBase >> 32u));
+    // Odd threads read two bytes past their row.
+    if (unaligned)
+      code.insert(code.end(), {EncodeVop2(0x1b, 3, InlineU32(1), 0), EncodeVop2(0x1a, 3, InlineU32(1), 3),
+                               EncodeVop2(0x25, 1, Vgpr(1), 3)});
+    code.insert(code.end(), {EncodeFlat0(0x0e, 2), EncodeFlat1(4, 12, 0, 1)});
+    test.opcodes = {O::V_LSHLREV_B32, O::S_MOV_B32, O::FLAT_LOAD_DWORDX4};
+  } else {
+    // The descriptor index comes from memory, so only the shader knows the V#.
+    const std::array<u32, 4> descriptor{
+        static_cast<u32>(GuestBase + input), (16u << 16u) | 1u, threads,
+        (static_cast<u32>(Prospero::BufferFormat::k32_32_32_32UInt) << 12u) | DstSel(4, 5, 6, 7)};
+    std::copy(descriptor.begin(), descriptor.end(), test.initial.begin() + 130);
+    AppendVMovU32(&code, 30, 256u);
+    AppendBufferLoadDword(&code, 30, 30);
+    code.insert(code.end(), {EncodeVop1(0x02, 20, Vgpr(30)), EncodeSop2(0x26, 20, 20, 255), 120u,
+                             EncodeSmem0(0x0a, 8, 0), EncodeSmem1(520, 20),
+                             EncodeMubuf0(helper == LaneHelper::Raw ? 0x0eu : 0x03u, 0, true, false),
+                             EncodeMubuf1(4, 2, 0)});
+    test.opcodes = {O::V_LSHLREV_B32, O::V_READFIRSTLANE_B32, O::S_BUFFER_LOAD_DWORDX4,
+                    helper == LaneHelper::Raw ? O::BUFFER_LOAD_DWORDX4 : O::BUFFER_LOAD_FORMAT_XYZW};
+  }
+  // v_cmp_lt_u32 vcc, v7, v6; v_add_co_ci_u32 v10, vcc, v6, v4, vcc; v_min_u32 v11, v4, v5
+  code.insert(code.end(), {0x7d820d07u, 0x50140906u, 0x26160b04u, EncodeMubuf0(0x1d, 0, false, true),
+                           EncodeMubuf1(10, 12, 2)});
+  AppendEnd(&code);
+  uint64_t random = 0x9e3779b97f4a7c15ull;
+  for (u32 word = 0; word < threads * 4u + 1u; ++word) {
+    random = random * 6364136223846793005ull + 1442695040888963407ull;
+    test.initial[input / 4u + word] = static_cast<u32>(random >> 32u);
+  }
+  test.expected = test.initial;
+  for (u32 thread = 0; thread < threads; ++thread) {
+    std::array<u32, 4> row;
+    std::memcpy(row.data(), reinterpret_cast<const char *>(test.initial.data()) + input +
+                                thread * 16u + (unaligned ? (thread & 1u) * 2u : 0u), sizeof(row));
+    test.expected[output / 4u + thread * 2u] = row[2] + row[0] + (row[3] < row[2] ? 1u : 0u);
+    test.expected[output / 4u + thread * 2u + 1u] = std::min(row[0], row[1]);
+  }
+  test.bda_mappings = {{GuestBase, 0}};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = static_cast<uint8_t>(wave);
+  test.has_compute_info = true;
+  test.opcodes.insert(test.opcodes.end(), {O::V_CMP_LT_U32, O::V_ADDC_U32, O::V_MIN_U32,
+                                           O::BUFFER_STORE_DWORDX2, O::S_ENDPGM});
+  return test;
+}
+
+// X2 to X4 loads that start 0 to 4 dwords before a page end: from a page without a buffer into a
+// mapped one, between two pages whose buffers are not neighbours, and past the last record.
+TestCase IndirectLoadsAcrossPages(u32 wave) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 page = u32(BufferCache::CACHING_PAGESIZE), records = 3u * page - 8u, output = 8192u;
+  TestCase test;
+  test.name = wave == 64u ? "IndirectLoadsAcrossPages64" : "IndirectLoadsAcrossPages32";
+  test.initial.resize(page);
+  for (u32 word = page / 4u; word < page; ++word) test.initial[word] = 0x51000000u | word;
+  // The buffer starts one page before the first mapped one. OOB_SELECT 3 checks bytes.
+  const std::array<u32, 4> descriptor{u32(GuestBase - page), u32((GuestBase - page) >> 32u), records,
+                                      0x5204u | (3u << 28u)};
+  std::copy(descriptor.begin(), descriptor.end(), test.initial.begin() + 130);
+  const auto start = [](u32 lane) { return (lane % 3u + 1u) * page - lane / 3u % 5u * 4u; };
+  for (u32 lane = 0; lane < wave; ++lane) test.initial[256u + lane] = start(lane);
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 20, InlineU32(2), 0), EncodeVop2(0x1a, 21, InlineU32(6), 0),
+                           EncodeMubuf0(0x0cu, 1024), EncodeMubuf1(22, 0, 20)});
+  AppendVMovU32(&code, 30, 256u);
+  AppendBufferLoadDword(&code, 30, 30);
+  code.insert(code.end(), {EncodeVop1(0x02, 20, Vgpr(30)), EncodeSop2(0x26, 20, 20, 255), 120u,
+                           EncodeSmem0(0x0a, 8, 0), EncodeSmem1(520, 20),
+                           EncodeMubuf0(0x0eu), EncodeMubuf1(4, 2, 22),
+                           EncodeMubuf0(0x0fu), EncodeMubuf1(8, 2, 22),
+                           EncodeMubuf0(0x0du), EncodeMubuf1(11, 2, 22),
+                           EncodeVop2(0x25, 21, 255, 21), output,
+                           EncodeMubuf0(0x1eu), EncodeMubuf1(4, 12, 21),
+                           EncodeMubuf0(0x1eu, 16), EncodeMubuf1(8, 12, 21),
+                           EncodeMubuf0(0x1cu, 32), EncodeMubuf1(12, 12, 21)});
+  AppendEnd(&code);
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < wave; ++lane) {
+    const auto dword = [&](u32 index) {
+      const u32 offset = start(lane) + index * 4u;
+      if (offset > records - 4u || offset < page) return 0u;
+      return test.initial[(offset < 2u * page ? offset : offset + page) / 4u];
+    };
+    auto *out = &test.expected[output / 4u + lane * 16u];
+    for (u32 i = 0; i < 4u; ++i) out[i] = dword(i);
+    for (u32 i = 0; i < 3u; ++i) out[4u + i] = dword(i);
+    for (u32 i = 0; i < 2u; ++i) out[7u + i] = dword(i);
+  }
+  test.bda_mappings = {{GuestBase, page}, {GuestBase + page, 3u * page}};
+  test.faults = {GuestBase - page, {1u << (BufferCache::PageIndex(GuestBase - page) & 31u)}};
+  test.compute_info.threads_num[0] = wave;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = static_cast<uint8_t>(wave);
+  test.has_compute_info = true;
+  test.opcodes = {O::V_READFIRSTLANE_B32, O::S_BUFFER_LOAD_DWORDX4, O::BUFFER_LOAD_DWORDX4,
+                  O::BUFFER_LOAD_DWORDX3, O::BUFFER_LOAD_DWORDX2, O::BUFFER_STORE_DWORDX4};
+  return test;
+}
+
+void CheckTwoLaneHelperCarry(VulkanHarness &vulkan) {
+  for (const u32 wave : {64u, 32u})
+    for (const auto helper : {LaneHelper::Raw, LaneHelper::Formatted, LaneHelper::Global,
+                              LaneHelper::GlobalUnaligned})
+      RunCase(&vulkan, TwoLaneHelperCarry(helper, wave));
 }
 
 TestCase BufferStoreDwordx4DropsOnlyOutOfBoundsTail() {
@@ -52075,6 +52472,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(BufferStoreDwordAppliesHostOffset);
   for (const u32 wave : {32u, 64u}) {
     for (const bool robust : {false, true}) cases.push_back(BufferTailAccesses(wave, robust));
+    cases.push_back(RobustLoadsRunInEveryLane(wave));
   }
   for (const u32 prefix : {0u, 4u}) cases.push_back(RobustBufferWrappedAddresses(prefix));
   AddCase(RobustBufferAtomicOutOfRange);
@@ -59707,6 +60105,16 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, RelaxedFloatNativeOps());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--host-float-only") == 0) {
+    VulkanHarness vulkan;
+    if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--native-f16-only") == 0) {
+    VulkanHarness vulkan;
+    if (vulkan.IsNvidia()) CheckNativeFloat16(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--float-min-max-only") == 0) {
     // Host min/max must keep the emulated results on AMD GPUs; other GPUs only
     // compile it.
@@ -60161,6 +60569,12 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ScratchIsPrivatePerInvocation());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--two-lane-helper-only") == 0) {
+    VulkanHarness vulkan;
+    CheckTwoLaneHelperCarry(vulkan);
+    for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--indirect-buffer-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ScalarBufferFromLoopReadlane(32));
@@ -60363,6 +60777,7 @@ int main(int argc, char **argv) {
     vulkan.CheckNullStorageBufferDescriptor();
     for (const u32 wave : {32u, 64u}) {
       for (const bool robust : {false, true}) RunCase(&vulkan, BufferTailAccesses(wave, robust));
+      RunCase(&vulkan, RobustLoadsRunInEveryLane(wave));
     }
     for (const u32 prefix : {0u, 4u}) RunCase(&vulkan, RobustBufferWrappedAddresses(prefix));
     RunCase(&vulkan, RobustBufferAtomicOutOfRange());
@@ -61061,6 +61476,10 @@ int main(int argc, char **argv) {
   CheckStorageBufferBindingOver2GiB(vulkan);
   CheckRuntimeBufferRecords(vulkan);
   CheckSharedIndirectBufferLoads(vulkan);
+  CheckTwoLaneHelperCarry(vulkan);
+  for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
+  if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
+  if (vulkan.IsNvidia()) CheckNativeFloat16(vulkan);
   CheckComputeThreadDimensions(vulkan);
   CheckCountedRowImageSelector(vulkan);
   CheckPointerImageTable(vulkan);

@@ -19,9 +19,22 @@
 
 namespace Libs::Graphics {
 
-// Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader.
+// Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader and
+// the work between them. A span runs from the end of everything before it to its own end, so the
+// parts add up to the busy time.
 class GpuTimer {
 public:
+	// Work recorded between spans; without any, the time went to barriers and waiting.
+	enum Work : uint32_t {
+		BufferCopy    = 1,
+		ImageUpload   = 2, // Detiling included.
+		ImageReadback = 4,
+		ImageCopy     = 8,
+		Clear         = 16,
+		RayTracing    = 32,
+	};
+	static void Note(Work work) { s_between |= work; }
+
 	explicit GpuTimer(CommandScheduler& scheduler): m_scheduler(scheduler) {}
 	~GpuTimer();
 	KYTY_CLASS_NO_COPY(GpuTimer);
@@ -30,19 +43,25 @@ public:
 	void                      BeginBuffer();
 	void                      EndBuffer();
 	// Returns the span for EndSpan, or 0 when it is not timed.
-	[[nodiscard]] uint32_t    BeginSpan(uint64_t shader);
+	[[nodiscard]] uint32_t    BeginSpan(uint64_t shader, bool compute);
 	void                      EndSpan(uint32_t span);
 	// Prints what finished since the last call.
 	void                      Print(FILE* out, double seconds, uint64_t frames);
 
 private:
 	static constexpr uint32_t Blocks      = 512;
-	static constexpr uint32_t SpansPerRun = 256; // Including the submission's own span.
+	static constexpr uint32_t SpansPerRun = 1024; // Including the submission's own span.
 
-	struct Block {
-		uint64_t              tick = 0; // 0 while its queries are unused.
-		std::vector<uint64_t> shaders;
+	struct Span {
+		uint64_t shader  = 0;
+		uint32_t between = 0; // Work since the span before; of the submission: after its last span.
+		bool     compute = false;
 	};
+	struct Block {
+		uint64_t          tick = 0; // 0 while its queries are unused.
+		std::vector<Span> spans;
+	};
+	inline static thread_local uint32_t s_between = 0;
 
 	void Collect();
 
@@ -57,6 +76,9 @@ private:
 	uint64_t                  m_busy       = 0; // Device ticks.
 	uint64_t                  m_buffers    = 0;
 	uint64_t                  m_skipped    = 0;
+	uint64_t                  m_untimed    = 0; // Draws and dispatches past SpansPerRun.
+	std::array<std::pair<uint64_t, uint32_t>, 2>                m_stages {}; // Draws, dispatches.
+	std::unordered_map<uint32_t, uint64_t>                      m_between;   // Ticks by Work.
 	std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> m_shaders; // Ticks, spans.
 };
 

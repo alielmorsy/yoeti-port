@@ -57,18 +57,13 @@ struct Bvh8Emitter {
 	}
 	uint32_t Word(uint32_t block, uint32_t index) { return BvhNodeWord(s, block, index); }
 	uint32_t Call(uint32_t type, uint32_t function, std::span<const uint32_t> args) {
-		const auto id = s.builder.AllocateId();
-		std::vector<uint32_t> call {spv::OpFunctionCall, type, id, function};
-		call.insert(call.end(), args.begin(), args.end());
-		s.builder.AddFunction(call);
-		return id;
+		return EmitHelperCall(s, type, function, args);
 	}
 	std::vector<uint32_t> Begin(uint32_t& function, const char* name, uint32_t result,
 	                            std::span<const uint32_t> types) {
 		function = s.builder.AllocateId();
 		s.builder.AddName(function, name);
-		s.builder.AddFunction(spv::OpFunction, result, function, spv::FunctionControlDontInlineMask,
-		    s.builder.Type(spv::OpTypeFunction, result, types));
+		EmitHelperFunction(s, function, result, types);
 		std::vector<uint32_t> args;
 		for (auto type: types) {
 			args.push_back(s.builder.AllocateId());
@@ -78,7 +73,7 @@ struct Bvh8Emitter {
 		return args;
 	}
 	void End(uint32_t result) {
-		s.builder.AddFunction(spv::OpReturnValue, result);
+		EmitHelperReturn(s, result);
 		s.builder.AddFunction(spv::OpFunctionEnd);
 	}
 	uint32_t Result(const std::array<uint32_t, 10>& dst, const Vec3& org, const Vec3& dir,

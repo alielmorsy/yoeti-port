@@ -131,7 +131,21 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 		const auto ac = EmitMinMaxF32Value(state, a, c, true);
 		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false), ac, false);
 	}
+	const auto is_nan = [&](uint32_t value) {
+		return Unary(state, spv::OpIsNan, TypeBool(state), value);
+	};
+	const auto any_nan_of = [&]() {
+		return EmitLogicalOrBool(state, EmitLogicalOrBool(state, is_nan(a), is_nan(b)), is_nan(c));
+	};
 	// The median with -0 ordered below +0; a NaN source gives MIN3 in source order.
+	if (state.profile.native_float_min_max) {
+		const auto min_ab = EmitMinMaxF32Value(state, a, b, false);
+		const auto max_ab = EmitMinMaxF32Value(state, a, b, true);
+		const auto median = EmitMinMaxF32Value(
+		    state, min_ab, EmitMinMaxF32Value(state, max_ab, c, false), true);
+		return Select(state, TypeF32(state), any_nan_of(),
+		              EmitMinMaxF32Value(state, min_ab, c, false), median);
+	}
 	const auto a_bits = EmitBitcastF32ToU32(state, a);
 	const auto b_bits = EmitBitcastF32ToU32(state, b);
 	const auto c_bits = EmitBitcastF32ToU32(state, c);
@@ -142,16 +156,12 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 	const auto capped_max =
 	    EmitMinMaxF32(state, max_ab, c, EmitBitcastF32ToU32(state, max_ab), c_bits, false);
 	const auto median = EmitMinMaxF32Value(state, min_ab, capped_max, true);
-	const auto is_nan = [&](uint32_t value) {
-		return Unary(state, spv::OpIsNan, TypeBool(state), value);
-	};
-	const auto any_nan =
-	    EmitLogicalOrBool(state, EmitLogicalOrBool(state, is_nan(a), is_nan(b)), is_nan(c));
-	return Select(state, TypeF32(state), any_nan, min3, median);
+	return Select(state, TypeF32(state), any_nan_of(), min3, median);
 }
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
-	if (state.profile.relaxed_float) {
+	if (state.profile.relaxed_float ||
+	    (state.profile.flushes_f32_denorms && !state.program.info.float64)) {
 		return value;
 	}
 	// x * 0 keeps the sign of a denormal; NaN and infinity fail the ordered compare.

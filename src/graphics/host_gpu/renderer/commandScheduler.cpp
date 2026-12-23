@@ -277,8 +277,9 @@ void GpuTimer::BeginBuffer() {
 	const auto first   = m_next * m_spans * 2;
 	command.resetQueryPool(m_pool, first, m_spans * 2);
 	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, first);
-	block.shaders.assign(1, 0);
-	m_open = true;
+	block.spans.assign(1, {});
+	s_between = 0;
+	m_open    = true;
 }
 
 void GpuTimer::EndBuffer() {
@@ -290,8 +291,9 @@ void GpuTimer::EndBuffer() {
 	auto& block = m_blocks[m_next];
 	m_scheduler.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
 	                                              m_next * m_spans * 2 + 1);
-	block.tick = m_scheduler.CurrentTick();
-	m_next     = (m_next + 1) % Blocks;
+	block.spans[0].between = std::exchange(s_between, 0u);
+	block.tick             = m_scheduler.CurrentTick();
+	m_next                 = (m_next + 1) % Blocks;
 }
 
 // KYTY_GPU_LABELS=1 names each draw and dispatch by shader hash for Nsight Graphics.
@@ -300,7 +302,7 @@ static bool LabelsEnabled() {
 	return enabled;
 }
 
-uint32_t GpuTimer::BeginSpan(uint64_t shader) {
+uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute) {
 	if (LabelsEnabled()) {
 		char name[24];
 		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
@@ -308,13 +310,14 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader) {
 		label.pLabelName = name;
 		m_scheduler.Current().Native().beginDebugUtilsLabelEXT(&label);
 	}
-	if (!m_open || m_blocks[m_next].shaders.size() >= m_spans) {
+	if (!m_open || m_blocks[m_next].spans.size() >= m_spans) {
+		m_untimed += ProfileEnabled() ? 1u : 0u;
 		return 0;
 	}
-	auto&      shaders = m_blocks[m_next].shaders;
-	const auto span    = static_cast<uint32_t>(shaders.size());
-	shaders.push_back(shader);
-	m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool,
+	auto&      spans = m_blocks[m_next].spans;
+	const auto span  = static_cast<uint32_t>(spans.size());
+	spans.push_back({shader, std::exchange(s_between, 0u), compute});
+	m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
 	                                              (m_next * m_spans + span) * 2);
 	return span;
 }
@@ -334,7 +337,7 @@ void GpuTimer::Collect() {
 	for (; m_blocks[m_oldest].tick != 0 && m_scheduler.IsFree(m_blocks[m_oldest].tick);
 	     m_oldest = (m_oldest + 1) % Blocks) {
 		auto& block = m_blocks[m_oldest];
-		times.resize(block.shaders.size() * 2);
+		times.resize(block.spans.size() * 2);
 		RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
 		                         m_pool, m_oldest * m_spans * 2, static_cast<uint32_t>(times.size()),
 		                         times.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
@@ -343,12 +346,25 @@ void GpuTimer::Collect() {
 		// A submission can start before the last one ends, so count the overlap once.
 		const auto begin = std::max(times[0], m_last_end);
 		m_busy += times[1] > begin ? times[1] - begin : 0;
+		auto done = begin;
+		const auto until = [&](uint64_t time) {
+			const auto ticks = time > done ? time - done : 0;
+			done += ticks;
+			return ticks;
+		};
 		m_last_end = std::max(m_last_end, times[1]);
 		m_buffers++;
-		for (size_t span = 1; span < block.shaders.size(); ++span) {
-			auto& [ticks, count] = m_shaders[block.shaders[span]];
-			ticks += times[span * 2 + 1] - std::min(times[span * 2], times[span * 2 + 1]);
-			count++;
+		for (size_t index = 1; index < block.spans.size(); ++index) {
+			const auto& span = block.spans[index];
+			m_between[span.between] += until(times[index * 2]);
+			const auto own = until(times[index * 2 + 1]);
+			for (auto* total: {&m_shaders[span.shader], &m_stages[span.compute ? 1 : 0]}) {
+				total->first += own;
+				total->second++;
+			}
+		}
+		if (ProfileEnabled()) {
+			m_between[block.spans[0].between] += until(times[1]);
 		}
 		block.tick = 0;
 	}
@@ -370,21 +386,48 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 	             m_buffers != 0 ? busy / static_cast<double>(m_buffers) : 0.0,
 	             static_cast<unsigned long long>(m_skipped));
 	if (!m_shaders.empty()) {
+		const auto per_frame = [&](uint64_t ticks) {
+			return frames != 0 ? ms(ticks) / static_cast<double>(frames) : ms(ticks);
+		};
+		std::fprintf(out,
+		             "  GPU_SPLIT ms/frame (adds up to busy): draws %.2f in %u, dispatches %.2f in %u, "
+		             "untimed spans %llu\n",
+		             per_frame(m_stages[0].first), m_stages[0].second, per_frame(m_stages[1].first),
+		             m_stages[1].second, static_cast<unsigned long long>(m_untimed));
+		std::vector<std::pair<uint64_t, uint32_t>> between;
+		for (const auto& [work, ticks]: m_between) between.emplace_back(ticks, work);
+		std::ranges::sort(between, std::greater {});
+		constexpr std::array names {"buffer copies", "image uploads", "image readbacks",
+		                            "image copies",  "clears",        "ray tracing"};
+		for (const auto& [ticks, work]: between) {
+			std::string label = work == 0 ? "barriers only" : "";
+			for (uint32_t bit = 0; bit < names.size(); ++bit) {
+				if ((work >> bit & 1u) == 0) continue;
+				if (!label.empty()) label += " + ";
+				label += names[bit];
+			}
+			std::fprintf(out, "    between: %7.2f %s\n", per_frame(ticks), label.c_str());
+		}
 		std::vector<std::pair<uint64_t, uint64_t>> top; // Ticks, shader.
 		for (const auto& [shader, time]: m_shaders) {
 			top.emplace_back(time.first, shader);
 		}
 		std::ranges::sort(top, std::greater {});
-		top.resize(std::min<size_t>(top.size(), 20));
-		std::fprintf(out, "  GPU_PROFILE (draws overlap, so their times can add up to more than busy):\n");
+		uint64_t rest = 0;
+		for (size_t index = 40; index < top.size(); ++index) rest += top[index].first;
+		std::fprintf(out, "  GPU_PROFILE of %zu shaders, %.2f ms/frame in those not listed:\n", top.size(),
+		             per_frame(rest));
+		top.resize(std::min<size_t>(top.size(), 40));
 		for (const auto& [ticks, shader]: top) {
 			std::fprintf(out, "    0x%016llx: %7.2f ms/frame in %u spans\n",
 			             static_cast<unsigned long long>(shader),
-			             frames != 0 ? ms(ticks) / static_cast<double>(frames) : ms(ticks),
+			             per_frame(ticks),
 			             m_shaders[shader].second);
 		}
 	}
-	m_busy = m_buffers = m_skipped = 0;
+	m_busy = m_buffers = m_skipped = m_untimed = 0;
+	m_stages                                   = {};
+	m_between.clear();
 	m_shaders.clear();
 }
 

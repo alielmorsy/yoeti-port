@@ -1041,6 +1041,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		               {}, command);
 		destination.Transit(vk::ImageLayout::eTransferDstOptimal,
 		                    vk::AccessFlagBits2::eTransferWrite, {}, command);
+		GpuTimer::Note(GpuTimer::ImageCopy);
 		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 		                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                  1, &region);
@@ -1241,7 +1242,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();
 	const auto    span              = gpu_timer.BeginSpan(
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
-	                                  : state.vertex_info[0].stage.module->info.shader_hash);
+	                                  : state.vertex_info[0].stage.module->info.shader_hash, false);
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {

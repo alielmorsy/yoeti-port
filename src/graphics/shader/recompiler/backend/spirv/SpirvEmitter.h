@@ -22,6 +22,10 @@ struct Profile {
 	bool r8g8_srgb_views = false;
 	// Native float ops: NaN, signed-zero and denormal results may differ from the guest.
 	bool relaxed_float = false;
+	// f32 arithmetic and compares flush denormals by themselves, except in modules with f64.
+	bool flushes_f32_denorms = false;
+	// f16 add, multiply, FMA, min and max run as f16vec2 (shaderFloat16 and its rounding mode).
+	bool native_f16 = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
 };

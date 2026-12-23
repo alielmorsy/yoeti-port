@@ -613,6 +613,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		GpuTimer::Note(GpuTimer::RayTracing);
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
 	if (!area.walks.empty()) {
@@ -635,6 +636,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		info.scratchData.deviceAddress += scratch;
 	}
 	if (!builds.empty()) {
+		GpuTimer::Note(GpuTimer::RayTracing);
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
 	}
@@ -650,6 +652,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.scratchData.deviceAddress = scratch;
 	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
+	GpuTimer::Note(GpuTimer::RayTracing);
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 	Barrier(command);
 

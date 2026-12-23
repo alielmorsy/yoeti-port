@@ -449,7 +449,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	               std::span {&descriptor_stage, 1u});
 	const auto access = DescribeAccess(input_info, bindings);
 	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
-	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash);
+	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -602,7 +602,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		access->reads.Add(args_addr, sizeof(vk::DispatchIndirectCommand));
 	}
 	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
-	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash);
+	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);

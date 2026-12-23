@@ -244,13 +244,11 @@ void DefineBvhIntersect(EmitterState& s) {
 	if (!s.program.info.bvh) return;
 	const auto u = TypeU32(s), f = TypeF32(s), b = TypeBool(s), wide = TypeU64(s);
 	const auto vec4 = TypeU32Vector(s, 4), vec3 = TypeF32Vector(s, 3);
-	const auto signature = s.builder.Type(spv::OpTypeFunction, vec4, vec4, wide, f, vec3, vec3, vec3);
 	s.bvh_intersect_function = s.builder.AllocateId();
 	s.builder.AddName(s.bvh_intersect_function, "bvh_intersect");
-	s.builder.AddFunction(spv::OpFunction, vec4, s.bvh_intersect_function,
-	                      spv::FunctionControlDontInlineMask, signature);
 	std::array<uint32_t, 6> args;
 	const std::array types {vec4, wide, f, vec3, vec3, vec3};
+	EmitHelperFunction(s, s.bvh_intersect_function, vec4, types);
 	for (uint32_t i = 0; i < args.size(); ++i) {
 		args[i] = s.builder.AllocateId();
 		s.builder.AddFunction(spv::OpFunctionParameter, types[i], args[i]);
@@ -340,7 +338,7 @@ void DefineBvhIntersect(EmitterState& s) {
 			return value;
 		});
 	});
-	s.builder.AddFunction(spv::OpReturnValue, result);
+	EmitHelperReturn(s, result);
 	s.builder.AddFunction(spv::OpFunctionEnd);
 }
 
@@ -365,10 +363,8 @@ uint32_t EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& inst) {
 	           inverse = vector(node_words + 7u);
 	return EmitValueOrDefaultIfCondition(s, ctx.Arg(inst, 2), TypeU32Vector(s, 4),
 	    ConstantU32CompositeZero(s, 4), [&] {
-		const auto result = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpFunctionCall, TypeU32Vector(s, 4), result,
-		    s.bvh_intersect_function, descriptor, node, extent, origin, direction, inverse);
-		return result;
+		return EmitHelperCall(s, TypeU32Vector(s, 4), s.bvh_intersect_function,
+		                      std::array {descriptor, node, extent, origin, direction, inverse});
 	});
 }
 

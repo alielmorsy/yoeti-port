@@ -78,7 +78,58 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 	              ConstantU32(state, 0), high);
 }
 
+// Two packed f16 lanes as f16vec2. Never declare DenormPreserve 16: on NVIDIA that turns the f32
+// denormal flush off for the whole module, and f16 denormals are kept without it.
+uint32_t HalvesOf(EmitterState& state, uint32_t bits) {
+	if (state.f16_pair_type == 0) {
+		state.builder.RequireCapability(spv::CapabilityFloat16);
+		state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, 16u);
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
+		                               16u);
+		state.f16_pair_type =
+		    state.builder.Type(spv::OpTypeVector, state.builder.Type(spv::OpTypeFloat, 16u), 2u);
+	}
+	return Unary(state, spv::OpBitcast, state.f16_pair_type, bits);
+}
+
+uint32_t EmitHalfPkExt(EmitterState& state, uint32_t opcode, std::initializer_list<uint32_t> args) {
+	return Unary(state, spv::OpBitcast, TypeU32(state),
+	             EmitExt(state, state.f16_pair_type, opcode, args));
+}
+
+uint32_t EmitHalfPkBinary(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs) {
+	const auto a = HalvesOf(state, lhs), b = HalvesOf(state, rhs);
+	const auto result = Binary(state, opcode, state.f16_pair_type, a, b);
+	// The guest rounds a product to f16 before adding to it.
+	state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	return Unary(state, spv::OpBitcast, TypeU32(state), result);
+}
+
 } // namespace
+
+uint32_t EmitHalfPkAdd(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitHalfPkBinary(state, spv::OpFAdd, arg0, arg1);
+}
+
+uint32_t EmitHalfPkMul(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitHalfPkBinary(state, spv::OpFMul, arg0, arg1);
+}
+
+uint32_t EmitHalfPkFma(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+	const auto a = HalvesOf(state, arg0), b = HalvesOf(state, arg1), c = HalvesOf(state, arg2);
+	return EmitHalfPkExt(state, GLSLstd450Fma, {a, b, c});
+}
+
+uint32_t EmitHalfPkMin(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	const auto a = HalvesOf(state, arg0), b = HalvesOf(state, arg1);
+	return EmitHalfPkExt(state, GLSLstd450NMin, {a, b});
+}
+
+uint32_t EmitHalfPkMax(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	const auto a = HalvesOf(state, arg0), b = HalvesOf(state, arg1);
+	return EmitHalfPkExt(state, GLSLstd450NMax, {a, b});
+}
 
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits) {
 	// Native half conversion causes regressions; use compact integer RTZ conversion.

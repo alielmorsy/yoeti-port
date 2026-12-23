@@ -6,8 +6,89 @@
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
 
+// f16 maths on the packed bits, one f16vec2 instruction instead of unpack, f32 maths and pack per
+// lane. Results match the f32 path except that an FMA rounds once, as the guest's does. From
+// Erlou93/KytyPS5-Yotei f2e5a003 (Erlou) and Jetsku/KytyPS5 a5057dc2, a27112b7 (Jetsku).
+std::optional<IR::U32> Translator::NativeFloat16(const Decoder::Instruction& inst,
+                                                 IR::ValueOpcode             opcode,
+                                                 std::span<const Decoder::Operand> operands,
+                                                 bool                              packed) {
+	if (!native_f16 || inst.dst.omod != 0u) return std::nullopt;
+	using O         = IR::ValueOpcode;
+	const auto bits = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto read = [&](size_t index) {
+		const auto& operand = operands[index];
+		return packed ? ReadPackedLanes(operand) : Read16LaneBits(operand, false);
+	};
+	const auto emit = [&](O op, IR::U32 lhs, IR::U32 rhs) { return IR::U32(ir.Emit(op, {lhs, rhs})); };
+	const auto fold = [&](O op) {
+		auto result = emit(op, read(0), read(1));
+		return operands.size() == 3u ? emit(op, result, read(2)) : result;
+	};
+	std::optional<IR::U32> result;
+	switch (opcode) {
+		case O::FPAdd32: result = fold(O::HalfPkAdd); break;
+		case O::FPSub32:
+			result = emit(O::HalfPkAdd, read(0),
+			              ir.BitwiseXor(read(1), bits(packed ? 0x80008000u : 0x8000u)));
+			break;
+		case O::FPMul32: result = fold(O::HalfPkMul); break;
+		case O::FPFma32: result = IR::U32(ir.Emit(O::HalfPkFma, {read(0), read(1), read(2)})); break;
+		case O::FPMin32:
+		case O::FPMinTri32: result = fold(O::HalfPkMin); break;
+		case O::FPMax32:
+		case O::FPMaxTri32: result = fold(O::HalfPkMax); break;
+		default: return std::nullopt;
+	}
+	if (inst.dst.clamp) {
+		// The maximum turns a NaN into 0 first, as DX10 clamp does.
+		result = emit(O::HalfPkMin, emit(O::HalfPkMax, *result, bits(0u)), bits(0x3c003c00u));
+	}
+	return result;
+}
+
+// Both 16-bit lanes of an operand; a register read whole needs no split.
+IR::U32 Translator::ReadPackedLanes(const Decoder::Operand& operand) {
+	auto source = operand;
+	if (operand.kind == Decoder::OperandKind::FloatInlineConstant || operand.sdwa_sel != 6u ||
+	    operand.op_sel || !operand.op_sel_hi) {
+		return PackU16Lanes(Read16LaneBits(source, false), Read16LaneBits(source, true));
+	}
+	source.sdwa_sext    = false;
+	auto       value    = ApplyBitSourceModifiers(source, ReadRawU32(source));
+	const auto sign     = (source.negate ? 0x8000u : 0u) | (source.negate_hi ? 0x80000000u : 0u);
+	if (source.absolute) value = ir.BitwiseAnd(value, IR::U32(IR::Value(0x7fff7fffu)));
+	if (sign != 0u) value = ir.BitwiseXor(value, IR::U32(IR::Value(sign)));
+	return value;
+}
+
 void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                bool accumulator, bool quiet_snan) {
+	const std::array operands {inst.src0, inst.src1, accumulator ? inst.dst : inst.src2};
+	if (auto native = NativeFloat16(inst, opcode,
+	                                std::span(operands).first(accumulator ? 3u : inst.src_count), true)) {
+		// A signaling NaN operand (0x7c01 to 0x7dff without its sign) gives itself quieted, src0
+		// first. The sums set bit 15 of their own lane from 0x7c01 and from 0x7e00 on.
+		const auto take_quiet = [&](const Decoder::Operand& operand) {
+			if (!quiet_snan || operand.kind == Decoder::OperandKind::FloatInlineConstant) return;
+			const auto bits = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+			const auto x    = ReadPackedLanes(operand);
+			const auto magnitude = ir.BitwiseAnd(x, bits(0x7fff7fffu));
+			const auto signaling = ir.BitwiseAnd(
+			    ir.BitwiseXor(ir.IAdd(magnitude, bits(0x03ff03ffu)), ir.IAdd(magnitude, bits(0x02000200u))),
+			    bits(0x80008000u));
+			const auto mask = ir.IMul(ir.ShiftRightLogical(signaling, bits(15u)), bits(0xffffu));
+			const auto difference = ir.BitwiseXor(*native, ir.BitwiseOr(x, bits(0x02000200u)));
+			native = ir.BitwiseXor(*native, ir.BitwiseAnd(difference, mask));
+		};
+		take_quiet(inst.src1);
+		take_quiet(inst.src0);
+		auto raw  = DestinationOperand(inst);
+		raw.omod  = 0u;
+		raw.clamp = false;
+		WriteOperand(raw, *native);
+		return;
+	}
 	const auto translate_lane = [&](bool high) {
 		const auto lhs = ReadF16LaneAsF32(inst.src0, high);
 		const auto rhs = ReadF16LaneAsF32(inst.src1, high);
@@ -99,6 +180,10 @@ void Translator::Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode o
 
 void Translator::Float16Binary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                bool reverse) {
+	const std::array operands {reverse ? inst.src1 : inst.src0, reverse ? inst.src0 : inst.src1};
+	if (const auto native = NativeFloat16(inst, opcode, operands, false)) {
+		return Write16Bits(DestinationOperand(inst), *native);
+	}
 	const auto lhs = ReadF16AsF32(reverse ? inst.src1 : inst.src0);
 	const auto rhs = ReadF16AsF32(reverse ? inst.src0 : inst.src1);
 	WriteF16(DestinationOperand(inst), IR::F32(ir.Emit(opcode, {lhs, rhs})));
@@ -106,9 +191,13 @@ void Translator::Float16Binary(const Decoder::Instruction& inst, IR::ValueOpcode
 
 void Translator::Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                 bool accumulator, bool mix) {
+	const std::array operands {inst.src0, inst.src1, accumulator ? inst.dst : inst.src2};
+	if (const auto native = mix ? std::nullopt : NativeFloat16(inst, opcode, operands, false)) {
+		return Write16Bits(DestinationOperand(inst), *native);
+	}
 	std::array<IR::Value, 3> args;
 	for (uint32_t index = 0; index < args.size(); index++) {
-		const auto& operand = accumulator && index == 2u ? inst.dst : SourceAt(inst, index);
+		const auto& operand = operands[index];
 		args[index] = mix ? IR::Value(ReadMixF32(operand)) : IR::Value(ReadF16AsF32(operand));
 	}
 	WriteF16(DestinationOperand(inst), IR::F32(ir.Emit(opcode, {args[0], args[1], args[2]})));

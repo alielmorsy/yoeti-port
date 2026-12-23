@@ -123,6 +123,8 @@ struct EmitterState {
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
+	std::map<uint32_t, uint32_t>                       helper_results; // Private variable by function.
+	uint32_t                                         helper_result = 0; // Of the function being emitted.
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh8_result_type       = 0;
 	uint32_t                                         bvh8_intersect_function = 0;
@@ -144,6 +146,7 @@ struct EmitterState {
 	uint32_t                   sampler_type                          = 0;
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
+	uint32_t                   f16_pair_type                         = 0;
 	uint32_t                   mesh_guest_func                       = 0;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
@@ -536,6 +539,14 @@ uint32_t EmitBvhTriangle(EmitterState& state, const std::array<std::array<uint32
                          uint32_t remap, uint32_t triangle_id, uint32_t bary);
 void DefineTrinityFunctions(EmitterState& state);
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address);
+// Functions that main calls once per lane half and that stay calls. NVIDIA (seen on driver 621.01)
+// gives lanes 32-63 results of lanes 0-31 where a module with two lanes per invocation uses the
+// composite such a call returned, so there the value comes back in a private variable.
+void EmitHelperFunction(EmitterState& state, uint32_t function, uint32_t result_type,
+                        std::span<const uint32_t> types);
+void EmitHelperReturn(EmitterState& state, uint32_t value);
+uint32_t EmitHelperCall(EmitterState& state, uint32_t result_type, uint32_t function,
+                        std::span<const uint32_t> args);
 
 // These templates accept local lambdas from several emitter translation units.
 template <typename Fn>

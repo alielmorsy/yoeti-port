@@ -404,14 +404,18 @@ private:
 
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
-	// signed-zero results; GLSL.std.450 alone does not order -0 below +0.
+	// signed-zero results; GLSL.std.450 alone does not order -0 below +0. NVIDIA (0x10de) does the
+	// same in hardware, and flushes f32 denormals by default (--host-float-only tests both).
+	const auto vendor = graphics.physical_device_properties.vendorID;
 	return {.maintenance8           = graphics.maintenance8_enabled,
-	        .native_float_min_max   = graphics.physical_device_properties.vendorID == 0x1002u,
+	        .native_float_min_max   = vendor == 0x1002u || vendor == 0x10deu,
 	        .device_clock_period_ps = graphics.device_clock_period_ps,
 	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views          = graphics.r8_srgb_views,
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
+	        .flushes_f32_denorms    = vendor == 0x10deu,
+	        .native_f16             = graphics.native_f16_enabled,
 	        .ray_query              = graphics.ray_query_enabled};
 }
 

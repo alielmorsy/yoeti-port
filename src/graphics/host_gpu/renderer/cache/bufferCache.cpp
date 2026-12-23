@@ -694,6 +694,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
 	                       nullptr);
+	GpuTimer::Note(GpuTimer::BufferCopy);
 	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
 	                  static_cast<uint32_t>(copies.size()), copies.data());
 
@@ -1165,6 +1166,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	                       1, &before, 0, nullptr, 0, nullptr);
 	size_t first = 0;
 	for (const auto& upload: uploads) {
+		GpuTimer::Note(GpuTimer::BufferCopy);
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
 		first = upload.end;
@@ -1330,6 +1332,7 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
 	                       nullptr);
 	for (const auto& [source, copy]: copies) {
+		GpuTimer::Note(GpuTimer::BufferCopy);
 		native.copyBuffer(source, m_stream_buffer.Handle(), 1, &copy);
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
