@@ -20,12 +20,14 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <stop_token>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -127,6 +129,8 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// Checked for the shader list this session, so later lookups skip it.
+	mutable bool                                 listed = false;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -182,12 +186,14 @@ private:
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:
-	// Without a shader store path nothing is kept across runs.
+	// Without a shader store or shader list path nothing is kept across runs.
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
-	              const std::filesystem::path& shader_store = {}, bool run_warmup = true);
+	              const std::filesystem::path& shader_store = {}, bool run_warmup = true,
+	              const std::filesystem::path& shader_list = {});
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
-	// Loads cached shaders and compiles pipelines from the configured shader store.
+	// Loads cached shaders from the configured shader store, rebuilds those only the shader list
+	// has and compiles the pipelines of both.
 	void RunWarmUp(std::stop_token stop = {});
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
@@ -253,6 +259,36 @@ private:
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
+	// What a module is compiled from, as the shader list keeps it. The static state, wave size and
+	// user data base follow from the input info, of which only the stage's own is kept.
+	struct ModuleInputs {
+		uint64_t              id              = 0; // Of the module, to check a rebuild against.
+		ShaderType            stage           = ShaderType::Unknown;
+		uint64_t              hash            = 0;
+		uint32_t              user_data_count = 0;
+		std::vector<uint32_t> code;
+		std::vector<uint32_t> back_code;
+		// The plan's buffers, images and samplers, which the specialization's entries index.
+		std::array<uint32_t, 3>                      resource_counts {};
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		ShaderRecompiler::IR::PushData::Window       push_data;
+		ShaderVertexInputInfo                        vertex {};
+		ShaderPixelInputInfo                         pixel;
+		ShaderComputeInputInfo                       compute;
+	};
+
+	struct CompiledModule {
+		ShaderModule          module;
+		std::vector<uint32_t> spirv;
+		uint32_t              compile_ms = 0;
+	};
+
+	struct RebuiltModule {
+		ProgramKey                         key;
+		ShaderRecompiler::IR::ResourcePlan resource_plan;
+		CompiledModule                     compiled;
+	};
+
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
@@ -262,13 +298,19 @@ private:
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::filesystem::path         m_shader_store_path;
+	std::filesystem::path         m_shader_list_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Null unless a shader list is open.
+	std::unique_ptr<ShaderStoreWriter> m_list;
+	// What the list holds: module ids, graphics pipeline key hashes and tessellation layout keys.
+	std::unordered_set<uint64_t> m_listed;
 	// Optional worker pool for KYTY_ASYNC_SHADERS=1 (null when disabled).
 	std::unique_ptr<ShaderCompilePool> m_compile_pool;
 
@@ -279,16 +321,37 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// Compiles without touching the cache, so several threads may call it.
+	CompiledModule CompileInputs(const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+	                             ShaderRecompiler::TranslateResult&&                 translated,
+	                             const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                             ShaderRecompiler::IR::PushData::Window              push_data,
+	                             std::span<const uint32_t> function_code) const;
+	// Compiles a listed module, on any thread; nothing if this build or host does not make the
+	// same module of it.
+	std::optional<RebuiltModule> RebuildModule(ModuleInputs inputs) const;
+	// Adds a module to the shader list on its first use if the list lacks it.
+	template <typename InputInfo>
+	void ListModule(const ShaderParams& params, const InputInfo& input_info,
+	                ShaderRecompiler::IR::PushData::Window push_data, const Program& program,
+	                const ShaderModule& module);
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
-	void WriteDriverCache() const;
+	void WriteDriverCache();
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path, std::stop_token stop = {});
 	bool LoadRecord(std::span<const uint8_t>& records);
+	// Opens the shader list and rebuilds its modules that are not loaded. Returns the keys it added
+	// to the graphics pipelines.
+	std::vector<const GraphicsPipelineKey*> LoadShaderList(std::stop_token stop);
+	void ListInputs(const ModuleInputs& inputs);
+	void ListPipeline(const GraphicsPipelineKey& key);
+	void ListLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
 	void StoreModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv);
+	// These two also add to the shader list.
 	void StorePipeline(const GraphicsPipelineKey& key);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
 	// Every module by id, with id 0 naming an absent stage.
@@ -301,6 +364,13 @@ private:
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
 // without debug dumps, which change the SPIR-V.
 std::filesystem::path ShaderStorePath();
+// Shader list format, part of the file name so that a new format leaves old lists alone. Bump it
+// whenever a listed struct changes layout or meaning: ModuleInputs and the input infos, push-data
+// window and ResourceSpecialization in it, GraphicsPipelineKey, or the reflected
+// ShaderTessellationInputInfo. Changes to the recompiler alone do not need it.
+constexpr uint32_t kShaderListVersion = 1;
+// The shader list of the running title; empty unless --shader-list is on.
+std::filesystem::path ShaderListPath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 

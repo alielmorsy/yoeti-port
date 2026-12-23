@@ -49,6 +49,8 @@ public:
 		ImageViewInfo view_info;
 		BindingType   type = BindingType::Texture;
 		bool          heap = false; // PS5: resolved for a resident image heap.
+		// A storage access consumed as an attachment clear, which needs no storage view.
+		bool          stencil_clear = false;
 		// PS5: set by FindImage.
 		ResolveStamp stamp;
 	};

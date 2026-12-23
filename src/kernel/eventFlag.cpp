@@ -1,8 +1,8 @@
 #include "kernel/eventFlag.h"
 
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
-#include "common/timer.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -141,9 +141,10 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 	               &waiter);
 	m_waiters++;
 
-	const uint64_t start    = Common::SteadyNs();
+	const uint64_t start    = Common::GuestPause::GuestNs();
 	const uint64_t deadline = (timeout != nullptr ? TickDeadline(start, *timeout) : UINT64_MAX);
-	for (uint64_t now = start; !waiter.released && now < deadline; now = Common::SteadyNs()) {
+	for (uint64_t now = start; !waiter.released && now < deadline;
+	     now          = Common::GuestPause::GuestNs()) {
 		if (timeout == nullptr) {
 			waiter.cond_var.Wait(&m_mutex);
 		} else {
@@ -156,7 +157,7 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 		waiter.error  = KERNEL_ERROR_ETIMEDOUT;
 	}
 	if (timeout != nullptr) {
-		const uint64_t elapsed = (Common::SteadyNs() - start) / 1000;
+		const uint64_t elapsed = (Common::GuestPause::GuestNs() - start) / 1000;
 		*timeout = (elapsed < *timeout ? *timeout - static_cast<KernelUseconds>(elapsed) : 0);
 	}
 	if (--m_waiters == 0 && m_deleted) {

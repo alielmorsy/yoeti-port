@@ -1,5 +1,6 @@
 #include "libs/audio3d.h"
 
+#include "common/guestPause.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
 #include "libs/spatialRenderer.h"
@@ -44,6 +45,7 @@ struct Port {
 	std::thread                      worker;
 
 	void Play() {
+		Common::GuestPause::MarkGuestThread(); // It plays the grains the guest queued.
 		std::unique_lock lock(mutex);
 		while (true) {
 			changed.wait(lock, [&] { return closed || playable; });

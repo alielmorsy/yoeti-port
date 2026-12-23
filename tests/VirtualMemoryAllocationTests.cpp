@@ -6023,12 +6023,13 @@ void TestTimeStampCounterPatches() {
 	InstructionTestScope           restore {mapping, code_size * 2};
 	const std::array<uintptr_t, 1> starts {mapping};
 	const auto                     multiplier = Libs::LibKernel::KernelGuestTscMultiplier();
-	const auto                     patch      = [&](uint64_t capacity, uint64_t tsc_multiplier) {
+	const auto                     patch      = [&](uint64_t capacity, uint64_t tsc_multiplier,
+                            const Common::GuestPause::GuestClock* tsc_clock = nullptr) {
 		Loader::RegisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping), code_size,
 		                                            reinterpret_cast<void*>(mapping + code_size),
 		                                            capacity);
 		return Loader::PatchGuestInstructions(mapping, code_size, starts, false, false, {},
-		                                      tsc_multiplier)
+		                                      tsc_multiplier, tsc_clock)
 		    .rdtsc;
 	};
 	Xbyak::CodeGenerator code(code_size, reinterpret_cast<void*>(mapping));
@@ -6089,6 +6090,29 @@ void TestTimeStampCounterPatches() {
 	const auto frequency = static_cast<double>(Libs::LibKernel::KernelGetTscFrequency());
 	Check(test, frequency == 1600000000 && std::abs(ticks / seconds.count() / frequency - 1) < 0.1,
 	      "guest counter does not run at the reported rate");
+
+	// With --pause-on-compile, they read a clock that stands still during a pause.
+	std::memcpy(reinterpret_cast<void*>(mapping), original.data(), original.size());
+	Common::GuestPause::GuestClock clock;
+	const auto                     host = Common::GuestPause::HostTsc;
+	const auto                     held = patch(code_size, 0, &clock);
+	Check(test, held.found == 2 && held.native == 2, "RDTSC/RDTSCP do not read the guest clock");
+	clock.Hold(host);
+	const auto stopped = clock.Read(host);
+	reinterpret_cast<GuestFunction>(mapping)(output.data());
+	Check(test,
+	      (output[0] | (output[1] << 32u)) == stopped && (output[2] | (output[3] << 32u)) == stopped,
+	      "guest RDTSC/RDTSCP advance during a pause");
+	Check(test,
+	      output[5] == 0x0123456789abcdefull && output[6] == 0x0123456789abcdefull &&
+	          (output[7] & 0x8d5u) == 0x55u,
+	      "guest clock read changed the red zone, a register or RFLAGS");
+	clock.Release(host);
+	reinterpret_cast<GuestFunction>(mapping)(output.data());
+	Check(test,
+	      stopped <= (output[0] | (output[1] << 32u)) &&
+	          (output[2] | (output[3] << 32u)) <= clock.Read(host),
+	      "guest RDTSC/RDTSCP kept the paused time");
 
 	// The trap fallback would fit here, but it would read the counter at the host rate.
 	std::memcpy(reinterpret_cast<void*>(mapping), original.data(), original.size());

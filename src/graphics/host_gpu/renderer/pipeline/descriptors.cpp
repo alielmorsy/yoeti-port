@@ -284,8 +284,8 @@ static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResourc
 	// Comparison sampling changes the host format, not the guest metadata encoding.
 	const bool encoding_ok = descriptor.TileMode() != Prospero::TileMode::kDepth ||
 	                         IsSupportedDepthTextureEncoding(descriptor, resource.r128);
-	const bool view_ok =
-	    IsSupportedSampledDepthView(image.info.pixel_format, view_format, descriptor.DstSelXYZW());
+	const bool view_ok = IsSupportedSampledDepthView(image.info.pixel_format, view_format,
+	                                                 descriptor.DstSelXYZW(), resource.depth_compare);
 	if (resource_ok && encoding_ok && view_ok) {
 		return;
 	}
@@ -561,7 +561,8 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 }
 
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
-                                              const ShaderRecompiler::IR::DescriptorValue& value) {
+                                              const ShaderRecompiler::IR::DescriptorValue& value,
+                                              bool stencil_clear) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -652,7 +653,19 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		image_layers = std::max(image_layers, 6u);
 	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
-	const auto pixel_format = SampledDepthCompareFormat(format, resource.depth_compare).value_or(surface_format.vk_format);
+	auto depth_compare_format = SampledDepthCompareFormat(format, resource.depth_compare);
+	// A depth-comparison sampler bound to a non-depth guest format (the game samples its
+	// D32_SFLOAT_S8_UINT shadow map through an R8G8B8A8 T#) must still read the depth surface through
+	// a depth-comparison-capable format and aspect, or the sampled view fails VUID-06479. The policy
+	// table only maps the canonical depth guest formats, so fall back by element size here.
+	if (resource.depth_compare && !depth_compare_format) {
+		switch (Prospero::NumBytesPerElement(format)) {
+			case 2: depth_compare_format = vk::Format::eD16Unorm; break;
+			case 4: depth_compare_format = vk::Format::eD32Sfloat; break;
+			default: break;
+		}
+	}
+	const auto pixel_format = depth_compare_format.value_or(surface_format.vk_format);
 	const auto view_format =
 	    storage ? StorageViewFormat(resource, format, pixel_format) : pixel_format;
 	const auto              block_bytes = Prospero::BlockCompressedBytesPerBlock(format);
@@ -715,6 +728,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
+	desc.stencil_clear = stencil_clear;
 
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {

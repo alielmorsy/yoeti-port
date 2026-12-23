@@ -1,10 +1,10 @@
 #include "kernel/semaphore.h"
 
 #include "common/assert.h"
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
-#include "common/timer.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -204,8 +204,8 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		return Result::TimedOut;
 	}
 
-	uint32_t      elapsed = 0;
-	Common::Timer t;
+	uint32_t   elapsed = 0;
+	const auto start   = Common::GuestPause::GuestNs();
 
 	WaitingThread waiter {};
 	waiter.priority   = (m_fifo_order ? 0 : Libs::LibKernel::PthreadGetCurrentPriorityForKernel());
@@ -221,7 +221,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 
 		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
 
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		elapsed = static_cast<uint32_t>((Common::GuestPause::GuestNs() - start) / 1000);
 	}
 
 	RemoveWaiter(&waiter);
@@ -384,9 +384,9 @@ public:
 	int Wait(uint32_t* micros) {
 		Common::LockGuard lock(m_mutex);
 
-		uint32_t      elapsed    = 0;
-		const bool    timed_wait = (micros != nullptr);
-		Common::Timer timer;
+		uint32_t   elapsed    = 0;
+		const bool timed_wait = (micros != nullptr);
+		const auto start      = Common::GuestPause::GuestNs();
 
 		while (m_count <= 0) {
 			if (timed_wait && elapsed >= *micros) {
@@ -404,7 +404,7 @@ public:
 			}
 
 			m_waiters--;
-			elapsed = static_cast<uint32_t>(timer.GetTimeS() * 1000000.0);
+			elapsed = static_cast<uint32_t>((Common::GuestPause::GuestNs() - start) / 1000);
 		}
 
 		m_count--;

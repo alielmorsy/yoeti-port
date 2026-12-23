@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -819,8 +820,12 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const auto frame_begin = Clock::now();
 		total_wait -= frame_begin - sleep_begin;
 
-		VblankBegin();
-		bool presented = m_flip_queue.Flip();
+		// A paused guest gets no vblanks or flips; only the overlay is presented.
+		const bool guest_paused = Common::GuestPause::PausedForNs() != 0;
+		if (!guest_paused) {
+			VblankBegin();
+		}
+		bool presented = !guest_paused && m_flip_queue.Flip();
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -839,7 +844,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 			}
 		}
-		VblankEnd();
+		if (!guest_paused) {
+			VblankEnd();
+		}
 
 		total_wait += period - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {

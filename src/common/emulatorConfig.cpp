@@ -177,6 +177,14 @@ bool ShaderCacheEnabled() {
 	return g_config->shader_cache_enabled;
 }
 
+bool ShaderListEnabled() {
+	return g_config->shader_list_enabled;
+}
+
+bool PauseOnCompileEnabled() {
+	return g_config->pause_on_compile_enabled;
+}
+
 LogDirection GetShaderLogDirection() {
 	return g_config->shader_log_direction;
 }

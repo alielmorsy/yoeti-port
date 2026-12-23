@@ -1,5 +1,6 @@
 #include "kernel/syncOnAddress.h"
 
+#include "common/guestPause.h"
 #include "common/threads.h"
 #include "libs/errno.h"
 
@@ -48,7 +49,7 @@ struct WaitDeadline {
 };
 
 [[nodiscard]] WaitDeadline MakeDeadline(std::chrono::nanoseconds timeout) {
-	const auto now = Clock::now();
+	const auto now = Common::GuestPause::GuestNow();
 	const auto remaining = Clock::time_point::max() - now;
 	return {true, timeout >= remaining ? Clock::time_point::max() : now + timeout};
 }
@@ -65,7 +66,7 @@ struct WaitDeadline {
 		return SIGNAL_APC_POLL_MICROS;
 	}
 
-	const auto now = Clock::now();
+	const auto now = Common::GuestPause::GuestNow();
 	if (now >= deadline.end) {
 		return first_wait ? 0u : UINT32_MAX;
 	}
@@ -108,7 +109,7 @@ int WaitLinux(volatile T* address, T expected, const WaitDeadline& deadline) {
 			return KERNEL_ERROR_EINVAL;
 		}
 
-		if (deadline.finite && Clock::now() >= deadline.end) {
+		if (deadline.finite && Common::GuestPause::GuestNow() >= deadline.end) {
 			return ReadWord(address) == expected ? KERNEL_ERROR_ETIMEDOUT : OK;
 		}
 		first_wait = false;
@@ -201,8 +202,8 @@ int WaitPortable(volatile T* address, T expected, const WaitDeadline& deadline) 
 
 		(void)waiter.condition.WaitFor(&entry->mutex, slice_micros);
 
-		if (deadline.finite && Clock::now() >= deadline.end && ReadWord(address) == expected &&
-		    !waiter.wake_requested) {
+		if (deadline.finite && Common::GuestPause::GuestNow() >= deadline.end &&
+		    ReadWord(address) == expected && !waiter.wake_requested) {
 			result = KERNEL_ERROR_ETIMEDOUT;
 			break;
 		}

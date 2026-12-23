@@ -36,7 +36,8 @@ class RenderContext {
 public:
 	explicit RenderContext(GraphicContext&              graphics,
 	                       const std::filesystem::path& shader_store = ShaderStorePath(),
-	                       bool                         run_warmup   = true);
+	                       bool                         run_warmup   = true,
+	                       const std::filesystem::path& shader_list  = {});
 	~RenderContext();
 	KYTY_CLASS_NO_COPY(RenderContext);
 

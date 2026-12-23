@@ -1,5 +1,6 @@
 #include "common/common.h"
 #include "common/file.h"
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "kernel/fileSystem.h"
 #include "kernel/pthread.h"
@@ -829,7 +830,7 @@ public:
 			}
 			SeekNoLock(ms);
 			start_time_ms = ms;
-			clock_start   = std::chrono::steady_clock::now();
+			clock_start   = Common::GuestPause::GuestNow();
 			paused_extra  = {};
 			paused        = paused_after_start;
 			pause_time    = clock_start;
@@ -880,14 +881,14 @@ public:
 			return AVPLAYER_ERROR_OPERATION_FAILED;
 		}
 		paused     = true;
-		pause_time = std::chrono::steady_clock::now();
+		pause_time = Common::GuestPause::GuestNow();
 		return 0;
 	}
 	void Resume() {
 		std::scoped_lock lifecycle_lock(lifecycle_mutex);
 		std::lock_guard  lock(mutex);
 		if (paused) {
-			paused_extra += std::chrono::steady_clock::now() - pause_time;
+			paused_extra += Common::GuestPause::GuestNow() - pause_time;
 		}
 		paused                   = false;
 		seek_video_frame_pending = false;
@@ -927,7 +928,7 @@ public:
 			return 0;
 		}
 		using namespace std::chrono;
-		auto now = paused ? pause_time : steady_clock::now();
+		auto now = paused ? pause_time : Common::GuestPause::GuestNow();
 		return start_time_ms +
 		       static_cast<uint64_t>(
 		           duration_cast<milliseconds>(now - clock_start - paused_extra).count());
@@ -1014,7 +1015,7 @@ public:
 		std::memcpy(out->details.audio.language_code,
 		            current_audio->info.details.audio.language_code, 4);
 		start_time_ms = current_audio->info.time_stamp + current_audio->timestamp_offset;
-		clock_start   = std::chrono::steady_clock::now();
+		clock_start   = Common::GuestPause::GuestNow();
 		paused_extra  = {};
 		RecordLoopBoundary(*current_audio);
 		return true;

@@ -1362,8 +1362,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// A sampled stencil descriptor names the associated plane; its depth owner supplies the
 			// native image and canonical guest tiling. A storage stencil access cannot use that
 			// combined depth/stencil image (Vulkan has no color storage view of a depth/stencil
-			// format), so it falls through to a standalone color image instead.
-			if (desc.type == BindingType::Texture &&
+			// format), so it falls through to a standalone color image instead, unless the access is
+			// consumed as a clear of the plane.
+			if ((desc.type == BindingType::Texture || desc.stencil_clear) &&
 			    image.depth_id && image.info.data == desc.info.data &&
 			    m_slot_images[image.depth_id].info.samples == desc.info.samples &&
 			    image.info.extent == desc.info.extent && image.info.type == desc.info.type &&

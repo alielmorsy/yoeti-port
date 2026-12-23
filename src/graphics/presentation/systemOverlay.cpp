@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/guestPause.h"
 #include "common/localization.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -748,12 +749,14 @@ ShaderWarmUpSnapshot GetShaderWarmUpSnapshot() noexcept {
 }
 
 void BeginLiveShaderCompile(uint64_t shader_id, bool upscaler) noexcept {
+	Common::GuestPause::BeginCompile();
 	g_shader_compile_hud.current_shader_id.store(shader_id, std::memory_order_relaxed);
 	g_shader_compile_hud.upscaler.store(upscaler, std::memory_order_relaxed);
 	g_shader_compile_hud.active_compiles.fetch_add(1, std::memory_order_relaxed);
 }
 
 void EndLiveShaderCompile(uint32_t duration_ms, bool count_as_compiled) noexcept {
+	Common::GuestPause::EndCompile();
 	const auto prev =
 	    g_shader_compile_hud.active_compiles.fetch_sub(1, std::memory_order_relaxed);
 	if (prev == 0) {
@@ -2061,8 +2064,12 @@ struct SystemOverlay::Impl {
 					                         state.loaded_programs, state.loaded_modules);
 					bar_text   = "Decoding...";
 					break;
+				case ShaderWarmUpPhase::RebuildingShaders:
 				case ShaderWarmUpPhase::CompilingPipelines:
-					phase_text = fmt::format("Compiling pipelines ({} / {})...",
+					phase_text = fmt::format("{} ({} / {})...",
+					                         state.phase == ShaderWarmUpPhase::RebuildingShaders
+					                             ? "Rebuilding listed shaders"
+					                             : "Compiling pipelines",
 					                         state.done_pipelines, state.total_pipelines);
 					if (state.total_pipelines > 0) {
 						fraction = std::clamp(static_cast<float>(state.done_pipelines) /
@@ -2153,6 +2160,11 @@ struct SystemOverlay::Impl {
 			                                    hud.last_pipeline_ms, detail)
 			                      : fmt::format("Compiled shaders: {} cached | last {}ms",
 			                                    hud.compiled_count, hud.last_pipeline_ms);
+			if (const auto paused_ns = Common::GuestPause::PausedForNs(); paused_ns != 0) {
+				ImGui::TextColored({1.0f, 0.85f, 0.45f, 1.0f},
+				                   "Game paused for shader compilation: %.0f s",
+				                   static_cast<double>(paused_ns) / 1e9);
+			}
 			ImGui::TextColored({0.55f, 0.80f, 1.0f, 1.0f}, "%s", text.c_str());
 		}
 		ImGui::End();

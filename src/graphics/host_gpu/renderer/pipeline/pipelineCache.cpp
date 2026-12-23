@@ -124,14 +124,6 @@ void MaybeEmitShaderProgress(uint64_t compiled_now, bool force = false) {
 	    progress.last_ms.load(std::memory_order_relaxed)));
 }
 
-struct CompiledModuleResult {
-	uint64_t                                 id = 0;
-	vk::ShaderModule                         module = nullptr;
-	ShaderRecompiler::IR::CompiledShaderInfo info;
-	std::vector<uint32_t>                    spirv;
-	uint32_t                                 compile_ms = 0;
-};
-
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
 		case Prospero::BlendFactor::kSrcAlpha:
@@ -277,6 +269,68 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 	     shader_hash, messages.c_str());
 }
 
+// The compile options that follow from a stage's input info.
+template <typename InputInfo>
+ShaderRecompiler::CompileOptions StageOptions(const InputInfo& input_info) {
+	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		options.stage             = input_info.logical_stage;
+		options.input_info.vertex = &input_info;
+		options.user_data_base    = 8;
+		if (options.stage == ShaderType::Mesh ||
+		    options.stage == ShaderType::TessellationControl) {
+			options.user_data_base = 0;
+		}
+		if (options.stage == ShaderType::Mesh) {
+			options.wave_size = input_info.mesh.wave_size;
+		}
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		options.stage            = ShaderType::Pixel;
+		options.input_info.pixel = &input_info;
+	} else {
+		static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
+		options.stage              = ShaderType::Compute;
+		options.input_info.compute = &input_info;
+	}
+	return options;
+}
+
+uint32_t ComputeSubgroupSize(const GraphicContext& graphics) {
+	return graphics.SupportsComputeWave64() ? 64u : 32u;
+}
+
+bool ComputeLdsInStorage(const GraphicContext& graphics, const ShaderComputeInputInfo& info) {
+	return info.lds_size_dwords * 4u >
+	       graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+}
+
+bool HostFitsMesh(const GraphicContext& graphics, const ShaderMeshInputInfo& mesh) {
+	const auto& limits = graphics.mesh_shader_properties;
+	const auto  logical_threads =
+	    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
+	const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
+	                          std::min(mesh.host_subgroup_size, mesh.wave_size);
+	return host_threads <= limits.maxMeshWorkGroupInvocations &&
+	       host_threads <= limits.maxMeshWorkGroupSize[0] &&
+	       mesh.max_vertices <= limits.maxMeshOutputVertices &&
+	       mesh.max_primitives <= limits.maxMeshOutputPrimitives &&
+	       mesh.lds_size_dwords * sizeof(uint32_t) <= limits.maxMeshSharedMemorySize;
+}
+
+// A task shader launches each record's groups and passes its draw parameters in a payload beside
+// the LDS, the allocation pair and the Layer array.
+bool HostFitsMeshTask(const GraphicContext& graphics, const ShaderMeshInputInfo& mesh) {
+	return (mesh.lds_size_dwords + 2u + mesh.max_vertices +
+	        ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
+	       graphics.mesh_shader_properties.maxMeshPayloadAndSharedMemorySize;
+}
+
+std::array<uint32_t, 3> ResourceCounts(const ShaderRecompiler::IR::ResourcePlan& plan) {
+	return {static_cast<uint32_t>(plan.info.buffers.size()),
+	        static_cast<uint32_t>(plan.info.images.size()),
+	        static_cast<uint32_t>(plan.info.samplers.size())};
+}
+
 } // namespace
 
 class ShaderCompilePool {
@@ -366,6 +420,18 @@ std::filesystem::path ShaderStorePath() {
 	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
 }
 
+std::filesystem::path ShaderListPath() {
+	if (!Config::ShaderListEnabled()) {
+		return {};
+	}
+	const auto title_id = PipelineCacheTitleId();
+	if (title_id.empty()) {
+		return {};
+	}
+	return std::filesystem::path("_PipelineCache") /
+	       fmt::format("{}.v{}.shaderlist", title_id, kShaderListVersion);
+}
+
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
 }
@@ -407,6 +473,48 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	return nullptr;
 }
 
+PipelineCache::CompiledModule PipelineCache::CompileInputs(
+    const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+    ShaderRecompiler::TranslateResult&&                 translated,
+    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+    ShaderRecompiler::IR::PushData::Window              push_data,
+    std::span<const uint32_t>                           function_code) const {
+	const auto  t0         = std::chrono::steady_clock::now();
+	const auto  profile    = SpirvProfile(m_graphics);
+	const auto* stage_name = ShaderRecompiler::StageName(key.stage);
+	options.profile        = &profile;
+	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization,
+	                                               push_data);
+	CompiledModule compiled;
+	auto&          module = compiled.module;
+	module.info           = std::move(result.program).TakeCompiledInfo();
+	module.specialization = specialization;
+	module.function_code.assign(function_code.begin(), function_code.end());
+
+	// The same inputs give the same module id across runs.
+	ShaderRecompiler::IR::Writer inputs;
+	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
+	                            module.info.bindings.push_data_start_dword, specialization);
+	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
+	module.id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+
+	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, key.hash, module.id));
+	ValidateShaderSpirv(stage_name, key.hash, result.spirv, profile.maintenance8);
+	module.module = CompileSPV(result.spirv, m_graphics.device);
+	// The inputs of these come from the stage's static key.
+	if (key.stage == ShaderType::Pixel &&
+	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
+		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
+	} else if (key.stage == ShaderType::Mesh) {
+		module.mesh_task = options.input_info.vertex->indirect_draw;
+	}
+	compiled.spirv      = std::move(result.spirv);
+	compiled.compile_ms = static_cast<uint32_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+	        .count());
+	return compiled;
+}
+
 ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
@@ -414,49 +522,13 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
-	const auto profile        = SpirvProfile(m_graphics);
-	options.profile           = &profile;
-	const auto function_code  = program.FunctionCode();
-	const auto specialization = program.specialization;
-	const auto stage_type     = key.stage;
-	const auto shader_hash    = key.hash;
-	const auto user_data_cnt  = key.user_data_count;
-	const auto& static_state  = key.static_state;
-	const auto device         = m_graphics.device;
-	const auto* stage_name    = ShaderRecompiler::StageName(stage_type);
-
-	auto run_compile = [profile, options, translated = std::move(translated), specialization,
-	                    push_data, stage_type, shader_hash, user_data_cnt, &static_state,
-	                    function_code, stage_name, device]() mutable -> CompiledModuleResult {
-		const auto t0 = std::chrono::steady_clock::now();
-		options.profile = &profile;
-		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-		                                               specialization, push_data);
-		auto info   = std::move(result.program).TakeCompiledInfo();
-
-		// The same inputs give the same module id across runs.
-		ShaderRecompiler::IR::Writer inputs;
-		ShaderRecompiler::IR::IoAll(inputs, stage_type, shader_hash, user_data_cnt, static_state,
-		                            info.bindings.push_data_start_dword, specialization);
-		inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
-		const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
-
-		DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, shader_hash, id));
-		ValidateShaderSpirv(stage_name, shader_hash, result.spirv, profile.maintenance8);
-		const auto vk_module = CompileSPV(result.spirv, device);
-		const auto elapsed_ms = static_cast<uint32_t>(
-		    std::chrono::duration_cast<std::chrono::milliseconds>(
-		        std::chrono::steady_clock::now() - t0)
-		        .count());
-		return {.id         = id,
-		        .module     = vk_module,
-		        .info       = std::move(info),
-		        .spirv      = std::move(result.spirv),
-		        .compile_ms = elapsed_ms};
+	auto run_compile = [&] {
+		return CompileInputs(key, options, std::move(translated), program.specialization, push_data,
+		                     program.FunctionCode());
 	};
 
-	CompiledModuleResult compiled;
-	BeginLiveShaderCompile(shader_hash);
+	CompiledModule compiled;
+	BeginLiveShaderCompile(key.hash);
 	if (m_compile_pool != nullptr) {
 		// SAFE mode: compile runs on the worker pool while the GPU thread waits for this module
 		// so no geometry is dropped and push_data/cache mutation stay single-threaded.
@@ -472,13 +544,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	}
 	EndLiveShaderCompile(compiled.compile_ms, true);
 
-	auto& module = program.modules.emplace_back(ShaderModule {
-	    .id             = compiled.id,
-	    .module         = compiled.module,
-	    .info           = std::move(compiled.info),
-	    .specialization = program.specialization,
-	    .function_code  = {function_code.begin(), function_code.end()},
-	});
+	auto& module = program.modules.emplace_back(std::move(compiled.module));
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	if (ShaderProgressEnabled()) {
 		auto& progress = GetShaderProgress();
@@ -496,18 +562,130 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
 		            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
 	}
-	// The inputs of these come from the stage's static key.
-	if (key.stage == ShaderType::Pixel &&
-	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
-		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
-	} else if (key.stage == ShaderType::Mesh) {
-		module.mesh_task = options.input_info.vertex->indirect_draw;
-	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
 		StoreModule(key, program, module, compiled.spirv);
 	}
 	return module;
+}
+
+std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs) const {
+	using ShaderRecompiler::IR::PushData;
+	// Compilation reads only the count of user data.
+	constexpr decltype(ShaderParams::user_data) user_data {};
+	auto&                                       mesh = inputs.vertex.mesh;
+	if (inputs.code.empty() || inputs.user_data_count > user_data.size() ||
+	    inputs.push_data.begin > inputs.push_data.end ||
+	    inputs.push_data.end > PushData::DwordCount || inputs.vertex.resources_num < 0 ||
+	    inputs.vertex.resources_num > ShaderVertexInputInfo::RES_MAX ||
+	    inputs.pixel.input_num > std::size(inputs.pixel.interpolator_settings)) {
+		return {};
+	}
+	RebuiltModule rebuilt;
+	auto&         key = rebuilt.key;
+	key.stage           = inputs.stage;
+	key.hash            = inputs.hash;
+	key.user_data_count = inputs.user_data_count;
+	ShaderRecompiler::CompileOptions options;
+	switch (inputs.stage) {
+		case ShaderType::Pixel:
+			options = StageOptions(inputs.pixel);
+			BuildStageStaticKey(inputs.pixel, key.static_state);
+			break;
+		case ShaderType::Compute:
+			if (inputs.compute.host_subgroup_size != ComputeSubgroupSize(m_graphics)) {
+				return {};
+			}
+			// The only host-dependent input outside the static key.
+			inputs.compute.lds_storage = ComputeLdsInStorage(m_graphics, inputs.compute);
+			options                    = StageOptions(inputs.compute);
+			BuildStageStaticKey(inputs.compute, key.static_state);
+			break;
+		case ShaderType::Mesh:
+			if (!m_graphics.mesh_shader_enabled || mesh.wave_size == 0 ||
+			    mesh.host_subgroup_size != m_graphics.subgroup_size ||
+			    !HostFitsMesh(m_graphics, mesh) ||
+			    (inputs.vertex.indirect_draw && !HostFitsMeshTask(m_graphics, mesh))) {
+				return {};
+			}
+			[[fallthrough]];
+		case ShaderType::Vertex:
+		case ShaderType::Local:
+		case ShaderType::TessellationControl:
+		case ShaderType::TessellationEvaluation:
+			if (inputs.vertex.logical_stage != inputs.stage) {
+				return {};
+			}
+			options = StageOptions(inputs.vertex);
+			BuildStageStaticKey(inputs.vertex, key.static_state);
+			break;
+		default: return {};
+	}
+	options.shader_hash     = inputs.hash;
+	options.user_data       = std::span(user_data).first(inputs.user_data_count);
+	options.back_code       = inputs.back_code;
+	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
+	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	const auto source       = ShaderRecompiler::PrepareShaderSource(inputs.code, options);
+	if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
+		return {};
+	}
+	auto translated       = ShaderRecompiler::TranslateProgram(source.decoded, options);
+	rebuilt.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+	// The specialization fits only the resources it was made for.
+	if (!rebuilt.resource_plan.resource_tracking_complete ||
+	    ResourceCounts(rebuilt.resource_plan) != inputs.resource_counts) {
+		PipelineCacheLog("Shader list: skipping shader 0x{:016x}, its resources changed", inputs.hash);
+		return {};
+	}
+	rebuilt.compiled = CompileInputs(key, options, std::move(translated), inputs.specialization,
+	                                 inputs.push_data, {});
+	if (const auto& module = rebuilt.compiled.module; module.id != inputs.id) {
+		PipelineCacheLog("Shader list: skipping shader 0x{:016x}, module {:016x} became {:016x}",
+		                 inputs.hash, inputs.id, module.id);
+		m_graphics.device.destroyShaderModule(module.module, nullptr);
+		return {};
+	}
+	return rebuilt;
+}
+
+template <typename InputInfo>
+void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& input_info,
+                               ShaderRecompiler::IR::PushData::Window push_data,
+                               const Program& program, const ShaderModule& module) {
+	module.listed = true;
+	if (m_listed.contains(module.id)) {
+		return;
+	}
+	// A module found in the cache did not read the code, which the guest may have replaced since
+	// it mapped the shader. Hashed as PrepareProgram does.
+	auto hash = XXH3_64bits(params.code.data(), params.code.size_bytes());
+	if (!params.back_code.empty()) {
+		const uint64_t hashes[] = {
+		    hash, XXH3_64bits(params.back_code.data(), params.back_code.size_bytes())};
+		hash = XXH3_64bits(hashes, sizeof(hashes));
+	}
+	if (hash != params.hash) {
+		return;
+	}
+	ModuleInputs inputs;
+	inputs.id              = module.id;
+	inputs.stage           = module.info.stage;
+	inputs.hash            = params.hash;
+	inputs.user_data_count = params.user_data_count;
+	inputs.code.assign(params.code.begin(), params.code.end());
+	inputs.back_code.assign(params.back_code.begin(), params.back_code.end());
+	inputs.resource_counts = ResourceCounts(program.resource_plan);
+	inputs.specialization  = module.specialization;
+	inputs.push_data       = push_data;
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		inputs.vertex = input_info;
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		inputs.pixel = input_info;
+	} else {
+		inputs.compute = input_info;
+	}
+	ListInputs(inputs);
 }
 
 template <typename InputInfo>
@@ -520,26 +698,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
 	};
-	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
-	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-		options.stage            = input_info.logical_stage;
-		options.input_info.vertex = &input_info;
-		options.user_data_base   = 8;
-		if (options.stage == ShaderType::Mesh ||
-		    options.stage == ShaderType::TessellationControl) {
-			options.user_data_base = 0;
-		}
-		if (options.stage == ShaderType::Mesh) {
-			options.wave_size = input_info.mesh.wave_size;
-		}
-	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-		options.stage            = ShaderType::Pixel;
-		options.input_info.pixel = &input_info;
-	} else {
-		static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
-		options.stage              = ShaderType::Compute;
-		options.input_info.compute = &input_info;
-		runtime.workgroup_counts   = input_info.workgroup_counts;
+	auto options = StageOptions(input_info);
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		runtime.workgroup_counts      = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
 	}
 	m_lookup_key.stage           = options.stage;
@@ -550,6 +711,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	const auto bind = [&](const ShaderModule& module) {
 		ReadHostSrtWords(module.info, entry->second.resources);
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
+		// Programs with GPU-selected calls stay out of the list as they do of the store.
+		if (m_list != nullptr && !module.listed && entry->second.call_source == nullptr) {
+			ListModule(params, input_info, push_data, entry->second, module);
+		}
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
@@ -622,8 +787,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store,
-                             bool                                   run_warmup)
+                             bool                                   run_warmup,
+                             const std::filesystem::path&           shader_list)
     : m_graphics(graphics), m_image_heap(image_heap), m_shader_store_path(shader_store),
+      m_shader_list_path(shader_list),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
@@ -731,6 +898,7 @@ void PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return;
 	}
+	m_driver_cache_size = initial_data.size();
 	if (!initial_data.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
@@ -754,13 +922,16 @@ void PipelineCache::CheckpointDriverCache() {
 
 void PipelineCache::Save() {
 	m_store.Finish();
+	if (m_list != nullptr) {
+		m_list->Finish();
+	}
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;
 		WriteDriverCache();
 	}
 }
 
-void PipelineCache::WriteDriverCache() const {
+void PipelineCache::WriteDriverCache() {
 	size_t               size = 0;
 	vk::Result           result;
 	std::vector<uint8_t> payload;
@@ -770,6 +941,11 @@ void PipelineCache::WriteDriverCache() const {
 		if (result != vk::Result::eSuccess || size == 0 ||
 		    size > std::numeric_limits<uint32_t>::max()) {
 			break;
+		}
+		// The cache only grows, so the same size means the file already holds everything.
+		if (size == m_driver_cache_size) {
+			PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
+			return;
 		}
 		payload.resize(size);
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, payload.data());
@@ -812,6 +988,7 @@ void PipelineCache::WriteDriverCache() const {
 		                 Common::PathToString(m_driver_cache_path));
 		return;
 	}
+	m_driver_cache_size = payload.size();
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
@@ -895,16 +1072,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
-		const auto& limits      = m_graphics.mesh_shader_properties;
-		const auto  logical_threads =
-		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
-		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
-		                          std::min(mesh.host_subgroup_size, mesh.wave_size);
-		if (host_threads > limits.maxMeshWorkGroupInvocations ||
-		    host_threads > limits.maxMeshWorkGroupSize[0] ||
-		    mesh.max_vertices > limits.maxMeshOutputVertices ||
-		    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
-		    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
+		if (!HostFitsMesh(m_graphics, mesh)) {
 			static std::atomic_bool warned = false;
 			if (!warned.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(fmt::format(
@@ -913,13 +1081,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			}
 			return;
 		}
-		// A task shader launches each record's groups and passes its draw parameters in a
-		// payload beside the LDS, the allocation pair and the Layer array; without room for
-		// it, the CPU reads the records.
-		if (state.indirect_draw &&
-		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
-		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
-		        limits.maxMeshPayloadAndSharedMemorySize) {
+		// Without room for the task payload, the CPU reads the records.
+		if (state.indirect_draw && HostFitsMeshTask(m_graphics, mesh)) {
 			vertex_info[0].indirect_offsets = state.indirect_offsets;
 			vertex_info[0].indirect_draw    = true;
 		}
@@ -1052,10 +1215,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info) {
-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	input_info.host_subgroup_size = ComputeSubgroupSize(m_graphics);
 	const auto        params      = PrepareProgram(regs, input_info);
-	input_info.lds_storage = input_info.lds_size_dwords * 4u >
-	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+	input_info.lds_storage = ComputeLdsInStorage(m_graphics, input_info);
 	ShaderRecompiler::IR::PushData::Window push_data;
 	const auto* module = GetProgram(params, input_info, push_data);
 	// HW_ID2 reads are translated with the graphics compute queue's values.

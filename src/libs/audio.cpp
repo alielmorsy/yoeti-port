@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/pthread.h"
@@ -542,6 +543,7 @@ bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 }
 
 uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking) {
+	Common::GuestPause::WaitWhilePaused(); // Before queueing, so no sound plays on.
 	EXIT_NOT_IMPLEMENTED(num == 0 || num > OUT_PORTS_MAX);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
 
@@ -738,6 +740,7 @@ int Audio::AudioInGetSilentState(Id handle) {
 }
 
 int Audio::AudioInInput(Id handle, void* dest) {
+	Common::GuestPause::WaitWhilePaused();
 	PortIn snapshot;
 	{
 		Common::LockGuard lock(m_mutex);

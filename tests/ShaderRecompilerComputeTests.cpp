@@ -52007,9 +52007,9 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     bool operator==(const Session &) const = default;
   };
   // Dispatches the compute program and creates the graphics pipeline.
-  const auto run = [&] {
+  const auto run = [&](const std::filesystem::path &store, const std::filesystem::path &list = {}) {
     std::memset(mapped, 0, allocation_size);
-    RenderContext context(vulkan.RuntimeContext(), store);
+    RenderContext context(vulkan.RuntimeContext(), store, true, list);
     auto &pipelines = context.GetPipelineCache();
     Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
     context.InitializeGpu(nullptr);
@@ -52059,7 +52059,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     file.Write(&byte, 1);
   };
 
-  const auto cold = run();
+  const auto cold = run(store);
   const auto size = std::filesystem::file_size(store);
   Require(name, "cold start",
           cold.output == value && cold.prewarmed == std::array<size_t, 2>{} &&
@@ -52069,17 +52069,17 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   auto warm = cold;
   warm.prewarmed = cold.pipelines;
   warm.compiled = {};
-  Require(name, "warm restart", run() == warm && std::filesystem::file_size(store) == size,
+  Require(name, "warm restart", run(store) == warm && std::filesystem::file_size(store) == size,
           "a restart compiled a module, created a pipeline late or rewrote the store");
   std::filesystem::resize_file(store, size + 3);
-  Require(name, "torn tail", run() == warm && std::filesystem::file_size(store) == size,
+  Require(name, "torn tail", run(store) == warm && std::filesystem::file_size(store) == size,
           "a torn last record was kept");
   // The graphics pipeline's record is the last one.
   auto lost_pipeline = warm;
   lost_pipeline.prewarmed[0] = 0;
   std::filesystem::resize_file(store, size - 3);
   Require(name, "truncated record",
-          run() == lost_pipeline && std::filesystem::file_size(store) == size,
+          run(store) == lost_pipeline && std::filesystem::file_size(store) == size,
           "a cut record was not dropped and appended again, or took earlier records along");
   // Flips the top checksum byte, just before the last zstd frame's magic 0xfd2fb528.
   std::vector<uint8_t> bytes(size);
@@ -52087,11 +52087,31 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   const std::array<uint8_t, 4> zstd_magic{0x28, 0xb5, 0x2f, 0xfd};
   flip(std::ranges::find_end(bytes, zstd_magic).begin() - bytes.begin() - 1);
   Require(name, "damaged record",
-          run() == lost_pipeline && std::filesystem::file_size(store) == size,
+          run(store) == lost_pipeline && std::filesystem::file_size(store) == size,
           "a damaged record was loaded or not replaced");
   flip(0);
-  Require(name, "stale store", run() == cold && std::filesystem::file_size(store) == size,
+  Require(name, "stale store", run(store) == cold && std::filesystem::file_size(store) == size,
           "a store with another header was reused instead of started over");
+  // The shader list alone rebuilds the same modules and pipelines before the first lookup, and
+  // takes in what came from the store. The runs compare equal only if each rebuilt module is the
+  // one its lookup finds, since a miss compiles.
+  const auto list = store.parent_path() / "TEST00000.v1.shaderlist";
+  const auto missing_store = store.parent_path() / "OTHER00000.shaders";
+  Require(name, "list from store", run(store, list) == warm && std::filesystem::exists(list),
+          "a run with a warm store compiled a module or wrote no shader list");
+  const auto list_size = std::filesystem::file_size(list);
+  Require(name, "list without store",
+          run({}, list) == warm && std::filesystem::file_size(list) == list_size,
+          "a shader list did not rebuild every module and pipeline, or listed one twice");
+  Require(name, "list fills store",
+          run(missing_store, list) == warm && run(missing_store) == warm &&
+              std::filesystem::file_size(list) == list_size,
+          "modules and pipelines rebuilt from the shader list did not reach the store");
+  std::filesystem::resize_file(list, list_size - 3);
+  (void)run({}, list);
+  Require(name, "torn list",
+          std::filesystem::file_size(list) == list_size && run({}, list) == warm,
+          "a cut shader list record was not dropped and listed again");
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
   const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -53375,45 +53395,45 @@ void CheckSampledColorViews() {
   Require("SampledColorViews", "invalid depth format",
           !IsSupportedSampledDepthView(vk::Format::eD24UnormS8Uint,
                                        vk::Format::eR8Unorm,
-                                       DstSel(4, 4, 4, 4)),
+                                       DstSel(4, 4, 4, 4), false),
           "incompatible sampled depth format was accepted");
   Require("SampledColorViews", "invalid depth swizzle",
           !IsSupportedSampledDepthView(vk::Format::eD32SfloatS8Uint,
                                        vk::Format::eR32Sfloat,
-                                       DstSel(4, 5, 6, 7)),
+                                       DstSel(4, 5, 6, 7), false),
           "incompatible sampled depth swizzle was accepted");
   Require("SampledColorViews", "D32 depth target",
           IsSupportedSampledDepthView(vk::Format::eD32SfloatS8Uint,
                                       vk::Format::eR32Sfloat,
-                                      DstSel(4, 4, 4, 4)),
+                                      DstSel(4, 4, 4, 4), false),
           "D32 depth target did not select its depth-aspect view");
   Require("SampledColorViews", "D16 R000 depth target",
           IsSupportedSampledDepthView(
-              vk::Format::eD16Unorm, vk::Format::eR16Unorm, DstSel(4, 0, 0, 0)),
+              vk::Format::eD16Unorm, vk::Format::eR16Unorm, DstSel(4, 0, 0, 0), false),
           "D16 depth target did not select its R000 depth-aspect view");
   Require("SampledColorViews", "D16 RRR1 depth target",
           IsSupportedSampledDepthView(
-              vk::Format::eD16Unorm, vk::Format::eR16Unorm, DstSel(4, 4, 4, 1)),
+              vk::Format::eD16Unorm, vk::Format::eR16Unorm, DstSel(4, 4, 4, 1), false),
           "D16 depth target rejected replicated depth with constant alpha");
   Require("SampledColorViews", "D16S8 R001 depth target",
           IsSupportedSampledDepthView(vk::Format::eD16UnormS8Uint,
                                       vk::Format::eR16Unorm,
-                                      DstSel(4, 0, 0, 1)),
+                                      DstSel(4, 0, 0, 1), false),
           "D16S8 depth target did not select its R001 depth-aspect view");
   Require("SampledColorViews", "promoted D24S8 R001 depth target",
           IsSupportedSampledDepthView(vk::Format::eD24UnormS8Uint,
                                       vk::Format::eR16Unorm,
-                                      DstSel(4, 0, 0, 1)),
+                                      DstSel(4, 0, 0, 1), false),
           "D24S8 host fallback did not preserve the guest R16 depth view");
   Require("SampledColorViews", "promoted D32S8 R001 depth target",
           IsSupportedSampledDepthView(vk::Format::eD32SfloatS8Uint,
                                       vk::Format::eR16Unorm,
-                                      DstSel(4, 0, 0, 1)),
+                                      DstSel(4, 0, 0, 1), false),
           "D32S8 host fallback did not preserve the guest R16 depth view");
   Require("SampledColorViews", "D32S8 R001 depth target",
           IsSupportedSampledDepthView(vk::Format::eD32SfloatS8Uint,
                                       vk::Format::eR32Sfloat,
-                                      DstSel(4, 0, 0, 1)),
+                                      DstSel(4, 0, 0, 1), false),
           "D32S8 depth target did not select its R001 depth-aspect view");
   ShaderRecompiler::IR::ImageResource storage_resource{};
   storage_resource.resource_class =

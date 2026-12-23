@@ -66,9 +66,14 @@ SelectSampledColorView(vk::Format image_format, vk::Format view_format, uint32_t
 
 [[nodiscard]] inline bool IsSupportedSampledDepthView(vk::Format image_format,
                                                       vk::Format view_format,
-                                                      uint32_t   swizzle) noexcept {
+                                                      uint32_t   swizzle,
+                                                      bool       depth_compare) noexcept {
+	// A depth-comparison sample yields a scalar from the depth (R) component, so the extra channels of
+	// an identity swizzle (0xfac = R,G,B,A) are immaterial: the view's G/B/A map to Vulkan's defined
+	// 0/0/1 for the single-component depth view. A plain depth read must still select only the depth
+	// channel (component_count 1), since its result does flow through those channels.
 	return IsSupportedSampledDepthFormat(image_format, view_format) &&
-	       IsValidImageSwizzle(swizzle, 1);
+	       IsValidImageSwizzle(swizzle, depth_compare ? 4 : 1);
 }
 
 [[nodiscard]] inline bool

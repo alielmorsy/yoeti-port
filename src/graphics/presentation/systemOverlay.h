@@ -27,6 +27,8 @@ enum class ShaderWarmUpPhase : uint8_t {
 	Idle,
 	ReadingCache,
 	LoadingModules,
+	// Counts shaders in the pipeline counters.
+	RebuildingShaders,
 	CompilingPipelines,
 	SavingCache,
 };

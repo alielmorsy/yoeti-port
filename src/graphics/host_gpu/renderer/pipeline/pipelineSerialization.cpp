@@ -12,12 +12,15 @@
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
+#include <optional>
 #include <ranges>
 #include <xxhash.h>
 #include <zstd.h>
 
 // The shader store: a header, then zstd-compressed records of everything a run created first.
 // Records are only appended, so a store cut short by a crash keeps every complete record.
+// The shader list has the same records without a header, but holds what modules are compiled from
+// instead of the modules, so it outlives changes to the recompiler and to the store.
 namespace Libs::Graphics {
 
 namespace {
@@ -26,7 +29,7 @@ using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
-enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout };
+enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout, ModuleInputs };
 
 // Precedes each record's zstd frame.
 struct Frame {
@@ -55,8 +58,73 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, listed] =
+	    stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
+}
+
+template <class S, class Inputs> void IoInputs(S& io, Inputs& inputs) {
+	IoAll(io, inputs.id, inputs.stage, inputs.hash, inputs.user_data_count, inputs.code,
+	      inputs.back_code, inputs.resource_counts, inputs.specialization, inputs.push_data);
+	switch (inputs.stage) {
+		case ShaderType::Pixel: IoAll(io, inputs.pixel); break;
+		case ShaderType::Compute: IoAll(io, inputs.compute); break;
+		default: IoAll(io, inputs.vertex); break;
+	}
+}
+
+std::vector<uint8_t> PipelineRecord(const GraphicsPipelineKey& key) {
+	Writer record;
+	IoAll(record, Record::GraphicsPipeline);
+	record.Raw(&key, sizeof(key));
+	return std::move(record.bytes);
+}
+
+std::vector<uint8_t> LayoutRecord(uint64_t key, const ShaderTessellationInputInfo& layout) {
+	Writer record;
+	IoAll(record, Record::TessellationLayout, key, layout);
+	return std::move(record.bytes);
+}
+
+// Reads a whole file; a missing one is empty. False if it exists but was not read completely.
+bool ReadBytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+	if (!Common::File::IsFileExisting(path)) {
+		return true;
+	}
+	Common::File file;
+	if (!file.Open(path, Common::File::Mode::Read)) {
+		return false;
+	}
+	bytes.resize(file.Size());
+	uint32_t read = 0;
+	file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
+	const bool complete = read == bytes.size();
+	bytes.resize(read);
+	return complete;
+}
+
+// Unpacks the first record into `raw` and returns its size in the file, or 0 if it is damaged.
+size_t ReadFrame(std::span<const uint8_t> records, std::vector<uint8_t>& raw) {
+	// Far above any record; bounds what a damaged size can allocate.
+	constexpr uint32_t MaxRecordSize = 256u << 20u;
+	Frame              frame;
+	if (records.size() < sizeof(frame)) {
+		return 0;
+	}
+	std::memcpy(&frame, records.data(), sizeof(frame));
+	if (records.size() - sizeof(frame) < frame.compressed_size || frame.raw_size > MaxRecordSize) {
+		return 0;
+	}
+	const auto compressed = records.subspan(sizeof(frame), frame.compressed_size);
+	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
+	    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) {
+		return 0;
+	}
+	raw.resize(frame.raw_size);
+	if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size()) {
+		return 0;
+	}
+	return sizeof(frame) + compressed.size();
 }
 
 } // namespace
@@ -112,7 +180,7 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 }
 
 void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token stop) {
-	if (path.empty()) {
+	if (path.empty() && m_shader_list_path.empty()) {
 		return;
 	}
 	struct WarmUpActiveGuard {
@@ -124,44 +192,41 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	const auto threads = static_cast<uint32_t>(Common::ParallelThreads());
 	WarmUpActiveGuard active_guard(threads);
 
-	const auto header = StoreHeader(m_graphics);
-	if (header.empty()) {
-		return;
-	}
 	const auto start = std::chrono::steady_clock::now();
-	SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
-	std::vector<uint8_t> bytes;
-	if (Common::File file;
-	    Common::File::IsFileExisting(path) && file.Open(path, Common::File::Mode::Read)) {
-		bytes.resize(file.Size());
-		uint32_t read = 0;
-		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
-		bytes.resize(read);
-	}
-	SetShaderWarmUpFileBytes(bytes.size());
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0, threads));
-	auto       records  = std::span<const uint8_t>(bytes);
-	const bool reusable =
-	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
-	if (reusable) {
-		SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
-		records              = records.subspan(header.size());
-		uint32_t record_step = 0;
-		while (!stop.stop_requested() && LoadRecord(records)) {
-			if ((++record_step & 31u) == 0u) {
-				SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
-				                            record_step);
+	if (!path.empty()) {
+		const auto header = StoreHeader(m_graphics);
+		SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
+		std::vector<uint8_t> bytes;
+		(void)ReadBytes(path, bytes);
+		SetShaderWarmUpFileBytes(bytes.size());
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
+		    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0, threads));
+		auto       records  = std::span<const uint8_t>(bytes);
+		const bool reusable = records.size() >= header.size() &&
+		                      std::ranges::equal(records.first(header.size()), header);
+		if (reusable) {
+			SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
+			records              = records.subspan(header.size());
+			uint32_t record_step = 0;
+			while (!stop.stop_requested() && LoadRecord(records)) {
+				if ((++record_step & 31u) == 0u) {
+					SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
+					                            record_step);
+				}
 			}
 		}
+		if (stop.stop_requested()) {
+			Log::WriteToConsoleAndLog("Shader cache: warmup cancelled during load\n");
+			return;
+		}
+		// A damaged record ends the store; the records before it stay.
+		m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
 	}
-	if (stop.stop_requested()) {
-		Log::WriteToConsoleAndLog("Shader cache: warmup cancelled during load\n");
-		return;
+	std::vector<const GraphicsPipelineKey*> listed_pipelines;
+	if (!m_shader_list_path.empty()) {
+		listed_pipelines = LoadShaderList(stop);
 	}
-	// A damaged record ends the store; the records before it stay.
-	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
 
 	const auto modules = MapModules();
 	SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
@@ -196,6 +261,11 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			ReleaseComputeModule(*module);
 		}
 	}
+	for (const auto* key: listed_pipelines) {
+		if (m_graphics_pipelines.at(*key).pipeline != nullptr) {
+			StorePipeline(*key);
+		}
+	}
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
@@ -214,22 +284,140 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	        .count()));
 }
 
+std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_token stop) {
+	const auto start = std::chrono::steady_clock::now();
+	const auto name  = Common::PathToString(m_shader_list_path);
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
+	std::vector<uint8_t> bytes;
+	if (!ReadBytes(m_shader_list_path, bytes)) {
+		// Opening it for writing would start it over.
+		Log::WriteToConsoleAndLog(fmt::format("Shader list: cannot read {}, disabled\n", name));
+		return {};
+	}
+	SetShaderWarmUpFileBytes(bytes.size());
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
+	const auto                              loaded = MapModules();
+	std::vector<ModuleInputs>               missing;
+	std::vector<const GraphicsPipelineKey*> pipelines;
+	uint32_t                                found = 0, cached = 0, skipped = 0;
+	auto                                    records = std::span<const uint8_t>(bytes);
+	std::vector<uint8_t>                    raw;
+	while (const auto size = ReadFrame(records, raw)) {
+		if (stop.stop_requested()) {
+			return pipelines;
+		}
+		records = records.subspan(size);
+		found++;
+		Reader     reader {raw};
+		auto       type     = Record::Module;
+		const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+		IoAll(reader, type);
+		// An intact record this build cannot use stays in the file.
+		switch (type) {
+			case Record::ModuleInputs: {
+				ModuleInputs inputs;
+				IoInputs(reader, inputs);
+				if (!complete()) {
+					skipped++;
+				} else if (!m_listed.insert(inputs.id).second || loaded.contains(inputs.id)) {
+					cached++;
+				} else {
+					missing.push_back(std::move(inputs));
+				}
+				break;
+			}
+			case Record::GraphicsPipeline: {
+				GraphicsPipelineKey key;
+				reader.Raw(&key, sizeof(key));
+				if (!complete() || key.rendering.color_count > RENDER_COLOR_ATTACHMENTS_MAX ||
+				    key.vertex_input.binding_count > ShaderVertexInputInfo::RES_MAX ||
+				    key.vertex_input.attribute_count > ShaderVertexInputInfo::RES_MAX) {
+					skipped++;
+					break;
+				}
+				m_listed.insert(GraphicsPipelineKeyHash {}(key));
+				const auto [entry, inserted] = m_graphics_pipelines.try_emplace(key);
+				if (inserted) {
+					pipelines.push_back(&entry->first);
+				} else {
+					cached++;
+				}
+				break;
+			}
+			case Record::TessellationLayout: {
+				uint64_t                    key = 0;
+				ShaderTessellationInputInfo layout;
+				IoAll(reader, key, layout);
+				if (!complete()) {
+					skipped++;
+					break;
+				}
+				cached++; // Needs no rebuild.
+				m_listed.insert(key);
+				if (m_tess_layouts.try_emplace(key, layout).second) {
+					StoreLayout(key, layout);
+				}
+				break;
+			}
+			default: skipped++; break;
+		}
+	}
+	// A damaged record ends the list; the records before it stay.
+	m_list = std::make_unique<ShaderStoreWriter>();
+	m_list->Open(m_shader_list_path, {}, bytes.size() - records.size());
+	if (!*m_list) {
+		m_list.reset();
+		Log::WriteToConsoleAndLog(fmt::format("Shader list: cannot write {}\n", name));
+	}
+	// Modules from the store join on their first use, which has their guest code.
+	for (const auto& key: m_graphics_pipelines | std::views::keys) {
+		ListPipeline(key);
+	}
+	for (const auto& [key, layout]: m_tess_layouts) {
+		ListLayout(key, layout);
+	}
+
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
+	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(missing.size()));
+	std::vector<std::optional<RebuiltModule>> results(missing.size());
+	Common::ParallelFor(missing.size(), [&](size_t i) {
+		if (stop.stop_requested()) {
+			return;
+		}
+		results[i] = RebuildModule(std::move(missing[i]));
+		IncrementShaderWarmUpPipelinesDone();
+	});
+	uint32_t rebuilt = 0;
+	for (auto& result: results) {
+		if (!result) {
+			skipped++;
+			continue;
+		}
+		rebuilt++;
+		auto& [key, resource_plan, compiled] = *result;
+		const auto [entry, inserted]         = m_program_cache.try_emplace(std::move(key));
+		auto& program                        = entry->second;
+		if (inserted) {
+			program.resource_plan = std::move(resource_plan);
+		}
+		StoreModule(entry->first, program, compiled.module, compiled.spirv);
+		program.modules.push_back(std::move(compiled.module));
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader list: {} records in {}, {} already cached, {} shaders rebuilt, {} skipped, {} "
+	    "pipelines to build, {} ms{}\n",
+	    found, name, cached, rebuilt, skipped, pipelines.size(),
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+	                                                          start)
+	        .count(),
+	    stop.stop_requested() ? " (cancelled)" : ""));
+	return pipelines;
+}
+
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
-	Frame frame;
-	if (records.size() < sizeof(frame)) {
-		return false;
-	}
-	std::memcpy(&frame, records.data(), sizeof(frame));
-	if (records.size() - sizeof(frame) < frame.compressed_size) {
-		return false;
-	}
-	const auto compressed = records.subspan(sizeof(frame), frame.compressed_size);
-	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
-	    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) {
-		return false;
-	}
-	std::vector<uint8_t> raw(frame.raw_size);
-	if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size()) {
+	std::vector<uint8_t> raw;
+	const auto           size = ReadFrame(records, raw);
+	if (size == 0) {
 		return false;
 	}
 	Reader     reader {raw};
@@ -281,7 +469,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 		}
 		default: return false;
 	}
-	records = records.subspan(sizeof(frame) + compressed.size());
+	records = records.subspan(size);
 	return true;
 }
 
@@ -301,22 +489,38 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 }
 
 void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
-	if (!m_store) {
-		return;
+	ListPipeline(key);
+	if (m_store) {
+		m_store.Append(PipelineRecord(key));
 	}
-	Writer record;
-	IoAll(record, Record::GraphicsPipeline);
-	record.Raw(&key, sizeof(key));
-	m_store.Append(std::move(record.bytes));
 }
 
 void PipelineCache::StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout) {
-	if (!m_store) {
-		return;
+	ListLayout(key, layout);
+	if (m_store) {
+		m_store.Append(LayoutRecord(key, layout));
 	}
-	Writer record;
-	IoAll(record, Record::TessellationLayout, key, layout);
-	m_store.Append(std::move(record.bytes));
+}
+
+void PipelineCache::ListInputs(const ModuleInputs& inputs) {
+	if (m_list != nullptr && m_listed.insert(inputs.id).second) {
+		Writer record;
+		IoAll(record, Record::ModuleInputs);
+		IoInputs(record, inputs);
+		m_list->Append(std::move(record.bytes));
+	}
+}
+
+void PipelineCache::ListPipeline(const GraphicsPipelineKey& key) {
+	if (m_list != nullptr && m_listed.insert(GraphicsPipelineKeyHash {}(key)).second) {
+		m_list->Append(PipelineRecord(key));
+	}
+}
+
+void PipelineCache::ListLayout(uint64_t key, const ShaderTessellationInputInfo& layout) {
+	if (m_list != nullptr && m_listed.insert(key).second) {
+		m_list->Append(LayoutRecord(key, layout));
+	}
 }
 
 PipelineCache::ModuleMap PipelineCache::MapModules() const {

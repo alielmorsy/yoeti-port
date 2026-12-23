@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
+#include "common/guestPause.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -132,11 +133,7 @@ static uint64_t GetHostThreadId() {
 static constexpr uint64_t NANOS_PER_SEC = 1000000000;
 
 static uint64_t KernelHostTsc() {
-#if defined(_M_X64) || defined(__x86_64__)
-	return __rdtsc();
-#else
-	return Common::SteadyNs();
-#endif
+	return Common::GuestPause::HostTsc();
 }
 
 static uint64_t KernelHostTscFrequency() {
@@ -177,11 +174,12 @@ uint64_t KernelGuestTscMultiplier() {
 }
 
 static uint64_t KernelReadTscNative() {
+	const auto tsc = Common::GuestPause::GuestTsc();
 	if (!Config::GuestTscEnabled()) {
-		return KernelHostTsc();
+		return tsc;
 	}
 	return static_cast<uint64_t>(
-	    (static_cast<unsigned __int128>(KernelHostTsc()) * KernelGuestTscMultiplier()) >> 32u);
+	    (static_cast<unsigned __int128>(tsc) * KernelGuestTscMultiplier()) >> 32u);
 }
 
 static uint64_t KernelGetTscFrequencyNative() {
@@ -284,7 +282,7 @@ static bool KernelClockGettimeSpecial(KernelClockid clock_id, KernelTimespec* tp
 		case KERNEL_CLOCK_EXT_DEBUG_NETWORK:
 		case KERNEL_CLOCK_EXT_AD_NETWORK:
 		case KERNEL_CLOCK_EXT_RAW_NETWORK: {
-			const auto ns = Common::SteadyNs();
+			const auto ns = Common::GuestPause::GuestNs();
 			tp->tv_sec    = static_cast<int64_t>(ns / NANOS_PER_SEC);
 			tp->tv_nsec   = static_cast<int64_t>(ns % NANOS_PER_SEC);
 			return true;
@@ -318,12 +316,23 @@ static bool KernelClockGettimeSpecial(KernelClockid clock_id, KernelTimespec* tp
 	}
 }
 #else
+static bool GetPosixClockId(KernelClockid clock_id, clockid_t* out);
+
 static bool KernelClockGettimeSpecial(KernelClockid clock_id, KernelTimespec* tp, int* error) {
 	EXIT_IF(tp == nullptr);
 	EXIT_IF(error == nullptr);
 
 	if (clock_id == KERNEL_CLOCK_PROCTIME) {
 		KernelUsToTimespec(KernelGetProcessTimeUsNative(), tp);
+		return true;
+	}
+
+	clockid_t native_clock_id {};
+	if (Common::GuestPause::Enabled() && GetPosixClockId(clock_id, &native_clock_id) &&
+	    native_clock_id == CLOCK_MONOTONIC) {
+		const auto ns = Common::GuestPause::GuestNs();
+		tp->tv_sec    = static_cast<int64_t>(ns / NANOS_PER_SEC);
+		tp->tv_nsec   = static_cast<int64_t>(ns % NANOS_PER_SEC);
 		return true;
 	}
 
@@ -512,9 +521,11 @@ static void SchedulerBackoffOnce() {
 // A guest signal queued as a special user APC runs only when the sleep returns.
 static void SleepNanoInSlices(uint64_t nanoseconds) {
 	constexpr uint64_t slice_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	const auto         start       = Common::SteadyNs();
-	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::SteadyNs() - start) {
+	const auto         start       = Common::GuestPause::GuestNs();
+	Common::GuestPause::WaitWhilePaused();
+	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::GuestPause::GuestNs() - start) {
 		Common::Thread::SleepNano(std::min(nanoseconds - slept, slice_nanos));
+		Common::GuestPause::WaitWhilePaused();
 	}
 }
 
@@ -983,6 +994,7 @@ void PthreadInitSelfForMainThread() {
 	}
 #endif
 
+	Common::GuestPause::MarkGuestThread();
 	g_pthread_self = new PthreadPrivate {};
 	PthreadAttrInit(&g_pthread_self->attr);
 	g_pthread_self->attr->affinity = 0x1fff;
@@ -1275,19 +1287,19 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	}
 	mutex->last_waiter = &waiter;
 	const auto deadline = timeout_us != nullptr
-	                          ? std::chrono::steady_clock::now() +
+	                          ? Common::GuestPause::GuestNow() +
 	                                std::chrono::microseconds(*timeout_us)
 	                          : std::chrono::steady_clock::time_point::max();
 	int result = OK;
 	while (mutex->owner != self) {
-		const auto now = std::chrono::steady_clock::now();
+		const auto now = Common::GuestPause::GuestNow();
 		if (now >= deadline) {
 			NativeMutexRemoveWaiter(mutex, &waiter);
 			result = ETIMEDOUT;
 			break;
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		waiter.cv.wait_for(lock, std::min<std::chrono::steady_clock::duration>(
+		    deadline - now, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
 	}
 	lock.unlock();
 	pthread_setcancelstate(previous_cancel_state, nullptr);
@@ -1383,7 +1395,7 @@ static bool NativeCondDeadlineFromAbs(KernelClockid clock_id, const KernelTimesp
 
 	auto delta = std::chrono::seconds(abstime->tv_sec - now.tv_sec) +
 	             std::chrono::nanoseconds(abstime->tv_nsec - now.tv_nsec);
-	*out       = std::chrono::steady_clock::now() +
+	*out       = Common::GuestPause::GuestNow() +
 	             std::chrono::duration_cast<std::chrono::steady_clock::duration>(delta);
 	return true;
 }
@@ -2333,7 +2345,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 
 	const auto has_timeout = (timeout_us != nullptr);
 	const auto deadline =
-	    (has_timeout ? std::chrono::steady_clock::now() + std::chrono::microseconds(*timeout_us)
+	    (has_timeout ? Common::GuestPause::GuestNow() + std::chrono::microseconds(*timeout_us)
 	                 : std::chrono::steady_clock::time_point {});
 	bool writer_wait_registered = false;
 	auto unregister_writer_wait = [&rwlock, &writer_wait_registered] {
@@ -2370,7 +2382,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 		}
 
 		if (has_timeout) {
-			const auto now = std::chrono::steady_clock::now();
+			const auto now = Common::GuestPause::GuestNow();
 			if (*timeout_us == 0 || now >= deadline) {
 				unregister_writer_wait();
 				return KERNEL_ERROR_ETIMEDOUT;
@@ -2852,14 +2864,14 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
 
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
+	const auto deadline = Common::GuestPause::GuestNow() + std::chrono::microseconds(usec);
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	if (usec == 0) {
 		result = ETIMEDOUT;
 	} else {
 		while (!ready()) {
-			const auto now = std::chrono::steady_clock::now();
+			const auto now = Common::GuestPause::GuestNow();
 			if (now >= deadline) {
 				break;
 			}
@@ -2938,7 +2950,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	while (!ready()) {
-		const auto now = std::chrono::steady_clock::now();
+		const auto now = Common::GuestPause::GuestNow();
 		if (now >= deadline) {
 			break;
 		}
@@ -3165,6 +3177,7 @@ static void* RunThread(void* arg) {
 	thread->unique_id = Common::Thread::GetThreadIdUnique();
 
 	Loader::RuntimeLinker::CreateThreadTls();
+	Common::GuestPause::MarkGuestThread();
 	g_pthread_self = thread;
 
 	uint64_t os_thread_id = 0;
@@ -3611,6 +3624,7 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 }
 
 void KYTY_SYSV_ABI PthreadYield() {
+	Common::GuestPause::WaitWhilePaused();
 	SchedulerBackoffOnce();
 }
 

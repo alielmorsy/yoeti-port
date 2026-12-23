@@ -1038,10 +1038,12 @@ void WindowContext::CreateVulkan() {
 	}
 
 	const auto shader_store = ShaderStorePath();
-	render_context          = std::make_unique<RenderContext>(graphic_ctx, shader_store, false);
+	const auto shader_list  = ShaderListPath();
+	render_context =
+	    std::make_unique<RenderContext>(graphic_ctx, shader_store, false, shader_list);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);
-	if (!shader_store.empty()) {
+	if (!shader_store.empty() || !shader_list.empty()) {
 		const auto threads = static_cast<uint32_t>(Common::ParallelThreads());
 		SetShaderWarmUpActive(true, threads);
 		std::atomic_bool warmup_done {false};

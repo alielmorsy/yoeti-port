@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
+#include "common/guestPause.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -3102,11 +3103,11 @@ int KYTY_SYSV_ABI KernelAioWaitRequests(int32_t* ids, int32_t num, int32_t* stat
 		}
 		return finished == num || (mode == KERNEL_AIO_WAIT_OR && newly_complete);
 	};
-	const auto start = std::chrono::steady_clock::now();
+	const auto start = Common::GuestPause::GuestNow();
 	for (;;) {
 		const bool complete = collect_states(false);
 		const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-		                         std::chrono::steady_clock::now() - start).count();
+		                         Common::GuestPause::GuestNow() - start).count();
 		const bool timed_out = usec != nullptr && elapsed >= *usec;
 		if (complete || timed_out) {
 			// A competing waiter can claim the newly completed request after the first scan.

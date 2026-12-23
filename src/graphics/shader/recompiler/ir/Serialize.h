@@ -109,12 +109,14 @@ inline void IoValue(Reader& reader, Value& value) {
 	}
 }
 
-// Scalars and standard containers; structs have their own overloads below.
+// Scalars, arrays and standard containers; structs have their own overloads below.
 template <class S, class T> void Io(S& io, T& value) {
 	using U = std::remove_const_t<T>;
 	static_assert(!std::is_pointer_v<U>, "pointers do not persist");
 	if constexpr (std::is_arithmetic_v<U> || std::is_enum_v<U>) {
 		io.Raw(&value, sizeof(U));
+	} else if constexpr (std::is_array_v<U>) {
+		for (auto& element: value) Io(io, element);
 	} else if constexpr (std::is_same_v<U, Value>) {
 		IoValue(io, value);
 	} else if constexpr (IsA<U, std::vector> || IsA<U, std::basic_string>) {
@@ -179,7 +181,43 @@ KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h)
 KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h)
 KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i)
 KYTY_IO_FIELDS(RectListParameter, a, b, c)
+KYTY_IO_FIELDS(PushData::Window, a, b)
+KYTY_IO_FIELDS(Prospero::ColorComponentMapping, a)
+KYTY_IO_FIELDS(ShaderBufferResource, a)
+KYTY_IO_FIELDS(ShaderVertexDestination, a, b, c, d, e)
+KYTY_IO_FIELDS(ShaderVertexInputBuffer, a, b, c, d)
+KYTY_IO_FIELDS(ShaderClipSpaceTransform, a, b, c, d)
+KYTY_IO_FIELDS(ShaderIndirectOffsets, a, b)
+KYTY_IO_FIELDS(ShaderWorkgroupInputInfo, a, b, c, d, e)
+KYTY_IO_FIELDS(ShaderVertexInputInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+KYTY_IO_FIELDS(ShaderPixelInputInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v,
+               w, x, y, z, A, B, C, D, E, F, G, H, I, J)
 #undef KYTY_IO_FIELDS
+
+// Each lookup sets the stage pointers, which are no compile input.
+template <class S, Is<ShaderStageRuntime> T> void Io(S&, T&) {}
+
+template <class S, class T> void IoWorkgroup(S& io, T& info) {
+	using Base = std::conditional_t<std::is_const_v<T>, const ShaderWorkgroupInputInfo,
+	                                ShaderWorkgroupInputInfo>;
+	Io(io, static_cast<Base&>(info));
+}
+
+// Bindings cannot span a base class, so a field added to these two must be added here by hand.
+template <class S, Is<ShaderMeshInputInfo> T> void Io(S& io, T& mesh) {
+	IoWorkgroup(io, mesh);
+	IoAll(io, mesh.input_primitive, mesh.output_primitive_size, mesh.primitives_per_group,
+	      mesh.vertices_per_group, mesh.max_vertices, mesh.max_primitives, mesh.provoking_vertex,
+	      mesh.fast_launch, mesh.input_primitive_id, mesh.output_primitive_id);
+}
+
+// The dispatch size and the indirect arguments' address are no compile inputs.
+template <class S, Is<ShaderComputeInputInfo> T> void Io(S& io, T& compute) {
+	IoWorkgroup(io, compute);
+	IoAll(io, compute.async_compute, compute.float_mode, compute.group_id,
+	      compute.dispatch_thread_dimensions, compute.lds_storage, compute.thread_ids_num,
+	      compute.workgroup_register, compute.tg_size_en);
+}
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
 

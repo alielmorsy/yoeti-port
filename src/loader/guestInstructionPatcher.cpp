@@ -12,6 +12,7 @@
 #include <array>
 #include <bitset>
 #include <climits>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -979,10 +980,8 @@ void CollectAmdInstructions(const DecodedFunction&                   function,
 	}
 }
 
-// RDTSC/RDTSCP at the guest rate: EDX:EAX = host TSC * multiplier >> 32 with the upper halves of
-// RAX and RDX zeroed; RDTSCP still sets ECX. The BMI2 sequence keeps RFLAGS and the stack.
-void GenerateReadTimeStampCounter(const DecodedCodeInstruction& decoded, u64 multiplier,
-                                  Xbyak::CodeGenerator& generator) {
+// RAX = host TSC; clobbers RDX, and RDTSCP sets ECX.
+void GenerateReadHostTsc(const DecodedCodeInstruction& decoded, Xbyak::CodeGenerator& generator) {
 	if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_RDTSCP) {
 		generator.rdtscp();
 	} else {
@@ -990,9 +989,56 @@ void GenerateReadTimeStampCounter(const DecodedCodeInstruction& decoded, u64 mul
 	}
 	generator.rorx(rdx, rdx, 32);
 	generator.lea(rax, ptr[rax + rdx]);
-	generator.mov(rdx, multiplier);
-	generator.mulx(rdx, rax, rax);
-	generator.rorx(rax, rax, 32);
+}
+
+// GuestClock::Read() of the host TSC, with the same results as GenerateReadHostTsc().
+void GenerateReadGuestClock(const DecodedCodeInstruction&         decoded,
+                            const Common::GuestPause::GuestClock& clock,
+                            Xbyak::CodeGenerator&                 generator) {
+	using Common::GuestPause::GuestClock;
+	Xbyak::Label retry;
+	generator.lea(rsp, ptr[rsp - GuestRedZoneSize]);
+	generator.pushfq();
+	generator.push(rbx);
+	generator.push(rsi);
+	generator.mov(rsi, reinterpret_cast<u64>(&clock));
+	generator.L(retry);
+	generator.mov(rbx, ptr[rsi + offsetof(GuestClock, sequence)]);
+	generator.lfence();
+	GenerateReadHostTsc(decoded, generator);
+	generator.lfence();
+	generator.mov(rdx, ptr[rsi + offsetof(GuestClock, limit)]);
+	generator.cmp(rax, rdx);
+	generator.cmova(rax, rdx);
+	generator.sub(rax, ptr[rsi + offsetof(GuestClock, offset)]);
+	generator.test(bl, 1);
+	generator.jnz(retry);
+	generator.cmp(rbx, ptr[rsi + offsetof(GuestClock, sequence)]);
+	generator.jne(retry);
+	generator.pop(rsi);
+	generator.pop(rbx);
+	generator.popfq();
+	generator.lea(rsp, ptr[rsp + GuestRedZoneSize]);
+}
+
+// RDTSC/RDTSCP of the guest counter: EDX:EAX = TSC * multiplier >> 32, or the TSC itself without a
+// multiplier, with the upper halves of RAX and RDX zeroed; RDTSCP still sets ECX. RFLAGS and the
+// red zone are kept.
+void GenerateReadTimeStampCounter(const DecodedCodeInstruction& decoded, u64 multiplier,
+                                  const Common::GuestPause::GuestClock* clock,
+                                  Xbyak::CodeGenerator&                 generator) {
+	if (clock != nullptr) {
+		GenerateReadGuestClock(decoded, *clock, generator);
+	} else {
+		GenerateReadHostTsc(decoded, generator);
+	}
+	if (multiplier != 0) {
+		generator.mov(rdx, multiplier);
+		generator.mulx(rdx, rax, rax);
+		generator.rorx(rax, rax, 32);
+	} else {
+		generator.rorx(rdx, rax, 32);
+	}
 	generator.mov(eax, eax);
 	generator.mov(edx, edx);
 }
@@ -1090,7 +1136,8 @@ void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunctio
 
 void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& function,
                                const std::map<uintptr_t, InstructionRewrite>& rewrite_sites,
-                               GuestInstructionPatchResult& result, u64 tsc_multiplier) {
+                               GuestInstructionPatchResult& result, u64 tsc_multiplier,
+                               const Common::GuestPause::GuestClock* tsc_clock) {
 	struct RelocationSpan {
 		std::vector<const DecodedCodeInstruction*> instructions;
 		uintptr_t                                  patch_start {};
@@ -1137,7 +1184,8 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 					} else if (replacement == InstructionReplacement::ExtractQ) {
 						GenerateExtractQ(*decoded, generator);
 					} else if (replacement == InstructionReplacement::ReadTimeStampCounter) {
-						GenerateReadTimeStampCounter(*decoded, tsc_multiplier, generator);
+						GenerateReadTimeStampCounter(*decoded, tsc_multiplier, tsc_clock,
+						                             generator);
 					} else if (replacement == InstructionReplacement::CacheLineZero) {
 						GenerateCacheLineZero(generator);
 					} else if (replacement == InstructionReplacement::MonitorWait) {
@@ -1589,14 +1637,14 @@ GuestInstructionHostFeatures GetGuestInstructionHostFeatures() {
 	return features;
 }
 
-GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment_size,
-                                                   std::span<const uintptr_t> function_starts,
-                                                   bool protect_memory, bool emulate_amd,
-                                                   GuestInstructionHostFeatures host_features,
-                                                   u64                          tsc_multiplier) {
+GuestInstructionPatchResult PatchGuestInstructions(
+    u64 segment_addr, u64 segment_size, std::span<const uintptr_t> function_starts,
+    bool protect_memory, bool emulate_amd, GuestInstructionHostFeatures host_features,
+    u64 tsc_multiplier, const Common::GuestPause::GuestClock* tsc_clock) {
 	GuestInstructionPatchResult result {};
-	const bool                  tsc_only = !protect_memory && !emulate_amd;
-	if (tsc_only && tsc_multiplier == 0) {
+	const bool                  tsc_only  = !protect_memory && !emulate_amd;
+	const bool                  patch_tsc = tsc_multiplier != 0 || tsc_clock != nullptr;
+	if (tsc_only && !patch_tsc) {
 		return result;
 	}
 	auto*              module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
@@ -1650,11 +1698,12 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		if (emulate_amd) {
 			CollectAmdInstructions(function, rewrite_sites, result, host_features);
 		}
-		if (tsc_multiplier != 0) {
+		if (patch_tsc) {
 			CollectTscInstructions(function, rewrite_sites, result);
 		}
 		if (!rewrite_sites.empty()) {
-			RelocateGuestInstructions(module, function, rewrite_sites, result, tsc_multiplier);
+			RelocateGuestInstructions(module, function, rewrite_sites, result, tsc_multiplier,
+			                          tsc_clock);
 			TrapUnrelocatedInstructions(*module, function, rewrite_sites, result);
 		}
 	}

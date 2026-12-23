@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
+#include "common/guestPause.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
@@ -1631,8 +1632,9 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 #endif
 	const uint64_t tsc_multiplier =
 	    Config::GuestTscEnabled() ? Libs::LibKernel::KernelGuestTscMultiplier() : 0;
-	const bool patch_guest_instructions =
-	    protect_memory_faults || emulate_amd || tsc_multiplier != 0;
+	const auto* tsc_clock = Common::GuestPause::TscClock();
+	const bool  patch_guest_instructions =
+	    protect_memory_faults || emulate_amd || tsc_multiplier != 0 || tsc_clock != nullptr;
 
 	constexpr uint64_t INSTRUCTION_TRAMPOLINE_SIZE = 8u * 1024u * 1024u;
 	if (patch_guest_instructions) {
@@ -1749,7 +1751,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
 			const auto result = PatchGuestInstructions(
 			    segment_addr, segment_size, function_starts, protect_memory_faults, emulate_amd,
-			    GetGuestInstructionHostFeatures(), tsc_multiplier);
+			    GetGuestInstructionHostFeatures(), tsc_multiplier, tsc_clock);
 			totals.reciprocal_sqrt += result.reciprocal_sqrt;
 			totals.extrq += result.extrq;
 			totals.insertq += result.insertq;
