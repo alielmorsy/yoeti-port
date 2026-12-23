@@ -20954,6 +20954,12 @@ public:
               "the first sampled-stencil lookup did not use the canonical "
               "depth owner without acquiring the stencil proxy");
 
+      auto torn_descriptor = descriptor;
+      torn_descriptor.dwords[4] = 3u << 16u; // BASE_ARRAY past the only layer.
+      Require(name, "half-written descriptor",
+              !context.GetRenderExecutor().ResolveTexture(stencil_resource, torn_descriptor).image_id,
+              "a texture view past its layers was not bound as null");
+
       context.GetRenderExecutor().RebindImages(prepared);
       Require(name, "first stencil acquisition",
               prepared.images[0].image_id == sampled_stencil_id &&

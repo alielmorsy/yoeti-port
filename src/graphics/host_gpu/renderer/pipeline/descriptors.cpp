@@ -652,6 +652,18 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (descriptor.Type() == Prospero::ImageType::kCube) {
 		image_layers = std::max(image_layers, 6u);
 	}
+	// A bindless entry can be read while the guest rewrites it. Fields that fit no texture bind null
+	// until the entry changes, as in Jetsku/KytyPS5 (GPL-2.0).
+	if (!storage && !volume &&
+	    (descriptor.BaseArray5() >= image_layers || descriptor.MinLod() > last_level * 256u)) {
+		static std::atomic<uint32_t> log_count {0};
+		if (log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
+			LOGF("texture descriptor fits no texture, bound as null: addr=0x%016" PRIx64
+			     " base_array=%u layers=%u min_lod=%u last_level=%u\n",
+			     address, descriptor.BaseArray5(), image_layers, descriptor.MinLod(), last_level);
+		}
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
 	auto depth_compare_format = SampledDepthCompareFormat(format, resource.depth_compare);
 	// A depth-comparison sampler bound to a non-depth guest format (the game samples its
