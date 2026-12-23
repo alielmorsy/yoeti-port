@@ -185,7 +185,7 @@ uint32_t LoadVertexParameter(EmitterState& state, const InputBinding& input, uin
 // Interpolates a pixel input channel to f32. A half (0 low, 1 high) selects one f16 of a packed
 // FP16_INTERP_MODE dword before blending; smooth inputs read by halves are always per-vertex.
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
-                            uint32_t chan, std::optional<uint32_t> half) {
+                            uint32_t chan, bool linear, std::optional<uint32_t> half) {
 	const auto select = [&](uint32_t value) {
 		if (!half) {
 			return value;
@@ -212,10 +212,9 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
 		return select(LoadVertexParameter(state, input, vertex, chan));
 	}
-	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
-	                                  ? IR::StageInputKind::BaryCoordNoPerspective
-	                                  : IR::StageInputKind::BaryCoordSmooth;
-	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
+	const auto barycentric =
+	    InputVariableForKind(state, linear ? IR::StageInputKind::BaryCoordNoPerspective
+	                                       : IR::StageInputKind::BaryCoordSmooth);
 	// V_INTERP_P1/P2 compute P0 + I * (P1 - P0) + J * (P2 - P0); I and J are weights 1 and 2.
 	const auto base = select(LoadVertexParameter(state, input, 0, chan));
 	auto       sum  = base;
@@ -233,7 +232,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	return sum;
 }
 
-uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
+uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan, bool linear) {
 	const auto* input = InputBindingForParameter(state, attr);
 	if (input == nullptr || input->variable_id == 0) {
 		return ConstantU32(state, 0);
@@ -241,7 +240,7 @@ uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	if (state.program.stage == ShaderType::Vertex || state.program.stage == ShaderType::Local) {
 		return EmitVertexParameterComponentU32(state, *input, chan & 3u);
 	}
-	const auto value = EmitPixelAttribute(state, *input, attr, chan, std::nullopt);
+	const auto value = EmitPixelAttribute(state, *input, attr, chan, linear, std::nullopt);
 	const auto bits  = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
 	return bits;
@@ -252,7 +251,7 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 	auto&       state = ctx.state;
 	const auto* input = InputBindingForParameter(state, attr);
 	if (!input->per_vertex) {
-		return EmitAttribute(ctx.state, attr, chan);
+		return EmitAttribute(ctx.state, attr, chan, false);
 	}
 	uint32_t selected_vertex = (mode + 1u) % 3u;
 	if (mode == 2u && PixelParameterIsFlat(state, attr)) {
@@ -788,7 +787,8 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
-		return shuffled;
+		// FI reads EXEC-disabled lanes; a vacated source is still out of bounds and reads zero.
+		return Select(state, TypeU32(state), target.valid, shuffled, ConstantU32(state, 0));
 	}
 	const auto ballot        = ctx.Ballot(inst.Arg(1));
 	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
@@ -925,13 +925,15 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32());
+	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32(),
+	                     inst.Flags<IR::AttributeFlags>().linear);
 }
 
 uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto attr = inst.Arg(0).U32();
 	return EmitPixelAttribute(ctx.state, *InputBindingForParameter(ctx.state, attr), attr,
-	                          inst.Arg(1).U32(), inst.Arg(2).U32());
+	                          inst.Arg(1).U32(), inst.Flags<IR::AttributeFlags>().linear,
+	                          inst.Arg(2).U32());
 }
 
 uint32_t EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst) {

@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <array>
@@ -71,16 +72,30 @@ void Translator::TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32
 	}
 }
 
+// The I/J VGPR pair selects the mode. With the linear-center pair enabled, a pair outside the
+// enabled perspective ones is linear.
+IR::AttributeFlags Translator::InterpolationMode(const Decoder::Instruction& inst) {
+	if (pixel == nullptr || !pixel->ps_no_perspective) {
+		return {};
+	}
+	const auto pair = inst.src0.reg & ~1u; // P2 reads J; perspective pairs start at even VGPRs.
+	return {.linear = pair != pixel->ps_perspective_center_vgpr &&
+	                  pair != pixel->ps_perspective_sample_vgpr &&
+	                  pair != pixel->ps_perspective_centroid_vgpr};
+}
+
 void Translator::V_INTERP_P2_F32(const Decoder::Instruction& inst) {
 	const auto value = ir.Emit(IR::ValueOpcode::GetAttribute,
-	                           {IR::Value(inst.src1.value), IR::Value(inst.src2.value)});
+	                           {IR::Value(inst.src1.value), IR::Value(inst.src2.value)},
+	                           InterpolationMode(inst));
 	WriteOperand(inst.dst, value);
 }
 
 void Translator::V_INTERP_P2_F16(const Decoder::Instruction& inst) {
 	const auto value = ir.Emit(IR::ValueOpcode::GetAttributeF16,
 	                           {IR::Value(inst.src1.value), IR::Value(inst.src2.value),
-	                            IR::Value(uint32_t {inst.src1.op_sel})});
+	                            IR::Value(uint32_t {inst.src1.op_sel})},
+	                           InterpolationMode(inst));
 	WriteF16(inst.dst, IR::F32(value));
 }
 

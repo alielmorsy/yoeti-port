@@ -1751,6 +1751,25 @@ void TestNewShaderRecompilerSMovB32() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+void TestDppFetchInactiveVacatedSource() {
+  // v_mov_b32 v5, v6 row_shl:1 bound_ctrl fi: lane 15 of each row has no source and reads zero.
+  const uint32_t shader[] = {
+      EncodeVop1(0x01, 5, 250), EncodeVop1Dpp(6, 0x101) | (3u << 18u),
+      EncodeExp0(0x00, 0x1), EncodeExp1(5, 0, 0, 0), EncodeSopp(0x01),
+  };
+  ShaderPixelInputInfo ps_info{};
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &ps_info;
+  const auto result = RecompileForTest(shader, options);
+  const auto source = DisassembleSpirvBinary(result.spirv);
+  const auto shuffle = source.find(" = OpGroupNonUniformShuffle ");
+  Check(shuffle != std::string::npos, "DPP row shift did not shuffle its source");
+  const auto id = source.substr(source.rfind('%', shuffle), shuffle - source.rfind('%', shuffle));
+  Check(SpirvSourceHasInstructionUsing(source, "OpSelect", (id + " %uint_0").c_str()),
+        "DPP FI read a neighbouring lane for a vacated source");
+  CheckSpirvBinaryValidates(result.spirv);
+}
+
 void TestShaderStageBarriers() {
   const uint32_t shader[] = {
       EncodeSopp(0x0a, 0),    // s_barrier
@@ -3748,6 +3767,104 @@ void TestNewShaderRecompilerPixelImageSampleLodSelection() {
   }
 }
 
+void TestMixedInterpolationModes() {
+  constexpr uint32_t kNoPerspective = 13u, kFlat = 14u, kPerVertex = 5285u;
+  constexpr uint32_t kSmoothBarycentric = 5286u, kLinearBarycentric = 5287u;
+  // v_interp_p2_f32 names the J VGPR: v1 is the perspective-center pair, v3 the linear one.
+  const auto compile = [](const std::vector<std::array<uint32_t, 3>> &reads,
+                          const ShaderPixelInputInfo &ps_info) {
+    std::vector<uint32_t> shader;
+    for (uint32_t i = 0; i < reads.size(); i++) {
+      const auto [attribute, channel, j] = reads[i];
+      shader.push_back(EncodeVintrp(1, 10 + i, attribute, channel, j));
+    }
+    shader.insert(shader.end(), {EncodeExp0(0x00, 0xf), EncodeExp1(10, 11, 12, 13), 0xbf810000u});
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &ps_info;
+    auto result = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    return result.spirv;
+  };
+  const auto has = [](const std::vector<uint32_t> &spirv, uint32_t location, uint32_t decoration) {
+    return SpirvHasDecorationValueWithDecoration(spirv, 30u, location, decoration);
+  };
+  // Pixel outputs also have locations, so only input decorations are tested.
+  const auto is_perspective = [&](const std::vector<uint32_t> &spirv, uint32_t location) {
+    return !has(spirv, location, kNoPerspective) && !has(spirv, location, kFlat) &&
+           !has(spirv, location, kPerVertex);
+  };
+  ShaderPixelInputInfo ps_info{};
+  ps_info.input_num = 4;
+  ps_info.ps_perspective_center_vgpr = 0;
+  ps_info.ps_no_perspective = true;
+  SetIdentityInterpolatorSettings(&ps_info);
+
+  const std::vector<std::array<uint32_t, 3>> mixed = {
+      {0, 0, 1}, {1, 0, 3}, {2, 0, 1}, {2, 1, 3}};
+  const auto spirv = compile(mixed, ps_info);
+  Check(is_perspective(spirv, 0), "perspective I/J lost perspective beside a linear pair");
+  Check(has(spirv, 1, kNoPerspective), "linear I/J did not interpolate in screen space");
+  Check(has(spirv, 2, kPerVertex) && !has(spirv, 2, kNoPerspective),
+        "a parameter read in both modes was not per-vertex");
+  Check(has(spirv, 3, kNoPerspective), "an unread parameter changed its interpolation");
+  const auto source = DisassembleSpirvBinary(spirv);
+  for (const char *weight : {"gl_BaryCoordKHR %uint_1", "gl_BaryCoordKHR %uint_2",
+                             "gl_BaryCoordNoPerspKHR %uint_1", "gl_BaryCoordNoPerspKHR %uint_2"}) {
+    Check(SpirvSourceHasInstructionUsing(source, "OpAccessChain", weight),
+          "a per-vertex read did not blend with the barycentrics of its I/J pair");
+  }
+
+  // One mode alone keeps plain interpolated inputs, whatever pairs are enabled.
+  const auto linear = compile({{0, 0, 3}, {1, 0, 3}, {2, 0, 3}, {2, 1, 3}}, ps_info);
+  for (uint32_t location = 0; location < 4; location++) {
+    Check(has(linear, location, kNoPerspective) && !has(linear, location, kPerVertex),
+          "an all-linear shader changed its interpolation");
+  }
+  Check(!SpirvContainsCapability(linear, 5284u), "an all-linear shader required barycentrics");
+  auto perspective_info = ps_info;
+  perspective_info.ps_no_perspective = false;
+  const auto perspective = compile(mixed, perspective_info);
+  for (uint32_t location = 0; location < 4; location++) {
+    Check(is_perspective(perspective, location),
+          "a shader without a linear pair changed its interpolation");
+  }
+
+  // Parameters that share an export slot share one input variable, also in rectangle lists.
+  for (const auto mode :
+       {ShaderPixelParameterMode::FirstVertex, ShaderPixelParameterMode::Rectangle}) {
+    auto alias_info = ps_info;
+    alias_info.parameter_mode = mode;
+    alias_info.interpolator_settings[1] = alias_info.interpolator_settings[0];
+    const auto aliased = compile({{0, 0, 1}, {1, 1, 3}}, alias_info);
+    Check(has(aliased, 0, kPerVertex) && !has(aliased, 0, kNoPerspective) &&
+              SpirvHasDecorationValue(aliased, 11u, kSmoothBarycentric) &&
+              SpirvHasDecorationValue(aliased, 11u, kLinearBarycentric),
+          "aliased parameters in different modes did not share per-vertex values");
+  }
+
+  // A flat parameter has no mode.
+  auto flat_info = ps_info;
+  flat_info.interpolator_settings[0] |= 0x400u;
+  const auto flat = compile({{0, 0, 1}, {0, 1, 3}}, flat_info);
+  Check(has(flat, 0, kFlat) && !has(flat, 0, kPerVertex),
+        "a flat parameter read through both I/J pairs did not stay flat");
+
+  // v_interp_p2_f16 v10, v1, attr0.x and v11, v3, attr0.y.
+  const uint32_t half_shader[] = {
+      EncodeVop3Word0(0x35a, 10), EncodeVop3Word1(0x000, 256 + 1, 256 + 10),
+      EncodeVop3Word0(0x35a, 11), EncodeVop3Word1(0x040, 256 + 3, 256 + 11),
+      EncodeExp0(0x00, 0x3),      EncodeExp1(10, 11, 10, 11),
+      0xbf810000u,
+  };
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &ps_info;
+  const auto half = RecompileForTest(half_shader, options);
+  Check(SpirvHasDecorationValue(half.spirv, 11u, kSmoothBarycentric) &&
+            SpirvHasDecorationValue(half.spirv, 11u, kLinearBarycentric),
+        "f16 interpolation ignored its I/J pair");
+  CheckSpirvBinaryValidates(half.spirv);
+}
+
 void TestCustomVintrpMovTranslation() {
   const uint32_t shader[] = {
       EncodeVintrp(2, 12, 0, 3, 2),      EncodeVintrp(2, 13, 0, 3, 0),
@@ -3843,7 +3960,8 @@ void TestCustomVintrpMovTranslation() {
   options.input_info.pixel = &mixed_ps_info;
   auto mixed_result = RecompileForTest(mixed_shader, options);
   Check(SpirvHasDecorationValue(mixed_result.spirv, 11u, 5286u) &&
-            SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 3u,
+            (SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 3u ||
+             SpirvExtInstCount(mixed_result.spirv, 50u) == 2u), // Or Fma from P0.
         "mixed ordinary/P0 input was not interpolated from per-vertex values");
   CheckSpirvBinaryValidates(mixed_result.spirv);
 
@@ -3885,7 +4003,8 @@ void TestVop3F16InterpolationTranslation() {
         "f16 interpolation input was not per-vertex");
   Check(SpirvExtInstCount(result.spirv, 62u) == 6u,
         "f16 interpolation did not unpack each of the three vertices per read");
-  Check(SpirvInstructionOpcodeCount(result.spirv, 133u) == 6u,
+  Check(SpirvInstructionOpcodeCount(result.spirv, 133u) == 6u ||
+            SpirvExtInstCount(result.spirv, 50u) == 4u, // Or two Fma from P0 per read.
         "f16 interpolation did not blend three barycentric weights per read");
   CheckSpirvBinaryValidates(result.spirv);
 
@@ -13686,6 +13805,7 @@ int main() {
   TestNewShaderRecompilerSpirvSizeBaselines();
   TestDemandDrivenSpirvDeclarations();
   TestNewShaderRecompilerSMovB32();
+  TestDppFetchInactiveVacatedSource();
   TestShaderStageBarriers();
   TestVertexBufferGrouping();
   TestShaderProgramHash();
@@ -13863,6 +13983,7 @@ int main() {
   TestDirectTranslationResetsAnalysisState();
   TestNewShaderRecompilerNativeBindingPlan();
   TestNewShaderRecompilerStageInputInfo();
+  TestMixedInterpolationModes();
   TestCustomVintrpMovTranslation();
   TestVop3F16InterpolationTranslation();
   TestPerspectiveCentroidInputs();

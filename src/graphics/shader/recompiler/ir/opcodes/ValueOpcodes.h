@@ -60,6 +60,11 @@ struct FPCompareFlags {
 	bool flush_input_denorms = false;
 };
 
+// GetAttribute and GetAttributeF16 blend with the screen-linear barycentrics when set.
+struct AttributeFlags {
+	bool linear = false;
+};
+
 struct MemoryFlags {
 	uint32_t index = 0;
 	uint32_t pc    = 0;

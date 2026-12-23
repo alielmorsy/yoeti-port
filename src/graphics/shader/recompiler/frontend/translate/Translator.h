@@ -32,9 +32,10 @@ inline constexpr LaneSpills NoLaneSpills {};
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           const LaneSpills& lane_spills, uint8_t float_mode)
+	           const LaneSpills& lane_spills, uint8_t float_mode,
+	           const ShaderPixelInputInfo* pixel = nullptr)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      float_mode(float_mode) {}
+	      float_mode(float_mode), pixel(pixel) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
@@ -262,6 +263,7 @@ private:
 	void V_READLANE_B32(const Decoder::Instruction& inst);
 	void V_WRITELANE_B32(const Decoder::Instruction& inst);
 	void V_PERMLANE16_B32(const Decoder::Instruction& inst, bool x16);
+	IR::AttributeFlags InterpolationMode(const Decoder::Instruction& inst);
 	void V_INTERP_P2_F32(const Decoder::Instruction& inst);
 	void V_INTERP_P2_F16(const Decoder::Instruction& inst);
 	void V_INTERP_MOV_F32(const Decoder::Instruction& inst);
@@ -281,6 +283,7 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	const ShaderPixelInputInfo* pixel;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

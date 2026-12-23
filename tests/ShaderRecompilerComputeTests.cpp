@@ -33283,7 +33283,7 @@ TestCase VectorDppBankMaskPreservesDestination() {
   return test;
 }
 
-TestCase VectorDppInactiveSource(bool row_shift, bool bound_ctrl, u32 wave_size) {
+TestCase VectorDppInactiveSource(bool row_shift, bool bound_ctrl, bool fi, u32 wave_size) {
   using O = ShaderOpcode;
   constexpr u32 sentinel = 0xaaaaaaaau;
   // Each half mixes active, EXEC-disabled and (for row_shr:1) vacated sources.
@@ -33296,26 +33296,34 @@ TestCase VectorDppInactiveSource(bool row_shift, bool bound_ctrl, u32 wave_size)
   AppendVMovLiteral(&code, 2, sentinel);
   AppendSMovLiteral(&code, 126, masks[0]);
   if (wave_size == 64) AppendSMovLiteral(&code, 127, masks[1]);
-  // v_add_nc_u32_dpp v2, v1, v7 with row_shr:1 or quad_perm:[3,2,1,0]; bit 19 is BOUND_CTRL.
+  // v_add_nc_u32_dpp v2, v1, v7 with row_shr:1 or quad_perm:[3,2,1,0]; bit 18 is FI, bit 19 BOUND_CTRL.
   code.push_back(EncodeVop2(0x25, 2, 250, 7));
   code.push_back(EncodeVop2Dpp(1, row_shift ? 0x111u : 0x01bu) |
-                 (bound_ctrl ? 1u << 19 : 0u));
+                 (fi ? 1u << 18 : 0u) | (bound_ctrl ? 1u << 19 : 0u));
   AppendSMovLiteral(&code, 126, 0xffffffffu);
   if (wave_size == 64) AppendSMovLiteral(&code, 127, 0xffffffffu);
   AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 0);
   AppendEnd(&code);
 
   TestCase test;
-  const char *names[2][2][2] = {
-      {{"VectorDppQuadPermInactiveSourceKeepsWave32",
-        "VectorDppQuadPermInactiveSourceKeepsWave64"},
-       {"VectorDppQuadPermInactiveSourceZeroWave32",
-        "VectorDppQuadPermInactiveSourceZeroWave64"}},
-      {{"VectorDppRowShrInactiveSourceKeepsWave32",
-        "VectorDppRowShrInactiveSourceKeepsWave64"},
-       {"VectorDppRowShrInactiveSourceZeroWave32",
-        "VectorDppRowShrInactiveSourceZeroWave64"}}};
-  test.name = names[row_shift][bound_ctrl][wave_size == 64];
+  const char *names[2][2][2][2] = {
+      {{{"VectorDppQuadPermInactiveSourceKeepsWave32",
+         "VectorDppQuadPermInactiveSourceKeepsWave64"},
+        {"VectorDppQuadPermFetchInactiveKeepsWave32",
+         "VectorDppQuadPermFetchInactiveKeepsWave64"}},
+       {{"VectorDppQuadPermInactiveSourceZeroWave32",
+         "VectorDppQuadPermInactiveSourceZeroWave64"},
+        {"VectorDppQuadPermFetchInactiveZeroWave32",
+         "VectorDppQuadPermFetchInactiveZeroWave64"}}},
+      {{{"VectorDppRowShrInactiveSourceKeepsWave32",
+         "VectorDppRowShrInactiveSourceKeepsWave64"},
+        {"VectorDppRowShrFetchInactiveKeepsWave32",
+         "VectorDppRowShrFetchInactiveKeepsWave64"}},
+       {{"VectorDppRowShrInactiveSourceZeroWave32",
+         "VectorDppRowShrInactiveSourceZeroWave64"},
+        {"VectorDppRowShrFetchInactiveZeroWave32",
+         "VectorDppRowShrFetchInactiveZeroWave64"}}}};
+  test.name = names[row_shift][bound_ctrl][fi][wave_size == 64];
   test.code = std::move(code);
   test.expected.resize(wave_size, sentinel);
   for (u32 lane = 0; lane < wave_size; ++lane) {
@@ -33323,7 +33331,7 @@ TestCase VectorDppInactiveSource(bool row_shift, bool bound_ctrl, u32 wave_size)
     if ((mask & (1u << (lane % 32u))) == 0) continue;
     const bool vacated = row_shift && lane % 16u == 0;
     const u32 source = row_shift ? lane - 1u : (lane & ~3u) | (3u - (lane & 3u));
-    if (!vacated && (mask & (1u << (source % 32u))) != 0) {
+    if (!vacated && (fi || (mask & (1u << (source % 32u))) != 0)) {
       test.expected[lane] = 1100u + source + lane;
     } else if (bound_ctrl) {
       test.expected[lane] = 1000u + lane;
@@ -51433,8 +51441,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorDppBankMaskPreservesDestination);
   for (const bool row_shift : {false, true})
     for (const bool bound_ctrl : {false, true})
-      for (const u32 wave_size : {32u, 64u})
-        cases.push_back(VectorDppInactiveSource(row_shift, bound_ctrl, wave_size));
+      for (const bool fi : {false, true})
+        for (const u32 wave_size : {32u, 64u})
+          cases.push_back(VectorDppInactiveSource(row_shift, bound_ctrl, fi, wave_size));
   AddCase(Vop3FmacF32NegatedSourceAccumulates);
   AddCase(VectorMadF32RoundsProduct);
   AddCase(VectorMadF32FlushesDenorms);
@@ -59333,8 +59342,9 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorDppBankMaskPreservesDestination());
     for (const bool row_shift : {false, true})
       for (const bool bound_ctrl : {false, true})
-        for (const u32 wave_size : {32u, 64u})
-          RunCase(&vulkan, VectorDppInactiveSource(row_shift, bound_ctrl, wave_size));
+        for (const bool fi : {false, true})
+          for (const u32 wave_size : {32u, 64u})
+            RunCase(&vulkan, VectorDppInactiveSource(row_shift, bound_ctrl, fi, wave_size));
     for (const u32 op_sel : {0u, 1u, 2u})
       for (const u32 wave_size : {32u, 64u})
         RunCase(&vulkan, VectorPermlane16InactiveSource(op_sel, wave_size));
