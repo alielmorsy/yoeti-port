@@ -1171,6 +1171,16 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				return;
 			}
 		}
+		// A compressed video-out present draws its final pixels from the native GPU render target
+		// (FindImage enforces native_current for it). Never let a guest-DCC fast-clear decoded from
+		// backing overwrite that image: a title can register display DCC metadata at an address the
+		// GPU never writes (e.g. GoY: render DCC at 0x..7140000 vs registered display DCC at
+		// 0x..7168000), whose zero bytes decode as a uniform 0x00 "clear to black" and would blank
+		// the composited frame every flip. The GPU-conditional path above still reflects a legitimate
+		// GPU-modified DCC clear. Skip the fallback readback too so VideoOut doesn't stall on it.
+		if (desc.type == BindingType::VideoOut) {
+			return;
+		}
 		// Finish native metadata writes before reading backing bytes. This can submit the
 		// scheduler, so discovery runs before final draw uploads and never holds the texture
 		// lock across it.
@@ -1180,13 +1190,6 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackMetadata);
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
-	// A compressed video-out present draws its final pixels from the native GPU render target
-	// (FindImage enforces native_current for it). Never let a guest-DCC fast-clear decoded from
-	// backing overwrite that image: a title can register display DCC metadata at an address the
-	// GPU never writes (e.g. GoY: render DCC at 0x..7140000 vs registered display DCC at
-	// 0x..7168000), whose zero bytes decode as a uniform 0x00 "clear to black" and would blank
-	// the composited frame every flip. The GPU-conditional path above still reflects a legitimate
-	// GPU-modified DCC clear.
 	if (desc.type == BindingType::VideoOut) {
 		return;
 	}

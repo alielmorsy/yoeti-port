@@ -367,7 +367,7 @@ uint32_t FoldUnnormalizedOffset(ValueEmitContext& ctx, uint32_t coord, IR::Value
 	const auto& info    = ImageDimensionInfoFor(dimension);
 	// 1D images are host 2D images one texel high, so the coordinate carries an extra row component.
 	const auto  count   = info.coordinate_components + (info.one_dimensional ? 1u : 0u);
-	uint32_t    values[3] {ZeroF32(state), ZeroF32(state), ZeroF32(state)};
+	uint32_t    values[4] {ZeroF32(state), ZeroF32(state), ZeroF32(state), ZeroF32(state)};
 	for (uint32_t axis = 0; axis < info.spatial_components; axis++) {
 		const auto slot = info.one_dimensional && axis != 0u ? axis + 1u : axis;
 		if (offset_value.IsImmediate()) {
