@@ -251,6 +251,43 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	done.acquire();
 }
 
+void GuestGpu::RunReadback(ReadbackRequest& request, bool inside_packet) {
+	if (!request.done && request.run(inside_packet)) {
+		request.done = true;
+		request.finished.release();
+	}
+}
+
+void GuestGpu::SendReadbackSync(std::function<bool(bool)>&& request) {
+	if (IsGpuThread()) {
+		(void)request(false);
+		return;
+	}
+	const auto shared = std::make_shared<ReadbackRequest>();
+	shared->run       = std::move(request);
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_readbacks.push_back(shared);
+	}
+	SendCommand([this, shared] {
+		RunReadback(*shared, false);
+		Common::LockGuard lock(m_queue_mutex);
+		std::erase(m_readbacks, shared);
+	});
+	shared->finished.acquire();
+}
+
+void GuestGpu::ProcessReadbacks() {
+	std::vector<std::shared_ptr<ReadbackRequest>> requests;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		requests = m_readbacks;
+	}
+	for (const auto& request: requests) {
+		RunReadback(*request, true);
+	}
+}
+
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	if (commands.empty()) {
 		return;
@@ -416,7 +453,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	// Only the label's own bytes can make this wait: other bytes on its page may stay on the GPU.
+	T value {};
+	LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(addr), &value, sizeof(value));
+	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		SuspendPm4();
 	}
 }
@@ -743,9 +783,13 @@ void GuestGpu::ThreadRun(void* data) {
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
+	m_renderer.GetBufferCache().PublishHotCopies();
 
 	cp.BufferInit();
 	cp.ClearNeedsFlush();
+	// The guest stored before it submitted.
+	m_renderer.GetBufferCache().EndDrawWindow();
+	m_renderer.GetBufferCache().ApplyHostStores();
 	bool complete = true;
 
 	switch (submission.type) {
@@ -829,9 +873,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (m_renderer.GetBufferCache().StampGpuWrites()) {
 			GetScheduler().SubmitRecorded();
 		}
+		m_renderer.GetBufferCache().CopyHotPages();
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
+		m_renderer.GetBufferCache().ApplyHostStores();
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();

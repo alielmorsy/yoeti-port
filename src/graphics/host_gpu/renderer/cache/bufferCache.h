@@ -5,9 +5,11 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/hostStores.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
@@ -57,6 +59,17 @@ public:
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
+	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
+	// the work that writes them is submitted, and publishes the finished ones.
+	void                   CopyHotPages() {
+		if (m_hot_pages.AnyWritten() && m_hot_tick != CurrentTick()) {
+			StartHotCopies();
+		}
+		if (!m_hot_transfers.empty() && ++m_hot_polls % 64 == 0) {
+			PublishHotCopies();
+		}
+	}
+	void                   PublishHotCopies();
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
@@ -109,6 +122,19 @@ public:
 	// Between guest GPU packets: every write noted so far is recorded by the current tick.
 	// Returns whether one of them writes memory that made the GPU thread wait before.
 	bool               StampGpuWrites() { return !m_unstamped_writes.Empty() && LogGpuWrites(); }
+	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
+	// them. False, with nothing stored, if older bytes could still land on top of them.
+	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
+	// Between guest GPU packets: gives the cached buffers the bytes stored since the last call.
+	// Within one draw window the guest cannot tell which draws its stores precede.
+	void               ApplyHostStores() {
+		if (m_host_stores.Pending() && m_stores_window != m_draw_window) {
+			m_stores_window = m_draw_window;
+			CopyHostStores();
+		}
+	}
+	// Forgets stores to memory that is going away.
+	void               DropHostStores(uint64_t vaddr, uint64_t size) { m_host_stores.Drop(vaddr, size); }
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -156,6 +182,8 @@ private:
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
 	void TouchBuffer(const Buffer& buffer);
+	[[nodiscard]] uint64_t CurrentTick() const;
+	void                   StartHotCopies();
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
@@ -192,29 +220,39 @@ private:
 		std::unique_ptr<Buffer>     staging;
 		vk::CommandBuffer           command = nullptr;
 		vk::Fence                   fence   = nullptr;
-		bool                        busy    = false;
+		bool                        busy    = false; // Until its bytes are published.
+		uint32_t                    waiters = 0; // Threads that still use the fence.
 		uint64_t                    start   = 0; // The window it reads.
 		uint64_t                    size    = 0;
 		uint64_t                    first   = 0; // Guest address of staging's first byte.
 		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
+		uint64_t                    tick    = 0; // The writes it waits for.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
 	struct GuestWait {
 		uint64_t       tick     = 0;
 		GuestTransfer* transfer = nullptr;
+		bool           unwritten = false; // The transfer itself waits for the GPU's writes.
 	};
+	// Whether ReadMemoryOnGpuThread can run for a waiting thread in the middle of a packet.
+	[[nodiscard]] bool CanReadInsidePacket(uint64_t vaddr, uint64_t size);
+	// A transfer in progress that will publish the page, or null.
+	[[nodiscard]] GuestTransfer* FindGuestTransfer(uint64_t page);
 	// GPU thread part of ReadMemory; returns true once done. With `wait`, sets it and returns
 	// false instead of blocking.
 	[[nodiscard]] bool ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_write,
 	                                         GuestWait* wait);
 	[[nodiscard]] GuestTransfer* SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
 	                                                 uint64_t size, uint64_t write_tick);
-	// Publishes a finished transfer unless its bytes changed owner or were rewritten meanwhile.
+	// Publishes the pages of a finished transfer that the GPU did not write meanwhile.
 	void FinishGuestTransfer(GuestTransfer& transfer);
 	// Buffers must outlive the transfers reading them.
 	void WaitGuestTransfers();
 	void SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick);
+	void                   CopyHostStores();
+	// Stores downloaded bytes in guest memory, except those a host thread stored since.
+	void                   PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size);
 	void                   BackBdaPageTable(uint64_t offset, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
@@ -229,11 +267,18 @@ private:
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
 	RangeSet                                          m_unstamped_writes;
+	HostStores                                        m_host_stores;
+	uint64_t                                          m_stores_window = UINT64_MAX; // Last copied in.
+	RangeSet                                          m_stored_pages; // Diagnostics, since the last GC.
 	std::deque<WriteBatch>                            m_write_log; // Ascending ticks.
 	vk::CommandPool                                   m_transfer_pool    = nullptr;
 	vk::CommandBuffer                                 m_transfer_command = nullptr;
 	vk::Fence                                         m_transfer_fence   = nullptr;
 	std::array<GuestTransfer, 32>                     m_guest_transfers;
+	HotPages                                          m_hot_pages;
+	std::deque<GuestTransfer*>                        m_hot_transfers; // In submission order.
+	uint64_t                                          m_hot_tick  = 0; // Of the last start.
+	uint32_t                                          m_hot_polls = 0;
 	// Pages whose unfinished writes made the GPU thread wait.
 	RangeSet                                          m_awaited_pages;
 	uint64_t                                          m_upload_position = 0; // At the last GC.

@@ -665,6 +665,15 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			                                             static_cast<uint32_t>(value));
 			return true;
 		}
+		if (access == GpuAccess::Write &&
+		    Libs::LibKernel::Memory::CanStoreInPlace(info->exception_address,
+		                                             info->access_violation_vaddr) &&
+		    Loader::X64InstructionEmulator::TryEmulateStore(info->native_context,
+		                                                    info->access_violation_vaddr,
+		                                                    Libs::LibKernel::Memory::StoreInPlace)) {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			return true;
+		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;

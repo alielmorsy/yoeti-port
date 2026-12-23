@@ -7914,6 +7914,35 @@ public:
       return value;
     };
 
+    // A guest read of finished bytes goes through while the GPU thread waits inside a packet.
+    auto &inside = PerfDiag::GetStats().readbacks_inside;
+    const auto inside_before = inside.load();
+    for (u32 round = 0; round < 50 && inside.load() == inside_before; ++round) {
+      on_gpu([&] {
+        write(0x50000, 500 + round);
+        cache.StampGpuWrites();
+        scheduler.Finish();
+      });
+      std::atomic<bool> waiting{false};
+      std::jthread guest([&] {
+        while (!waiting.load()) std::this_thread::yield();
+        const auto value = *reinterpret_cast<const volatile u32 *>(base + 0x50000);
+        Require(name, "read inside a packet", value == 500 + round, "a guest read was stale");
+      });
+      on_gpu([&] {
+        auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
+        for (u32 fill = 0; fill < 2000; ++fill) buffer.Fill(buffer.Offset(base + 0x80000), 0x80000, fill);
+        write(0x60000, 600 + round);
+        cache.StampGpuWrites();
+        scheduler.Flush();
+        waiting = true;
+        cache.ReadMemory(base + 0x60000, 4);
+        Require(name, "packet read", read(0x60000) == 600 + round, "the GPU thread's read was stale");
+      });
+    }
+    Require(name, "served inside a packet", inside.load() != inside_before,
+            "guest reads waited for the GPU thread's own readback");
+
     // Finished on the GPU, read from the GPU thread while newer commands are recorded.
     on_gpu([&] {
       (void)cache.FindBuffer(base, size);
@@ -7952,6 +7981,57 @@ public:
       Require(name, "submitted write", read(0x9000) == 163, "a submitted write was stale");
     });
 
+    // A page read every frame is copied ahead: from the third frame on it is open before the read.
+    for (u32 frame = 0; frame < 6; ++frame) {
+      on_gpu([&] {
+        write(0x70000, 700 + frame);
+        cache.StampGpuWrites();
+        scheduler.Flush();
+        cache.CopyHotPages();
+        scheduler.Finish();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (frame >= 2 && cache.IsRegionGpuModified(base + 0x70000, 4) &&
+               std::chrono::steady_clock::now() < deadline) {
+          cache.PublishHotCopies();
+        }
+      });
+      Require(name, "copied ahead", cache.IsRegionGpuModified(base + 0x70000, 4) == (frame < 2),
+              "a page read every frame was not copied before the read");
+      Require(name, "copied value",
+              *reinterpret_cast<const volatile u32 *>(base + 0x70000) == 700 + frame,
+              "a copy made ahead was stale");
+      on_gpu([&] { cache.RunGarbageCollector(); });
+    }
+    {
+      // Copies made ahead race with reads and with newer writes.
+      std::atomic<bool> done{false}, back{false};
+      std::array<std::jthread, 2> readers;
+      for (auto &reader : readers) {
+        reader = std::jthread([&] {
+          for (u32 last = 0; !done.load();) {
+            const auto value = *reinterpret_cast<const volatile u32 *>(base + 0x70000);
+            if (value < last) back = true;
+            last = value;
+          }
+        });
+      }
+      for (u32 value = 1000; value < 1600; ++value) {
+        on_gpu([&] {
+          write(0x70000, value);
+          cache.StampGpuWrites();
+          if (value % 3 == 0) scheduler.Flush();
+          cache.CopyHotPages();
+          cache.PublishHotCopies();
+          if (value % 20 == 0) cache.RunGarbageCollector();
+        });
+      }
+      done = true;
+      for (auto &reader : readers) reader.join();
+      Require(name, "copies made ahead", !back.load() &&
+                  *reinterpret_cast<const volatile u32 *>(base + 0x70000) == 1599,
+              "a copy made ahead replaced newer bytes");
+    }
+
     // Another thread, through the fault route, for submitted and recorded writes.
     for (u32 round = 0; round < 32; ++round) {
       on_gpu([&] {
@@ -7961,17 +8041,53 @@ public:
       const auto value = *reinterpret_cast<const volatile u32 *>(base + 0x20000);
       Require(name, "guest read fault", value == 1000 + round, "a guest read fault was stale");
     }
-    // A guest write keeps the GPU's other bytes on its page.
+    // A guest store goes ahead beside the GPU's bytes, which stay on the GPU.
     on_gpu([&] { write(0x30000, 7); });
+    const auto before_store = scheduler.CurrentTick();
     *reinterpret_cast<volatile u32 *>(base + 0x30004) = 8;
-    Require(name, "guest write fault",
-            read(0x30000) == 7 && read(0x30004) == 8 &&
+    Require(name, "store in place",
+            read(0x30004) == 8 && scheduler.CurrentTick() == before_store &&
+                cache.IsRegionGpuModified(base + 0x30000, 8),
+            "a guest store waited for the GPU-written bytes on its page");
+    // The bytes the cached buffer holds: claimed as GPU-written, they are what a readback returns.
+    const auto gpu_copy = [&](uint64_t offset) {
+      on_gpu([&] {
+        cache.EndDrawWindow();
+        cache.ApplyHostStores();
+        (void)cache.ObtainBuffer(base + offset, 4, true);
+        cache.StampGpuWrites();
+      });
+      const u32 poison = 0xdeadbeef;
+      LibKernel::Memory::WriteBacking(base + offset, &poison, sizeof(poison));
+      return *reinterpret_cast<const volatile u32 *>(base + offset);
+    };
+    Require(name, "store on the GPU", gpu_copy(0x30004) == 8,
+            "the cached buffer missed a guest store");
+    Require(name, "bytes beside a store",
+            *reinterpret_cast<const volatile u32 *>(base + 0x30000) == 7 && read(0x30004) == 8 &&
                 !cache.IsRegionGpuModified(base + 0x30000, 8),
-            "a guest write fault lost GPU or CPU bytes");
+            "a readback lost GPU or CPU bytes");
+    // A store over the page's only GPU-written bytes replaces them and opens the page.
+    on_gpu([&] { write(0x38000, 9); });
+    *reinterpret_cast<volatile u32 *>(base + 0x38000) = 10;
+    on_gpu([&] {
+      cache.EndDrawWindow();
+      cache.ApplyHostStores();
+    });
+    Require(name, "store over GPU bytes",
+            !cache.IsRegionGpuModified(base + 0x38000, 4) && gpu_copy(0x38000) == 10,
+            "older GPU-written bytes won over a guest store");
+    // An instruction that also reads the bytes waits for them.
+    on_gpu([&] { write(0x3c000, 20); });
+    reinterpret_cast<std::atomic<u32> *>(base + 0x3c000)->fetch_add(1);
+    Require(name, "atomic on GPU bytes", read(0x3c000) == 21 &&
+                !cache.IsRegionGpuModified(base + 0x3c000, 4),
+            "an atomic used stale bytes");
 
     // Guest threads read and write one page while the GPU keeps rewriting other bytes of it.
     std::atomic<bool> stop{false};
     std::array<std::atomic<u32>, 2> bad{};
+    std::array<std::atomic<u32>, 2> last_store{};
     std::vector<std::jthread> guests;
     for (u32 thread = 0; thread < 2; ++thread) {
       guests.emplace_back([&, thread] {
@@ -7980,6 +8096,7 @@ public:
         u32 last = 0;
         for (u32 count = 1; !stop.load(); ++count) {
           *own_word = count;
+          last_store[thread] = count;
           const auto value = *gpu_word;
           if (value < last || *own_word != count) bad[thread]++;
           last = value;
@@ -7989,9 +8106,12 @@ public:
     u32 submitted = 0;
     for (u32 value = 1; value <= 600; ++value) {
       on_gpu([&] {
+        cache.EndDrawWindow();
+        cache.ApplyHostStores();
         write(0x40000, value);
         if (value % 3 == 0) scheduler.Flush();
         if (value % 7 == 0) (void)cache.ObtainBuffer(base + 0x40000, 0x1000, false);
+        write(0x41000, value); // In the window of every copy, but not on its page.
       });
       submitted = value;
     }
@@ -8001,6 +8121,12 @@ public:
             bad[0] == 0 && bad[1] == 0 &&
                 *reinterpret_cast<const volatile u32 *>(base + 0x40000) == submitted,
             "a guest thread lost its own write or saw the GPU's bytes go back");
+    for (u32 thread = 0; thread < 2; ++thread) {
+      on_gpu([&] { write(0x40000, submitted); });
+      Require(name, "guest stores on the GPU",
+              gpu_copy(0x40100 + thread * 0x100) == last_store[thread],
+              "the cached buffer missed a guest's last store");
+    }
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.UnmapMemory(base, size);
     context.ShutdownGpu();

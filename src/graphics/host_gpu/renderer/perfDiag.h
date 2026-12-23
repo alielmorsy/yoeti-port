@@ -37,6 +37,7 @@ enum class WaitReason : uint8_t {
 	GuestOffGpuThread,
 	GuestCopyOffGpuThread,
 	CommandProcessorRead,
+	HotPageCopy,
 	Count
 };
 
@@ -61,6 +62,7 @@ inline constexpr const char* WaitReasonName(WaitReason r) noexcept {
 		case WaitReason::GuestOffGpuThread: return "GuestOffGpuThread";
 		case WaitReason::GuestCopyOffGpuThread: return "GuestCopyOffGpu";
 		case WaitReason::CommandProcessorRead: return "CommandProcRead";
+		case WaitReason::HotPageCopy: return "HotPageCopy";
 		case WaitReason::Count: break;
 	}
 	return "?";
@@ -72,7 +74,7 @@ inline constexpr size_t kReasonCount = static_cast<size_t>(WaitReason::Count);
 enum class ReadbackPath : uint8_t {
 	TransferReady,   // The writes had finished: a copy-queue copy only.
 	TransferPending, // The GPU thread waited for the submission that wrote them.
-	Deferred,        // Another thread waited for that submission; counted again once it lands.
+	Deferred,        // Another thread waited for that submission and its copy.
 	GuestTransfer,   // Another thread waited for the copy of finished writes.
 	Drain,           // Written by commands still being recorded: submit and wait for all of it.
 	Count
@@ -88,15 +90,27 @@ struct Stats {
 	std::array<std::atomic<uint64_t>, kReasonCount> dl_bytes {};
 	std::atomic<uint64_t>                           ordered_append_dispatches {0};
 	std::atomic<uint64_t>                           ordered_append_groups {0};
+	// Write faults on pages with GPU-written bytes, by what became of them.
+	std::atomic<uint64_t>                           host_store_faults {0};
+	std::atomic<uint64_t>                           host_stores {0};       // Stored in place.
+	std::atomic<uint64_t>                           host_store_bulk {0};   // Too many in a row.
+	std::atomic<uint64_t>                           host_store_copies {0}; // Into cached buffers.
+	std::atomic<uint64_t>                           host_store_reads {0};  // Later reads that wait.
 	std::atomic<uint64_t>                           texture_upload_bytes {0};
 	std::atomic<uint64_t>                           gc_calls {0};
 	std::atomic<uint64_t>                           idle_submits {0};
+	std::atomic<uint64_t>                           readbacks_inside {0}; // Served within a packet.
+	std::atomic<uint64_t>                           readbacks_joined {0}; // Shared a copy.
+	std::atomic<uint64_t>                           readbacks_recorded {0}; // Of unsubmitted writes.
+	std::atomic<uint64_t>                           readbacks_beside {0}; // Of other bytes' pages.
 	std::atomic<uint64_t>                           hot_submits {0};
 	std::atomic<uint64_t>                           gpu_srt_words {0}; // Copied on the GPU.
 	std::atomic<uint64_t>                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
 	std::atomic<uint64_t>                           srt_load_exceptions {0};
 	std::atomic<uint64_t>                           gpu_draw_counts {0};
 	std::atomic<uint64_t>                           gpu_instance_counts {0};
+	std::atomic<uint64_t>                           hot_copies {0}; // Copied before a read.
+	std::atomic<uint64_t>                           hot_pages {0};
 	std::atomic<uint64_t>                           compute_barriers {0};
 	std::atomic<uint64_t>                           compute_overlaps {0};
 	std::atomic<uint64_t>                           upload_frame_peak {0};
@@ -234,6 +248,18 @@ inline void RecordReadback(ReadbackPath path) noexcept {
 inline std::map<std::pair<uint64_t, WaitReason>, uint32_t>& ReadbackSites() {
 	static std::map<std::pair<uint64_t, WaitReason>, uint32_t> sites;
 	return sites;
+}
+
+// Ranges stored in place by 64 KiB guest block since the last print: next to GPU-written bytes, and
+// over some. GPU-written means bound to a shader for writing. GPU thread only.
+inline std::map<uint64_t, std::pair<uint32_t, uint32_t>>& HostStoreSites() {
+	static std::map<uint64_t, std::pair<uint32_t, uint32_t>> sites;
+	return sites;
+}
+
+inline void RecordHostStore(uint64_t vaddr, bool over_gpu_bytes) {
+	auto& [beside, over] = HostStoreSites()[vaddr >> 16u];
+	++(over_gpu_bytes ? over : beside);
 }
 
 inline void RecordReadbackSite(uint64_t vaddr) {
@@ -403,6 +429,32 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             path(ReadbackPath::Drain),
 	             s.idle_submits.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds);
+	{
+		const auto faults = s.host_store_faults.exchange(0, std::memory_order_relaxed);
+		const auto stored = s.host_stores.exchange(0, std::memory_order_relaxed);
+		const auto bulk   = s.host_store_bulk.exchange(0, std::memory_order_relaxed);
+		std::fprintf(out,
+		             "  STORES_IN_PLACE: %.1f/s of %.1f/s write faults on GPU data (bulk %.1f/s, other "
+		             "%.1f/s) | buffer copies %.1f/s | same page read back later %.1f/s\n",
+		             stored / seconds, faults / seconds, bulk / seconds,
+		             static_cast<double>(faults - std::min(faults, stored + bulk)) / seconds,
+		             s.host_store_copies.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.host_store_reads.exchange(0, std::memory_order_relaxed) / seconds);
+		std::vector<std::pair<uint32_t, uint64_t>> top;
+		for (const auto& [block, count]: HostStoreSites()) {
+			top.emplace_back(count.first + count.second, block);
+		}
+		std::ranges::sort(top, std::greater {});
+		top.resize(std::min<size_t>(top.size(), 12));
+		std::fprintf(out, "    by 64K block (beside GPU-written bytes / over them):");
+		for (const auto& [count, block]: top) {
+			const auto& [beside, over] = HostStoreSites()[block];
+			std::fprintf(out, " 0x%llx %u/%u", static_cast<unsigned long long>(block << 16u), beside,
+			             over);
+		}
+		std::fprintf(out, "\n");
+		HostStoreSites().clear();
+	}
 	constexpr double MB = 1024.0 * 1024.0;
 	std::fprintf(out,
 	             "  GPU_SRT_WORDS: %.1f/s copied without a wait | peaks since start: upload %.1f "
@@ -417,6 +469,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out, "  SRT_LOADS of closed pages or null per frame: direct=%.1f exceptions=%.1f\n",
 	             static_cast<double>(calls - std::min(calls, exceptions)) / frames,
 	             static_cast<double>(exceptions) / frames);
+	std::fprintf(out,
+	             "  GUEST_READBACKS: of bytes only beside GPU-written ones %.1f/s, of writes not yet "
+	             "submitted %.1f/s, served inside a packet %.1f/s, joined another copy %.1f/s\n",
+	             s.readbacks_beside.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.readbacks_recorded.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.readbacks_inside.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.readbacks_joined.exchange(0, std::memory_order_relaxed) / seconds);
 	auto&                                                            history = GetWriteHistory();
 	std::vector<std::pair<uint32_t, decltype(history.reads)::const_iterator>> readers;
 	for (auto it = history.reads.cbegin(); it != history.reads.cend(); ++it) {
@@ -461,6 +520,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.gpu_instance_counts.exchange(0, std::memory_order_relaxed) / seconds);
+	std::fprintf(out, "  HOT_PAGES: %llu pages, %.1f copies/s ahead of reads\n",
+	             static_cast<unsigned long long>(s.hot_pages.load(std::memory_order_relaxed)),
+	             s.hot_copies.exchange(0, std::memory_order_relaxed) / seconds);
 	std::vector<std::pair<uint32_t, std::pair<uint64_t, WaitReason>>> top;
 	for (const auto& [site, count]: ReadbackSites()) {
 		top.emplace_back(count, site);

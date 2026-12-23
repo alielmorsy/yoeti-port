@@ -4,8 +4,10 @@
 #include "common/logging/log.h"
 
 #include <Zydis/Zydis.h>
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
 #include <xmmintrin.h>
@@ -417,19 +419,18 @@ struct Context {
 		return *registers[index];
 	}
 
-	void ClearUpperYmm(uint8_t index) const {
+	// The upper half of a YMM register, or null while the saved context lacks it: it is zero then.
+	[[nodiscard]] void* UpperYmm(uint8_t index) const {
 		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
-			return;
+			return nullptr;
 		}
 		DWORD64 features = 0;
 		if (!GetXStateFeaturesMask(native, &features) || (features & XSTATE_MASK_AVX) == 0) {
-			return; // An absent AVX component restores zeroes.
+			return nullptr; // An absent AVX component restores zeroes.
 		}
 		DWORD size = 0;
 		auto* ymm = static_cast<M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
-		if (ymm != nullptr && size >= (index + 1u) * sizeof(M128A)) {
-			ymm[index] = {};
-		}
+		return ymm != nullptr && size >= (index + 1u) * sizeof(M128A) ? &ymm[index] : nullptr;
 	}
 #elif defined(__APPLE__)
 	ucontext_t* native;
@@ -473,13 +474,12 @@ struct Context {
 	}
 	// The kernel hands AVX threads the longer context that carries YMM[255:128]; a plain SSE
 	// context has no such state to clear.
-	void ClearUpperYmm(uint8_t index) const {
+	[[nodiscard]] void* UpperYmm(uint8_t index) const {
 		if (index >= 16 || native->uc_mcsize < sizeof(_STRUCT_MCONTEXT_AVX64)) {
-			return;
+			return nullptr;
 		}
 		auto* avx = reinterpret_cast<_STRUCT_MCONTEXT_AVX64*>(native->uc_mcontext);
-		auto* ymmh = &avx->__fs.__fpu_ymmh0;
-		ymmh[index] = {};
+		return &avx->__fs.__fpu_ymmh0 + index;
 	}
 #else
 	ucontext_t* native;
@@ -504,7 +504,7 @@ struct Context {
 		return native->uc_mcontext.gregs[registers[index]];
 	}
 
-	void ClearUpperYmm(uint8_t index) const {
+	[[nodiscard]] void* UpperYmm(uint8_t index) const {
 		// Linux signal frames use the standard XSAVE layout. An absent AVX component
 		// already restores the architectural initial value (all zeroes).
 		auto*    state    = reinterpret_cast<uint8_t*>(native->uc_mcontext.fpregs);
@@ -513,18 +513,22 @@ struct Context {
 		uint64_t features = 0;
 		std::memcpy(&magic, state + 464, sizeof(magic));
 		if (magic != 0x46505853) {
-			return;
+			return nullptr;
 		}
 		std::memcpy(&size, state + 480, sizeof(size));
 		if (size < 832) {
-			return;
+			return nullptr;
 		}
 		std::memcpy(&features, state + 512, sizeof(features));
-		if ((features & 4) != 0) {
-			std::memset(state + 576 + index * 16, 0, 16);
-		}
+		return (features & 4) != 0 ? state + 576 + index * 16 : nullptr;
 	}
 #endif
+
+	void ClearUpperYmm(uint8_t index) const {
+		if (auto* upper = UpperYmm(index); upper != nullptr) {
+			std::memset(upper, 0, 16);
+		}
+	}
 
 	void LoadGprs(uint64_t (&gpr)[16]) const {
 		for (uint8_t i = 0; i < 16; ++i) {
@@ -827,6 +831,233 @@ static bool TryEmulateReciprocalSquareRoot(Context& context) {
 	LogFirstTrap(context, ZYDIS_MNEMONIC_VRSQRTPS);
 	context.Advance(prefix_size + 2);
 	return true;
+}
+
+namespace {
+
+// Whether the instruction stores its whole register operand; the high forms store bytes 8 to 15.
+bool IsVectorStore(ZydisMnemonic mnemonic, bool& high) {
+	high = false;
+	switch (mnemonic) {
+		case ZYDIS_MNEMONIC_MOVHPS:
+		case ZYDIS_MNEMONIC_MOVHPD:
+		case ZYDIS_MNEMONIC_VMOVHPS:
+		case ZYDIS_MNEMONIC_VMOVHPD: high = true; return true;
+		case ZYDIS_MNEMONIC_MOVUPS:
+		case ZYDIS_MNEMONIC_MOVAPS:
+		case ZYDIS_MNEMONIC_MOVUPD:
+		case ZYDIS_MNEMONIC_MOVAPD:
+		case ZYDIS_MNEMONIC_MOVDQU:
+		case ZYDIS_MNEMONIC_MOVDQA:
+		case ZYDIS_MNEMONIC_MOVNTPS:
+		case ZYDIS_MNEMONIC_MOVNTPD:
+		case ZYDIS_MNEMONIC_MOVNTDQ:
+		case ZYDIS_MNEMONIC_MOVSS:
+		case ZYDIS_MNEMONIC_MOVSD:
+		case ZYDIS_MNEMONIC_MOVQ:
+		case ZYDIS_MNEMONIC_MOVD:
+		case ZYDIS_MNEMONIC_MOVLPS:
+		case ZYDIS_MNEMONIC_MOVLPD:
+		case ZYDIS_MNEMONIC_VMOVUPS:
+		case ZYDIS_MNEMONIC_VMOVAPS:
+		case ZYDIS_MNEMONIC_VMOVUPD:
+		case ZYDIS_MNEMONIC_VMOVAPD:
+		case ZYDIS_MNEMONIC_VMOVDQU:
+		case ZYDIS_MNEMONIC_VMOVDQA:
+		case ZYDIS_MNEMONIC_VMOVNTPS:
+		case ZYDIS_MNEMONIC_VMOVNTPD:
+		case ZYDIS_MNEMONIC_VMOVNTDQ:
+		case ZYDIS_MNEMONIC_VMOVSS:
+		case ZYDIS_MNEMONIC_VMOVSD:
+		case ZYDIS_MNEMONIC_VMOVQ:
+		case ZYDIS_MNEMONIC_VMOVD:
+		case ZYDIS_MNEMONIC_VMOVLPS:
+		case ZYDIS_MNEMONIC_VMOVLPD: return true;
+		default: return false;
+	}
+}
+
+// Reads a register operand's low 32 bytes; false for register kinds stores do not use here.
+bool ReadRegister(const Context& context, ZydisRegister reg, uint8_t (&value)[32]) {
+	switch (ZydisRegisterGetClass(reg)) {
+		case ZYDIS_REGCLASS_GPR8:
+		case ZYDIS_REGCLASS_GPR16:
+		case ZYDIS_REGCLASS_GPR32:
+		case ZYDIS_REGCLASS_GPR64: {
+			// Byte register ids are not register numbers: SIL, for one, is 10.
+			const auto index = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg) -
+			                   ZYDIS_REGISTER_RAX;
+			auto whole = static_cast<uint64_t>(context.Gpr(static_cast<uint8_t>(index)));
+			if (reg >= ZYDIS_REGISTER_AH && reg <= ZYDIS_REGISTER_BH) {
+				whole >>= 8u;
+			}
+			std::memcpy(value, &whole, sizeof(whole));
+			return true;
+		}
+		case ZYDIS_REGCLASS_XMM:
+		case ZYDIS_REGCLASS_YMM: {
+			const auto  index = static_cast<uint8_t>(ZydisRegisterGetId(reg));
+			const auto* low   = index < 16 ? context.Xmm(index) : nullptr;
+			if (low == nullptr) {
+				return false;
+			}
+			std::memcpy(value, low, 16);
+			if (const auto* upper = context.UpperYmm(index); upper != nullptr) {
+				std::memcpy(value + 16, upper, 16);
+			}
+			return true;
+		}
+		default: return false;
+	}
+}
+
+// STOS and MOVS, with or without REP. The registers tell how far the instruction got, so it goes on
+// from the first element past the bytes stored here.
+bool TryEmulateStringStore(Context& context, const ZydisDecodedInstruction& instruction,
+                           uint32_t bytes, uint64_t fault_vaddr, StoreWriter write) {
+	constexpr uint64_t PageSize      = 4096;
+	constexpr uint64_t DirectionFlag = 1u << 10u;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const uint64_t flags = context.native->EFlags;
+#elif defined(__APPLE__)
+	const uint64_t flags = context.native->uc_mcontext->__ss.__rflags;
+#else
+	const auto flags = static_cast<uint64_t>(context.native->uc_mcontext.gregs[REG_EFL]);
+#endif
+	auto&      rax         = context.Gpr(0);
+	auto&      rcx         = context.Gpr(1);
+	auto&      rsi         = context.Gpr(6);
+	auto&      rdi         = context.Gpr(7);
+	const auto destination = static_cast<uint64_t>(rdi);
+	const bool repeat      = (instruction.attributes & ZYDIS_ATTRIB_HAS_REP) != 0;
+	const auto left        = repeat ? static_cast<uint64_t>(rcx) : 1u;
+	const bool copy        = instruction.mnemonic == ZYDIS_MNEMONIC_MOVSB ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_MOVSW ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_MOVSD ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_MOVSQ;
+	const bool fill        = instruction.mnemonic == ZYDIS_MNEMONIC_STOSB ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_STOSW ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_STOSD ||
+	                         instruction.mnemonic == ZYDIS_MNEMONIC_STOSQ;
+	if ((!copy && !fill) || instruction.address_width != 64 || (flags & DirectionFlag) != 0 ||
+	    (instruction.attributes & ZYDIS_ATTRIB_HAS_SEGMENT) != 0 || left == 0 ||
+	    std::ranges::any_of(instruction.raw.prefixes, [](const auto& p) { return p.value == 0xf2; }) ||
+	    fault_vaddr < destination || fault_vaddr - destination >= bytes) {
+		return false;
+	}
+	// At least one element, which can cross into the next page.
+	const auto page_left = PageSize - destination % PageSize;
+	const auto count     = std::min(left, std::max<uint64_t>(page_left / bytes, 1u));
+	const auto size      = count * bytes;
+	uint8_t    data[PageSize];
+	if (copy) {
+		const auto source = static_cast<uint64_t>(rsi);
+		if (source < destination + size && destination < source + size) {
+			return false; // Later elements would read earlier ones.
+		}
+		std::memcpy(data, reinterpret_cast<const void*>(source), size);
+	} else {
+		for (uint64_t at = 0; at < size; at += bytes) {
+			std::memcpy(data + at, &rax, bytes);
+		}
+	}
+	if (!write(destination, data, size)) {
+		return false;
+	}
+	rdi += size;
+	if (copy) {
+		rsi += size;
+	}
+	if (repeat) {
+		rcx -= count;
+	}
+	if (count == left) {
+		context.Advance(instruction.length);
+	}
+	return true;
+}
+
+bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
+                  const ZydisDecodedOperand* operands, uint64_t fault_vaddr, StoreWriter write,
+                  bool& decoded) {
+	const auto&    target = operands[0];
+	const uint32_t bytes  = target.size / 8u;
+	if (target.type != ZYDIS_OPERAND_TYPE_MEMORY || bytes == 0 || bytes > 32) {
+		return false;
+	}
+	if (instruction.meta.category == ZYDIS_CATEGORY_STRINGOP) {
+		decoded = true;
+		return TryEmulateStringStore(context, instruction, bytes, fault_vaddr, write);
+	}
+	if (target.mem.type != ZYDIS_MEMOP_TYPE_MEM || target.mem.segment == ZYDIS_REGISTER_FS ||
+	    target.mem.segment == ZYDIS_REGISTER_GS || instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+		return false;
+	}
+	const auto& source = operands[1];
+	uint8_t     value[32] {};
+	uint32_t    offset = 0;
+	bool        high   = false;
+	if (instruction.mnemonic == ZYDIS_MNEMONIC_MOV && source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+		std::memcpy(value, &source.imm.value.u, sizeof(source.imm.value.u)); // Sign-extended.
+	} else if (source.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+	           !ReadRegister(context, source.reg.value, value)) {
+		return false;
+	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_VEXTRACTF128 ||
+	           instruction.mnemonic == ZYDIS_MNEMONIC_VEXTRACTI128) {
+		offset = (operands[2].imm.value.u & 1u) != 0 ? 16u : 0u;
+	} else if (IsVectorStore(instruction.mnemonic, high)) {
+		offset = high ? 8u : 0u;
+	} else if (instruction.mnemonic != ZYDIS_MNEMONIC_MOV &&
+	           instruction.mnemonic != ZYDIS_MNEMONIC_MOVNTI) {
+		return false;
+	}
+
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16; ++i) {
+		const auto gpr                           = static_cast<uint64_t>(context.Gpr(i));
+		registers.values[ZYDIS_REGISTER_RAX + i] = gpr;
+		registers.values[ZYDIS_REGISTER_EAX + i] = static_cast<uint32_t>(gpr);
+	}
+	uint64_t address = 0;
+	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &target, context.Rip(), &registers,
+	                                             &address)) ||
+	    fault_vaddr < address || fault_vaddr - address >= bytes) {
+		return false;
+	}
+	decoded = true;
+	if (!write(address, value + offset, bytes)) {
+		return false;
+	}
+	context.Advance(instruction.length);
+	return true;
+}
+
+} // namespace
+
+// The approach and the list of moves follow TryEmulateStore by Jetsku, KytyPS5 25ff9635 (GPL-2.0),
+// from KytyPS5-GT7 21246d78a by usa-ratt.
+bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter write) {
+	Context                 context {static_cast<decltype(Context::native)>(native_context)};
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction, operands))) {
+		return false;
+	}
+	bool decoded = false;
+	if (EmulateStore(context, instruction, operands, fault_vaddr, write, decoded)) {
+		return true;
+	}
+	if (static std::atomic_bool logged[ZYDIS_MNEMONIC_MAX_VALUE + 1];
+	    !decoded && !logged[instruction.mnemonic].exchange(true, std::memory_order_relaxed)) {
+		std::fprintf(stderr, "[PERF_DIAG] store on GPU data waits: %s at 0x%llx\n",
+		             ZydisMnemonicGetString(instruction.mnemonic),
+		             static_cast<unsigned long long>(context.Rip()));
+	}
+	return false;
 }
 
 bool TryEmulate(void* native_context) {

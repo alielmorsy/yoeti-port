@@ -5753,6 +5753,201 @@ void TestPackedBitFieldInsert() {
 	TestPackedBitField(true);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+struct StoreEmulation {
+	uint8_t* target = nullptr; // Inaccessible.
+	uint8_t* memory = nullptr; // Where its stores go.
+	uint64_t size   = 0;
+	uint32_t stores = 0;
+	bool     refuse = false;
+};
+StoreEmulation g_store;
+
+bool WriteEmulatedStore(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	const auto offset = vaddr - reinterpret_cast<uint64_t>(g_store.target);
+	if (g_store.refuse || offset >= g_store.size || size > g_store.size - offset) {
+		return false;
+	}
+	std::memcpy(g_store.memory + offset, data, size);
+	g_store.stores++;
+	return true;
+}
+
+LONG CALLBACK StoreHandler(EXCEPTION_POINTERS* exception) {
+	const auto& record = *exception->ExceptionRecord;
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.ExceptionInformation[0] != 1) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto before = *exception->ContextRecord;
+	if (Loader::X64InstructionEmulator::TryEmulateStore(
+	        exception->ContextRecord, record.ExceptionInformation[1], WriteEmulatedStore)) {
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	// Refused: nothing may have changed. The store then runs on the opened page.
+	const auto& after = *exception->ContextRecord;
+	DWORD       old   = 0;
+	if (after.Rip != before.Rip || after.Rdi != before.Rdi || after.Rsi != before.Rsi ||
+	    after.Rcx != before.Rcx ||
+	    VirtualProtect(g_store.target, g_store.size, PAGE_READWRITE, &old) == 0) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// Every store form does the same to memory and registers whether it runs or is emulated.
+void TestStoreEmulation() {
+	const char*        test = "StoreEmulation";
+	constexpr uint64_t page = 4096, size = 3 * page;
+	const auto         allocate = [&] {
+		return static_cast<uint8_t*>(
+		    VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	};
+	auto* expected = allocate();
+	auto* source   = allocate();
+	g_store        = {.target = allocate(), .memory = allocate(), .size = size};
+	for (uint64_t i = 0; i < size; ++i) {
+		source[i] = static_cast<uint8_t>(i * 37 + (i >> 8) + 1);
+	}
+	auto* handler = AddVectoredExceptionHandler(1, StoreHandler);
+	Check(test, handler != nullptr, "failed to install the store handler");
+
+	using Code = Xbyak::CodeGenerator;
+	struct Case {
+		const char*               name;
+		void (*emit)(Code&);
+		std::vector<uint64_t>     offsets;
+		uint64_t                  count    = 0; // RCX
+		bool                      emulated = true;
+	};
+	const std::vector<uint64_t> any {0x100, 0x7fd, page - 1, page - 3, page - 9, page - 17, 0};
+	const std::vector<uint64_t> aligned {0x100, page - 32, 0};
+	const std::vector<Case>     cases {
+        {"mov r8", [](Code& c) { c.mov(c.byte[c.rdi], c.al); }, any},
+        {"mov ah", [](Code& c) { c.mov(c.byte[c.rdi], c.ah); }, any},
+        {"mov sil", [](Code& c) { c.mov(c.byte[c.rdi], c.sil); }, any},
+        {"mov r9b", [](Code& c) { c.mov(c.byte[c.rdi], c.r9b); }, any},
+        {"mov r16", [](Code& c) { c.mov(c.word[c.rdi], c.bx); }, any},
+        {"mov r32", [](Code& c) { c.mov(c.dword[c.rdi], c.r9d); }, any},
+        {"mov r64", [](Code& c) { c.mov(c.qword[c.rdi], c.r10); }, any},
+        {"mov sib", [](Code& c) { c.mov(c.qword[c.rdi + c.rdx * 8 + 5], c.rax); }, any},
+        {"mov imm8", [](Code& c) { c.mov(c.byte[c.rdi], 0x5a); }, any},
+        {"mov imm32", [](Code& c) { c.mov(c.dword[c.rdi], 0x89abcdef); }, any},
+        {"mov imm64", [](Code& c) { c.mov(c.qword[c.rdi], -5); }, any},
+        {"movnti", [](Code& c) { c.movnti(c.dword[c.rdi], c.r9d); }, any},
+        {"movups", [](Code& c) { c.movups(c.ptr[c.rdi], c.xmm1); }, any},
+        {"movaps", [](Code& c) { c.movaps(c.ptr[c.rdi], c.xmm0); }, aligned},
+        {"movss", [](Code& c) { c.movss(c.ptr[c.rdi], c.xmm1); }, any},
+        {"movsd", [](Code& c) { c.movsd(c.ptr[c.rdi], c.xmm1); }, any},
+        {"movhps", [](Code& c) { c.movhps(c.ptr[c.rdi], c.xmm1); }, any},
+        {"vmovlps", [](Code& c) { c.vmovlps(c.ptr[c.rdi], c.xmm1); }, any},
+        {"vmovhpd", [](Code& c) { c.vmovhpd(c.ptr[c.rdi], c.xmm1); }, any},
+        {"vmovd", [](Code& c) { c.vmovd(c.ptr[c.rdi], c.xmm1); }, any},
+        {"vmovq", [](Code& c) { c.vmovq(c.ptr[c.rdi], c.xmm9); }, any},
+        {"vmovups xmm", [](Code& c) { c.vmovups(c.ptr[c.rdi], c.xmm9); }, any},
+        {"vmovups ymm", [](Code& c) { c.vmovups(c.ptr[c.rdi], c.ymm9); }, any},
+        {"vmovdqa ymm", [](Code& c) { c.vmovdqa(c.ptr[c.rdi], c.ymm1); }, aligned},
+        {"vmovntps ymm", [](Code& c) { c.vmovntps(c.ptr[c.rdi], c.ymm1); }, aligned},
+        {"vmovups no upper",
+         [](Code& c) {
+	         c.vzeroupper();
+	         c.vmovups(c.ptr[c.rdi], c.ymm1);
+         },
+         any},
+        {"vextractf128 1", [](Code& c) { c.vextractf128(c.ptr[c.rdi], c.ymm9, 1); }, any},
+        {"vextracti128 0", [](Code& c) { c.vextracti128(c.ptr[c.rdi], c.ymm1, 0); }, any},
+        {"stosb", [](Code& c) { c.stosb(); }, any, 3},
+        {"rep stosb", [](Code& c) { c.rep(); c.stosb(); }, any, 5000},
+        {"rep stosq", [](Code& c) { c.rep(); c.stosq(); }, any, 700},
+        {"rep stosd none", [](Code& c) { c.rep(); c.stosd(); }, any, 0},
+        {"movsd string", [](Code& c) { c.movsd(); }, any, 1},
+        {"rep movsb", [](Code& c) { c.rep(); c.movsb(); }, any, 4999},
+        {"rep movsq", [](Code& c) { c.rep(); c.movsq(); }, any, 600},
+        {"rep movsb down", [](Code& c) { c.std(); c.rep(); c.movsb(); c.cld(); }, {0x900}, 100, false},
+        {"add", [](Code& c) { c.add(c.dword[c.rdi], c.eax); }, any, 0, false},
+        {"xchg", [](Code& c) { c.xchg(c.qword[c.rdi], c.rax); }, any, 0, false},
+        {"lock xadd", [](Code& c) { c.lock(); c.xadd(c.dword[c.rdi], c.eax); }, {0x100}, 0, false},
+        {"setz", [](Code& c) { c.setz(c.byte[c.rdi]); }, any, 0, false},
+	};
+	const auto protect = [&](DWORD mode) {
+		DWORD old = 0;
+		Check(test, VirtualProtect(g_store.target, size, mode, &old) != 0, "protect the target");
+	};
+	for (const auto& item: cases) {
+		// void(target, source, count, registers out) in the host's calling convention.
+		Code code(4096);
+		code.push(code.rdi);
+		code.push(code.rsi);
+		code.push(code.rbx);
+		code.push(code.r9);
+		code.mov(code.rdi, code.rcx);
+		code.mov(code.rsi, code.rdx);
+		code.mov(code.rcx, code.r8);
+		code.sub(code.rsp, 16);
+		code.movups(code.ptr[code.rsp], code.xmm9);
+		code.vmovups(code.ymm0, code.ptr[code.rsi]);
+		code.vmovups(code.ymm1, code.ptr[code.rsi + 32]);
+		code.vmovups(code.ymm9, code.ptr[code.rsi + 64]);
+		code.mov(code.rax, 0x1122334455667788ull);
+		code.mov(code.rbx, 0x99aabbccddeeff01ull);
+		code.mov(code.r9, 0x23456789abcdef10ull);
+		code.mov(code.r10, 0xfedcba9876543210ull);
+		code.mov(code.edx, 2);
+		item.emit(code);
+		code.vzeroupper();
+		code.movups(code.xmm9, code.ptr[code.rsp]);
+		code.add(code.rsp, 16);
+		code.pop(code.r9);
+		code.mov(code.ptr[code.r9], code.rcx);
+		code.mov(code.ptr[code.r9 + 8], code.rsi);
+		code.mov(code.ptr[code.r9 + 16], code.rdi);
+		code.mov(code.ptr[code.r9 + 24], code.rax);
+		code.pop(code.rbx);
+		code.pop(code.rsi);
+		code.pop(code.rdi);
+		code.ret();
+		const auto run = code.getCode<void (*)(uint8_t*, const uint8_t*, uint64_t, uint64_t*)>();
+		for (const auto offset: item.offsets) {
+			for (const bool refuse: {false, true}) {
+				std::memset(expected, 0xcc, size);
+				std::memset(g_store.memory, 0xcc, size);
+				protect(PAGE_READWRITE);
+				std::memset(g_store.target, 0xcc, size);
+				protect(PAGE_NOACCESS);
+				g_store.refuse = refuse;
+				g_store.stores = 0;
+				std::array<uint64_t, 4> want {}, got {};
+				run(expected + offset, source + 256, item.count, want.data());
+				run(g_store.target + offset, source + 256, item.count, got.data());
+				want[2] -= reinterpret_cast<uint64_t>(expected);
+				got[2] -= reinterpret_cast<uint64_t>(g_store.target);
+				const bool faults   = std::strcmp(item.name, "rep stosd none") != 0;
+				const bool emulated = item.emulated && !refuse && faults;
+				protect(PAGE_READWRITE);
+				Check(test,
+				      want == got && (g_store.stores != 0) == emulated &&
+				          std::memcmp(expected, emulated ? g_store.memory : g_store.target, size) == 0,
+				      item.name);
+			}
+		}
+	}
+
+	// What one store costs; RenderContext::CanStoreInPlace weighs it against a wait.
+	constexpr uint32_t rounds = 20000;
+	protect(PAGE_NOACCESS);
+	g_store.refuse   = false;
+	const auto start = std::chrono::steady_clock::now();
+	for (uint32_t i = 0; i < rounds; ++i) {
+		*reinterpret_cast<volatile uint32_t*>(g_store.target + (i * 4) % size) = i;
+	}
+	const auto cost = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+	RemoveVectoredExceptionHandler(handler);
+	for (auto* memory: {expected, source, g_store.target, g_store.memory}) {
+		VirtualFree(memory, 0, MEM_RELEASE);
+	}
+	std::printf("[host]    %-48s ok (%.2f us a store)\n", test, cost.count() / rounds);
+}
+#endif
+
 void TestCpuExtensionPatches() {
 	const char*        test      = "CpuExtensionPatches";
 	constexpr uint64_t code_size = 0x4000;
@@ -6452,6 +6647,12 @@ int main(int argc, char** argv) {
 		RunTest(TestTimeStampCounterPatches);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
+		RunTest(TestStoreEmulation);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--extrq-only") == 0) {
 		RunTest(TestPackedBitFieldExtract);
 		return g_failed_tests == 0 ? 0 : 1;
@@ -6471,6 +6672,9 @@ int main(int argc, char** argv) {
 	RunTest(TestSmallFiberStacksAndMigration);
 #endif
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	RunTest(TestStoreEmulation);
+#endif
 	RunTest(TestPackedReciprocalSquareRoot);
 	RunTest(TestPackedBitFieldExtract);
 	RunTest(TestCpuExtensionContexts);

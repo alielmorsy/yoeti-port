@@ -33,6 +33,12 @@ public:
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
+	// Runs a readback request on the GPU thread and waits for it. A request can also run while the
+	// GPU thread waits for a copy inside a packet; it then gets true, may use nothing the packet
+	// can be in the middle of, and returns false to run again between packets.
+	void               SendReadbackSync(std::function<bool(bool)>&& request);
+	// GPU thread, inside a packet: runs the waiting readback requests that can run there.
+	void               ProcessReadbacks();
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
@@ -77,6 +83,13 @@ private:
 		uint64_t                  flip_request_id = 0;
 	};
 
+	struct ReadbackRequest {
+		std::function<bool(bool)> run;
+		bool                      done = false; // GPU thread only.
+		std::binary_semaphore     finished {0};
+	};
+	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
+
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
@@ -94,6 +107,7 @@ private:
 	std::array<std::deque<Submission>, QueueCount> m_queues;
 	std::deque<Common::UniqueFunction<void>>       m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
+	std::vector<std::shared_ptr<ReadbackRequest>>  m_readbacks; // Not yet done; also in m_commands.
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
 	bool                                           m_processing          = false;

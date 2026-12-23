@@ -8,6 +8,10 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 
 namespace Libs::Graphics {
 
@@ -102,6 +106,63 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	return true;
 }
 
+// Stores to pages with GPU-written bytes, as in KytyPS5 25ff9635 by Jetsku and KytyPS5-GT7
+// 21246d78a by usa-ratt (GPL-2.0), but without a round trip to the GPU thread.
+bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_STORE_IN_PLACE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
+	    !IsMapped(fault_vaddr, 1) ||
+	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1)) {
+		return false;
+	}
+	// Each store faults, so many of them cost as much as one wait, which opens the page and its
+	// neighbours. An instruction that ran into the limit, as a copy loop does, waits at once for a
+	// while. The site table is only a hint, so its races do no harm.
+	constexpr uint32_t                  MaxStores = 512;
+	constexpr std::chrono::milliseconds Window {16};
+	constexpr std::chrono::seconds      Rest {2};
+	using Clock = std::chrono::steady_clock;
+	struct Site {
+		std::atomic<uint64_t>          pc {0};
+		std::atomic<Clock::time_point> until;
+	};
+	static std::array<Site, 256>   sites;
+	thread_local Clock::time_point start;
+	thread_local uint32_t          stores = 0;
+	auto&                          stats  = PerfDiag::GetStats();
+	auto&                          site   = sites[(pc ^ (pc >> 8u)) % sites.size()];
+	const auto                     now    = Clock::now();
+	stats.host_store_faults.fetch_add(1, std::memory_order_relaxed);
+	if (now - start > Window) {
+		start  = now;
+		stores = 0;
+	}
+	const bool resting = site.pc.load(std::memory_order_relaxed) == pc &&
+	                     now < site.until.load(std::memory_order_relaxed);
+	if (resting || ++stores > MaxStores) {
+		if (!resting) {
+			site.pc.store(pc, std::memory_order_relaxed);
+			site.until.store(now + Rest, std::memory_order_relaxed);
+		}
+		stores = 0;
+		stats.host_store_bulk.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	return true;
+}
+
+bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	if (m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    !m_buffer_cache.StoreInPlace(vaddr, data, size)) {
+		return false;
+	}
+	PerfDiag::GetStats().host_stores.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
 	if (tick == 0) {
@@ -165,8 +226,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
-		std::lock_guard lock(m_mapped_ranges_mutex);
-		m_mapped_ranges.Subtract(vaddr, size);
+		{
+			std::lock_guard lock(m_mapped_ranges_mutex);
+			m_mapped_ranges.Subtract(vaddr, size);
+		}
+		m_buffer_cache.DropHostStores(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.

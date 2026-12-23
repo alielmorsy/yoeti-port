@@ -1,4 +1,5 @@
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include <barrier>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -241,6 +243,55 @@ void TestWatchAndUnwatch(uint64_t base = 0x0000000200010000ull) {
   manager.UpdatePageWatchers<false>(address, page_size);
   Check(IsWritable(memory), "write unwatch did not restore access");
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
+void TestHotPages() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  Libs::Graphics::HotPages hot;
+  std::vector<std::pair<uint64_t, uint64_t>> copied;
+  const auto copy = [&](uint64_t tick, uint64_t frame, size_t limit = 100) {
+    copied.clear();
+    hot.ForEachSubmitted(tick, frame, [&](uint64_t address, uint64_t written) {
+      if (copied.size() == limit) {
+        return false;
+      }
+      copied.emplace_back(address, written);
+      return true;
+    });
+    return copied.size();
+  };
+  hot.NoteWait(page * 4, 1);
+  hot.NoteWait(page * 4, 1);
+  hot.NoteWrite(page * 4, 8, 10);
+  Check(!hot.AnyWritten(), "a page read in one frame only was hot");
+  hot.NoteWait(page * 4, 2);
+  hot.NoteWait(page * 6, 2);
+  hot.NoteWait(page * 6, 3);
+  hot.NoteWrite(page * 4 + 100, 8, 11);
+  hot.NoteWrite(page * 5, page, 11);
+  Check(hot.AnyWritten() && copy(11, 3) == 0, "unsubmitted writes were copied");
+  hot.NoteWrite(page * 3, page * 8, 12);
+  Check(copy(12, 3) == 0 && copy(13, 3) == 2 && copied.front() == std::pair {page * 4, uint64_t {12}} &&
+            copied.back() == std::pair {page * 6, uint64_t {12}} && !hot.AnyWritten() &&
+            copy(14, 3) == 0,
+        "submitted writes were not copied once, at their latest tick");
+  hot.NoteWrite(page * 3, page * 8, 14);
+  Check(copy(15, 3, 1) == 1 && hot.AnyWritten() && copy(15, 3) == 1 && copied[0].first == page * 6,
+        "a page left out was forgotten");
+  for (uint32_t tick = 20; tick < 30; ++tick) {
+    hot.NoteWrite(page * 4, 8, tick);
+    (void)copy(tick + 1, 3);
+  }
+  Check(copied.empty() && !hot.AnyWritten(), "a page was copied without a limit in one frame");
+  hot.NoteWrite(page * 4, 8, 30);
+  Check(copy(31, 4) == 1, "the limit outlived its frame");
+  hot.NoteWrite(page * 4, page * 3, 40);
+  hot.Forget(3 + Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.Size() == 1 && copy(41, 5) == 1 && copied[0].first == page * 6,
+        "the wrong page was forgotten");
+  hot.NoteWrite(page * 6, 8, 50);
+  hot.Forget(4 + Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.Size() == 0 && !hot.AnyWritten(), "an idle page stayed hot");
 }
 
 void TestSharedWatcherCounts() {
@@ -721,6 +772,7 @@ int main(int argc, char **argv) {
   TestSharedWatcherCounts();
   TestWatcherTable();
   TestCrossRegionRange();
+  TestHotPages();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();
   TestRegionEndpointBatching();

@@ -1,15 +1,22 @@
 #include "common/hostException.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/hostStores.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "loader/x64InstructionEmulator.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <random>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -1209,6 +1216,311 @@ void TestFaultOnProtectedStack() {
 }
 #endif
 
+void TestHostStores() {
+  Libs::Graphics::HostStores stores;
+  RangeSet written;
+  const auto publish = [&](uint64_t address, uint64_t size) {
+    written = {};
+    stores.Publish(address, size, [&](uint64_t begin, uint64_t end) {
+      written.Add(begin, end - begin);
+    });
+  };
+  Check(!stores.Pending() && stores.Store(0x1010, 0x10, [] { return true; }) &&
+            stores.Store(0x1040, 0x40, [] { return true; }) && stores.Pending(),
+        "a store was not recorded");
+  Check(!stores.Store(0x1000, 0x100, [] { return false; }),
+        "a store that did not happen was recorded");
+  publish(0x1000, 0x60);
+  Check(written.Contains(0x1000, 0x10) && !written.Intersects(0x1010, 0x10) &&
+            written.Contains(0x1020, 0x20) && !written.Intersects(0x1040, 0x20),
+        "a download replaced stored bytes or lost its own");
+  stores.Drop(0x1040, 0x40);
+  const auto taken = stores.Take();
+  Check(taken.Contains(0x1010, 0x10) && !taken.Intersects(0x1040, 0x40) && !stores.Pending(),
+        "stores were not taken once");
+  publish(0x1000, 0x60);
+  Check(written.Contains(0x1000, 0x60), "a taken store still hid a download");
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// Guest threads read and write pages the GPU keeps writing, through real faults and the emulated
+// stores. The GPU's side follows BufferCache: `gpu` is the cached buffer, and downloads land some
+// packets after their copy.
+class StoreModel {
+public:
+  static constexpr uint64_t Pages = 6;
+  static constexpr uint64_t PageBytes = Libs::Graphics::TRACKER_PAGE_SIZE;
+  static constexpr uint64_t Size = Pages * PageBytes;
+  static constexpr uint32_t Words = Size / 4;
+  static constexpr uint32_t Guests = 4;
+
+  static inline StoreModel *current = nullptr;
+
+  StoreModel() {
+    const auto mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            0x10000, nullptr);
+    backing = static_cast<uint8_t *>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    for (uint64_t at = 0x210000000; guest == nullptr && at < 0x800000000; at += 0x10000000) {
+      guest = static_cast<uint8_t *>(MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0,
+                                                     reinterpret_cast<void *>(at)));
+    }
+    CloseHandle(mapping);
+    Check(backing != nullptr && guest != nullptr, "map the guest view and its backing");
+    base = reinterpret_cast<uint64_t>(guest);
+    current = this;
+    Check(Common::HostException::InstallHandler(HandleFault), "install the store test handler");
+  }
+
+  void Run() {
+    std::jthread gpu_thread([this](std::stop_token stop) { Gpu(stop); });
+    std::vector<std::jthread> guests;
+    for (uint32_t thread = 0; thread < Guests; ++thread) {
+      guests.emplace_back([this, thread] { Guest(thread); });
+    }
+    guests.clear();
+    gpu_thread.request_stop();
+    gpu_thread.join();
+    Check(std::memcmp(gpu.data(), backing, Size) == 0, "the GPU copy and guest memory differ");
+    std::printf("MemoryTrackerTests: %u stores in place, %u pages published, %u opened\n",
+                emulated.load(), published.load(), opened.load());
+    Check(Covered(), "the store test did not reach every path");
+    tracker.MarkRegionAsCpuModified(base, Size);
+    UnmapViewOfFile(guest);
+    UnmapViewOfFile(backing);
+  }
+
+private:
+  [[nodiscard]] bool Covered() const { return emulated > 100 && published > 100 && opened > 10; }
+
+  struct Packet {
+    uint32_t word;
+    uint32_t value;
+  };
+  struct Download {
+    uint64_t first = 0;
+    std::vector<uint8_t> bytes;
+    RangeSet pages, rewritten;
+  };
+
+  // One word in four belongs to the GPU, the others to one guest thread each.
+  static bool GpuWord(uint32_t word) { return word % 16 < 4; }
+  static uint32_t GuestWord(uint32_t thread, uint32_t index) {
+    return index % (Words / 16) * 16 + 4 + thread * 3 + index / (Words / 16) % 3;
+  }
+
+  static bool WriteStore(uint64_t address, const void *data, uint64_t size) noexcept {
+    auto &model = *current;
+    return model.stores.Store(address, size, [&] {
+      if (address < model.base || address + size > model.base + Size) {
+        return false;
+      }
+      std::memcpy(model.backing + (address - model.base), data, size);
+      model.emulated++;
+      return true;
+    });
+  }
+
+  static bool HandleFault(const Common::HostException::ExceptionInfo &info) {
+    using Access = Common::HostException::AccessViolationType;
+    auto &model = *current;
+    const auto address = info.access_violation_vaddr;
+    if (info.type != Common::HostException::ExceptionType::AccessViolation ||
+        address < model.base || address >= model.base + Size) {
+      return false;
+    }
+    if (info.access_violation_type != Access::Write) {
+      model.OnGpu([&] { model.PublishNow(address); });
+      return true;
+    }
+    thread_local uint32_t faults = 0;
+    // Now and then the page is opened by waiting, as for a store that cannot be emulated.
+    if (++faults % 16 != 0 && model.tracker.IsRegionGpuModified(address, 1) &&
+        Loader::X64InstructionEmulator::TryEmulateStore(info.native_context, address, WriteStore)) {
+      return true;
+    }
+    model.tracker.InvalidateRegion(address, 1, [&] {
+      model.OnGpu([&] {
+        model.PublishNow(address);
+        model.tracker.MarkRegionAsCpuModified(address, 1);
+        model.opened++;
+      });
+    });
+    return true;
+  }
+
+  void OnGpu(const std::function<void()> &work) {
+    std::binary_semaphore done{0};
+    {
+      std::lock_guard lock(mutex);
+      commands.push_back([&] {
+        work();
+        done.release();
+      });
+    }
+    done.acquire();
+  }
+
+  void Guest(uint32_t thread) {
+    auto *words = reinterpret_cast<volatile uint32_t *>(guest);
+    std::mt19937 random(thread + 1);
+    std::vector<uint32_t> own(Words / 16 * 3), seen(Words);
+    // A busy host can starve the GPU's thread, so go on until every path ran.
+    for (uint32_t count = 1; count <= 20000 || (!Covered() && count <= 20000000); ++count) {
+      const auto index = random() % own.size();
+      const auto word = GuestWord(thread, static_cast<uint32_t>(index));
+      words[word] = count;
+      own[index] = count;
+      if (count % 8 == 0) {
+        // The packet comes after the store, so the GPU must see it.
+        std::lock_guard lock(mutex);
+        packets.push_back({word, count});
+      }
+      if (count % 32 == 0) {
+        const auto other = random() % own.size();
+        Check(words[GuestWord(thread, static_cast<uint32_t>(other))] == own[other],
+              "a guest thread lost its own store");
+        const auto gpu_word = random() % (Words / 16) * 16 + random() % 4;
+        const auto value = words[gpu_word];
+        Check(value >= seen[gpu_word], "GPU-written bytes went back");
+        seen[gpu_word] = value;
+      }
+    }
+  }
+
+  void ApplyStores() {
+    stores.Take().ForEach([&](uint64_t begin, uint64_t end) {
+      dirty.Subtract(begin, end - begin);
+      for (auto page = begin & ~(PageBytes - 1); page < end; page += PageBytes) {
+        if (!dirty.Intersects(page, PageBytes)) {
+          tracker.UnmarkRegionAsGpuModified(page, PageBytes);
+        }
+      }
+      std::memcpy(gpu.data() + (begin - base), backing + (begin - base), end - begin);
+    });
+  }
+
+  void Upload(uint64_t address, uint64_t size, bool written) {
+    std::vector<std::pair<uint64_t, uint64_t>> copies;
+    tracker.ForEachUploadRange(
+        address, size, written,
+        [&](uint64_t begin, uint64_t bytes) noexcept { copies.emplace_back(begin - base, bytes); },
+        [&]() noexcept {
+          for (const auto &[offset, bytes] : copies) {
+            std::memcpy(gpu.data() + offset, backing + offset, bytes);
+          }
+        });
+  }
+
+  void PublishRange(uint64_t begin, uint64_t end, const uint8_t *data) {
+    stores.Publish(begin, end - begin, [&](uint64_t first, uint64_t last) {
+      std::memcpy(backing + (first - base), data + (first - begin), last - first);
+    });
+  }
+
+  void PublishNow(uint64_t address) {
+    const auto page = address & ~(PageBytes - 1);
+    if (!tracker.IsRegionGpuModified(page, PageBytes)) {
+      return;
+    }
+    dirty.ForEachInRange(page, PageBytes, [&](uint64_t begin, uint64_t end) {
+      PublishRange(begin, end, gpu.data() + (begin - base));
+    });
+    dirty.Subtract(page, PageBytes);
+    tracker.UnmarkRegionAsGpuModified(page, PageBytes);
+    published++;
+  }
+
+  void FinishDownload() {
+    download.pages.ForEach([&](uint64_t first, uint64_t last) {
+      for (auto page = first; page < last; page += PageBytes) {
+        if (download.rewritten.Intersects(page, PageBytes)) {
+          continue;
+        }
+        dirty.ForEachInRange(page, PageBytes, [&](uint64_t begin, uint64_t end) {
+          PublishRange(begin, end, download.bytes.data() + (begin - base));
+        });
+        dirty.Subtract(page, PageBytes);
+        tracker.UnmarkRegionAsGpuModified(page, PageBytes);
+        published++;
+      }
+    });
+    download = {};
+  }
+
+  void Gpu(std::stop_token stop) {
+    std::mt19937 random(99);
+    for (uint32_t packet = 1;; ++packet) {
+      std::function<void()> command;
+      Packet submitted{};
+      bool idle = false;
+      {
+        std::lock_guard lock(mutex);
+        if (!commands.empty()) {
+          command = std::move(commands.front());
+          commands.pop_front();
+        } else if (!packets.empty()) {
+          submitted = packets.front();
+          packets.pop_front();
+        } else {
+          idle = true;
+        }
+      }
+      if (command) {
+        command();
+        continue;
+      }
+      if (idle && stop.stop_requested()) {
+        break;
+      }
+      ApplyStores();
+      if (submitted.value != 0) {
+        const auto offset = submitted.word * 4ull;
+        Upload(base + offset, 4, false);
+        uint32_t value = 0;
+        std::memcpy(&value, gpu.data() + offset, 4);
+        Check(value >= submitted.value, "the GPU missed a store made before its packet");
+      }
+      // The GPU writes four words among the guests' ones.
+      const auto group = random() % (Words / 16) * 64ull;
+      Upload(base + group, 16, true);
+      const std::array<uint32_t, 4> values{packet, packet, packet, packet};
+      std::memcpy(gpu.data() + group, values.data(), 16);
+      dirty.Add(base + group, 16);
+      download.rewritten.Add(base + group, 16);
+      if (packet % 64 == 0) {
+        download = {.bytes = gpu};
+        tracker.ForEachDownloadRange<false>(base, Size, [&](uint64_t begin, uint64_t bytes) noexcept {
+          download.pages.Add(begin, bytes);
+        });
+      } else if (packet % 64 == 8) {
+        FinishDownload();
+      }
+    }
+    ApplyStores();
+    for (uint64_t page = 0; page < Pages; ++page) {
+      PublishNow(base + page * PageBytes);
+    }
+    Upload(base, Size, false);
+  }
+
+  uint8_t *guest = nullptr;
+  uint8_t *backing = nullptr;
+  uint64_t base = 0;
+  std::vector<uint8_t> gpu = std::vector<uint8_t>(Size);
+  PageManager page_manager;
+  MemoryTracker tracker{page_manager};
+  Libs::Graphics::HostStores stores;
+  RangeSet dirty;
+  Download download;
+  std::mutex mutex;
+  std::deque<std::function<void()>> commands;
+  std::deque<Packet> packets;
+  std::atomic<uint32_t> emulated{0};
+  std::atomic<uint32_t> published{0};
+  std::atomic<uint32_t> opened{0};
+};
+#endif
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1246,6 +1558,12 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestHostStores();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  for (uint32_t round = 0; round < 4; ++round) {
+    std::make_unique<StoreModel>()->Run();
+  }
+#endif
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();
