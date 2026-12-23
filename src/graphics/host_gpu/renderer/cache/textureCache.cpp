@@ -712,6 +712,11 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
+		// Freeing the source drops its queued readback: PPSA26344 keeps a hi-Z pyramid for its CPU
+		// that ends each frame as the D32 copy of an R32 storage image.
+		if (m_download_images.contains(source_id)) {
+			m_download_images.insert(destination_id);
+		}
 	}
 	destination.ClearBufferModified();
 }
@@ -731,6 +736,9 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
+		if (m_download_images.contains(source_id)) {
+			m_download_images.insert(destination_id);
+		}
 	}
 }
 

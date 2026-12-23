@@ -12785,6 +12785,43 @@ public:
             "an image no flip took back was never destroyed");
   }
 
+  // Its hi-Z pyramid is written as linear R32F storage, sampled as D32 in the same frame, and then
+  // read by the CPU.
+  void CheckLinearDepthCopyReadback(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "ImageFlips";
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    auto color = MakeLinearDesc(base, 64 * 32 * 4, vk::Format::eR32Sfloat,
+        Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {64, 32, 1}, 1, 4, 1);
+    color.type = BindingType::Storage;
+    color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+    auto depth = color;
+    depth.type = BindingType::Texture;
+    depth.info.pixel_format = depth.view_info.format = vk::Format::eD32Sfloat;
+    depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+    depth.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+    std::memset(memory, 0, color.info.data.size);
+    TextureCacheTestAccess::SetLinearReadback(cache, true);
+    for (const float value : {0.25f, 0.75f}) {
+      const auto color_id = cache.FindImage(color);
+      (void)cache.FindTexture(color_id, color);
+      vk::ClearValue clear{};
+      clear.color.float32[0] = value;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), color_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      const auto depth_id = cache.FindImage(depth);
+      (void)cache.FindTexture(depth_id, depth);
+      cache.ProcessDownloadImages();
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      float guest = 0.0f;
+      Libs::LibKernel::Memory::TryReadBacking(base + 64 * 4 * 31, &guest, sizeof(guest));
+      Require(name, "linear depth copy readback", depth_id != color_id && guest == value,
+              "the depth copy of a linear storage image never reached guest memory");
+    }
+    TextureCacheTestAccess::SetLinearReadback(cache, false);
+  }
+
   void CheckImageFlips() {
     constexpr const char *name = "ImageFlips";
     constexpr uintptr_t base = 0x0000000204000000ull;
@@ -12814,6 +12851,7 @@ public:
     auto *memory = static_cast<uint8_t *>(mapped);
     CheckBlockAliasFlips(context, memory, base);
     CheckDepthColorFlips(context, memory + 0x300000, base + 0x300000);
+    CheckLinearDepthCopyReadback(context, memory + 0x380000, base + 0x380000);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);

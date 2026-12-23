@@ -37,6 +37,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -768,7 +769,14 @@ static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& t
 			topology = vk::PrimitiveTopology::eTriangleStrip;
 			break;
 		case Prospero::PrimitiveType::kPatch:
-			if (!Config::TessellationEnabled()) return false;
+			if (!Config::TessellationEnabled()) {
+				static std::atomic_bool logged = false;
+				if (!logged.exchange(true, std::memory_order_relaxed)) {
+					Log::WriteToConsoleAndLog(
+					    "Warning: dropping tessellation draws, --tessellation draws them.\n");
+				}
+				return false;
+			}
 			[[fallthrough]];
 		case Prospero::PrimitiveType::kRectList:
 		case Prospero::PrimitiveType::kRectListLegacy:
@@ -1307,6 +1315,41 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
+// KYTY_DRAW_LIST=<n> logs one line for every draw of each n-th guest frame.
+static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                     const DrawRenderState& state, const DrawTargets& targets, bool indirect,
+                     const char* result) {
+	static const int period = [] {
+		const char* value = std::getenv("KYTY_DRAW_LIST");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	if (period <= 0) {
+		return;
+	}
+	const auto frame = buffer.GetContext().GetGpu().GetFrameNum();
+	if (frame % period != 0) {
+		return;
+	}
+	const auto hash = [](const ShaderStageRuntime& stage) {
+		return stage.module != nullptr ? stage.module->info.shader_hash : 0;
+	};
+	const auto& hw    = buffer.GetRegisters();
+	const auto& vs    = buffer.GetShaders().GetVs();
+	const auto& depth = hw.GetDepthControl();
+	const auto& mode  = hw.GetModeControl();
+	LOGF("DRAW frame=%d %s vs=%016" PRIx64 " ps=%016" PRIx64 " es=%010" PRIx64 " hs=%010" PRIx64
+	     " prim=%u count=%u inst=%u%s%s rt=%02x/%u depth=%010" PRIx64
+	     " z=%d/%d/%u stencil=%d/%u cull=%d%d face=%d\n",
+	     frame, result, hash(state.vertex_info[0].stage),
+	     state.ps_active ? hash(state.ps_input_info.stage) : 0, vs.es_regs.data_addr,
+	     vs.hs_regs.data_addr, static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()),
+	     draw.index_count, draw.instance_count, draw.indexed ? " indexed" : "",
+	     indirect ? " indirect" : "", state.mrt_mask, targets.color_count,
+	     targets.depth.image_id ? targets.depth.desc.info.data.address : 0, depth.z_enable,
+	     depth.z_write_enable, depth.zfunc, depth.stencil_enable, depth.stencilfunc,
+	     mode.cull_front, mode.cull_back, mode.face);
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -1353,7 +1396,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
+	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
 		return true;
 	}
 
@@ -1381,8 +1426,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
+		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
 		ResetBindings();
 		return true;
 	}
@@ -1390,6 +1435,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	LogDrawStateIfNeeded(buffer, draw, state, m_targets, args.index_type_and_size, args.index_addr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
+	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
 	}
@@ -1461,10 +1507,12 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
 		ResetBindings();
 		return true;
 	}
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
+		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
 		ResetBindings();
 		return true;
 	}
@@ -1494,6 +1542,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 			emit->instance_count_address = args.instance_count_address;
 		}
 	}
+	ListDraw(buffer, draw, state, m_targets,
+	         state.indirect_draw || args.instance_count_address != 0, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
