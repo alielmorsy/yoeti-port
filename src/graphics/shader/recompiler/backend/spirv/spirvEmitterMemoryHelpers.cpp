@@ -179,6 +179,13 @@ void EmitMemoryBindings(EmitterState& state) {
 			    EmitShaderDataDwordLoad(state, state.program.bindings.MemorySizeDword() + i + lane);
 		}
 	}
+	state.memory_byte_strides.resize(count);
+	auto stride_dword = state.program.bindings.MemoryStrideDword();
+	for (const auto& buffer: state.program.info.buffers) {
+		if (buffer.descriptor_index != UINT32_MAX && buffer.packed_stride == IR::BufferResource::RuntimeStride) {
+			state.memory_byte_strides[buffer.descriptor_index] = EmitShaderDataDwordLoad(state, stride_dword++);
+		}
+	}
 }
 
 // Stages without a workgroup emulate LDS with one private array per invocation. A GPU keeps

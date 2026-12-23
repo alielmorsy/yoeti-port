@@ -1873,6 +1873,355 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
+namespace {
+
+constexpr auto NoRoot = BufferResource::NoIndirectBuffer;
+static_assert(NoRoot == ImageResource::NoIndirectImage && NoRoot == SamplerResource::NoIndirectSampler);
+
+// What a formatted load reads out of bounds: 1 in the channels the swizzle sets to 1, else 0.
+uint32_t OutOfBoundsComponent(const ResourceSpecialization::Buffer& buffer, uint32_t component) {
+	const auto info = Format::GetFormatInfo(buffer.descriptor_format);
+	if (info.type == Format::ComponentType::Unknown ||
+	    GetDstSel(buffer.descriptor_swizzle, component) != 1u) {
+		return 0u;
+	}
+	return Format::FormattedConstantBits(info, Format::FormattedSourceKind::One);
+}
+
+// Whether two direct shapes of one buffer give the same results while its descriptor is empty. The
+// host binds a null descriptor of 0 bytes then, which drops writes and reads 0 except in those
+// constant channels.
+bool SameWhenEmpty(const ResourcePlan& program, uint32_t resource,
+                   const ResourceSpecialization::Buffer& lhs, const ResourceSpecialization::Buffer& rhs) {
+	if (lhs.indirect_root != NoRoot || rhs.indirect_root != NoRoot) return false;
+	return std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
+		if (memory.kind != ResourceKind::Buffer || memory.resource != resource || !memory.formatted ||
+		    memory.typed) {
+			return false;
+		}
+		const auto count = memory.data_bits == 16u ? memory.component_count : memory.data_dwords;
+		for (uint32_t component = 0; component < std::min(count, 4u); ++component) {
+			if (OutOfBoundsComponent(lhs, component) != OutOfBoundsComponent(rhs, component)) return true;
+		}
+		return false;
+	});
+}
+
+// Whether only descriptors that the shader cannot tell from an empty one have this shape. With
+// bounds mode 0, every vector access at zero stride is out of bounds.
+bool EmptyShape(const BufferResource& resource, const ResourceSpecialization::Buffer& buffer) {
+	return buffer.scalar_empty || (buffer.zero_stride_oob && !resource.scalar && !resource.written);
+}
+
+bool EmptyBuffer(const ResourcePlan& program, uint32_t resource,
+                 const ResourceSpecialization::Buffer& shape, const ResourceSnapshot* snapshot) {
+	const auto& buffer = program.info.buffers[resource];
+	if (EmptyShape(buffer, shape)) return true;
+	ShaderBufferResource descriptor;
+	return snapshot != nullptr && DecodeBufferDescriptor(snapshot->buffers[resource], descriptor) &&
+	       (descriptor.Base48() == 0u || BufferBindingSize(buffer, descriptor) == 0u);
+}
+
+// Whether the stride is nothing but the factor of the index: no swizzle, no thread id, and no
+// check against the records of an indexed table.
+bool PlainStride(const ResourcePlan& program, uint32_t resource,
+                 const ResourceSpecialization::Buffer& buffer) {
+	const auto* source = Source(program, program.info.buffers[resource].source);
+	return source != nullptr && !source->indirect_descriptor && buffer.indirect_root == NoRoot &&
+	       !buffer.zero_stride_oob && !buffer.scalar_empty &&
+	       ((buffer.packed_stride & ~0x3fffu) == 0u || buffer.packed_stride == BufferResource::RuntimeStride);
+}
+
+bool EqualExceptStride(ResourceSpecialization::Buffer lhs, const ResourceSpecialization::Buffer& rhs) {
+	lhs.packed_stride = rhs.packed_stride;
+	return lhs == rhs;
+}
+
+// Whether a module reads the same from a table whose keys lie elsewhere. A key search that is done
+// no longer changes its bounds, so more steps than a table needs find the same entry.
+template <typename T> bool ServesShape(T compiled, const T& wanted) {
+	compiled.indirect_mapping_offset = wanted.indirect_mapping_offset;
+	if (wanted.indirect_search_iterations != 0u &&
+	    compiled.indirect_search_iterations > wanted.indirect_search_iterations)
+		compiled.indirect_search_iterations = wanted.indirect_search_iterations;
+	return compiled == wanted;
+}
+
+// Whether a module that selects from an image table serves a descriptor that needs none: without
+// keys, every selection takes the root.
+bool ServesDirectImage(const ResourceSpecialization::Image& compiled,
+                       const ResourceSpecialization::Image& wanted, uint32_t root,
+                       const ResourceSnapshot* snapshot) {
+	if (compiled.indirect_root != root || compiled.heap || wanted.indirect_root != NoRoot) return false;
+	auto shape = compiled;
+	shape.indirect_root = NoRoot;
+	shape.indirect_mapping_offset = shape.indirect_search_iterations = 0u;
+	// A direct image omits a swizzle that only fills the channels its format lacks.
+	if (snapshot != nullptr && !NullImageDescriptor(snapshot->images[root]) &&
+	    shape.shader_swizzle == DescriptorImageSwizzle(snapshot->images[root]))
+		shape.shader_swizzle = wanted.shader_swizzle;
+	return shape == wanted;
+}
+
+// The children of each root, in the order their ordinals count them.
+template <typename T>
+std::vector<std::vector<uint32_t>> TableChildren(const std::vector<T>& resources, size_t roots) {
+	std::vector<std::vector<uint32_t>> children(roots);
+	for (auto i = static_cast<uint32_t>(roots); i < resources.size(); ++i) {
+		children[resources[i].indirect_root].push_back(i);
+	}
+	return children;
+}
+
+// Whether null entries may follow a table's own.
+bool CanPad(const ResourceSpecialization::Buffer&) {
+	return true;
+}
+// A heap's entries are its kinds.
+bool CanPad(const ResourceSpecialization::Image& root) {
+	return !root.heap;
+}
+
+template <typename T>
+bool ServesChildren(const std::vector<T>& compiled, const std::vector<T>& wanted, size_t roots) {
+	if (compiled.size() == roots && wanted.size() == roots) return true;
+	const auto ours = TableChildren(compiled, roots), needed = TableChildren(wanted, roots);
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (ours[root].size() < needed[root].size() ||
+		    (ours[root].size() != needed[root].size() && !CanPad(wanted[root]))) return false;
+		for (size_t i = 0; i < needed[root].size(); ++i) {
+			if (!ServesShape(compiled[ours[root][i]], wanted[needed[root][i]])) return false;
+		}
+	}
+	return true;
+}
+
+// An indirect table's keys in the flattened words.
+struct TableKeys {
+	uint32_t kind; // 0 buffer, 1 image, 2 sampler.
+	uint32_t root;
+	uint32_t offset;
+	uint32_t length; // NoRoot if unknown.
+};
+
+// The tables in the order materialization appends their keys. Without the size of the flattened
+// words, the last one's length follows from its search steps.
+std::vector<TableKeys> Tables(const ResourcePlan& program, const ResourceSpecialization& specialization,
+                              uint32_t flat_size) {
+	std::vector<TableKeys> tables;
+	uint32_t               last_bound = NoRoot;
+	const auto             add = [&](uint32_t kind, const auto& resources, size_t roots) {
+		for (uint32_t i = 0; i < roots; ++i) {
+			const auto& root = resources[i];
+			if (root.indirect_root != i) continue;
+			if (!tables.empty()) tables.back().length = root.indirect_mapping_offset - tables.back().offset;
+			tables.push_back({kind, i, root.indirect_mapping_offset, NoRoot});
+			const auto steps = root.indirect_search_iterations;
+			last_bound       = steps == 0u ? NoRoot : (2u << steps) - 1u;
+			if constexpr (requires { root.heap; }) {
+				if (root.heap) last_bound = 3u;
+			}
+		}
+	};
+	add(0u, specialization.buffers, program.info.buffers.size());
+	add(1u, specialization.images, program.info.images.size());
+	add(2u, specialization.samplers, program.info.samplers.size());
+	if (!tables.empty()) {
+		tables.back().length = flat_size != NoRoot ? flat_size - tables.back().offset : last_bound;
+	}
+	return tables;
+}
+
+const TableKeys* FindTable(const std::vector<TableKeys>& tables, const TableKeys& table) {
+	const auto found = std::ranges::find_if(
+	    tables, [&](const TableKeys& other) { return other.kind == table.kind && other.root == table.root; });
+	return found == tables.end() ? nullptr : &*found;
+}
+
+uint32_t FlatSize(const ResourceSnapshot* snapshot) {
+	return snapshot == nullptr ? NoRoot : static_cast<uint32_t>(snapshot->flattened_srt.size());
+}
+
+// Steps of a quarter power of two, from 16 on: a table that grows one entry at a time needs few
+// modules and binds at most 15 or a quarter more descriptors than it has.
+uint32_t TableCapacity(size_t count) {
+	const auto step = std::max(std::bit_floor(count) / 4u, size_t {16});
+	return static_cast<uint32_t>((count + step - 1u) / step * step);
+}
+
+} // namespace
+
+bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
+                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot) {
+	const auto& info = program.info;
+	if (compiled.buffers.size() < wanted.buffers.size() || compiled.images.size() < wanted.images.size() ||
+	    wanted.buffers.size() < info.buffers.size() || wanted.images.size() < info.images.size() ||
+	    !std::ranges::equal(compiled.samplers, wanted.samplers, ServesShape<ResourceSpecialization::Sampler>)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+		const auto &ours = compiled.buffers[i], &needed = wanted.buffers[i];
+		if (!ServesShape(ours, needed) &&
+		    !(ours.packed_stride == BufferResource::RuntimeStride && PlainStride(program, i, needed) &&
+		      EqualExceptStride(ours, needed)) &&
+		    !(EmptyBuffer(program, i, needed, snapshot) && SameWhenEmpty(program, i, ours, needed))) return false;
+	}
+	for (uint32_t i = 0; i < info.images.size(); ++i) {
+		if (!ServesShape(compiled.images[i], wanted.images[i]) &&
+		    !ServesDirectImage(compiled.images[i], wanted.images[i], i, snapshot)) return false;
+	}
+	if (!ServesChildren(compiled.buffers, wanted.buffers, info.buffers.size()) ||
+	    !ServesChildren(compiled.images, wanted.images, info.images.size())) return false;
+	// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
+	if (compiled.images.size() != wanted.images.size() &&
+	    std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask)) return false;
+	// Each table's keys must fit before the next table's, and none may reach the words before them.
+	const auto ours   = Tables(program, compiled, NoRoot);
+	const auto needed = Tables(program, wanted, FlatSize(snapshot));
+	const auto fixed  = needed.empty() ? FlatSize(snapshot) : needed.front().offset;
+	for (size_t i = 0; i < ours.size(); ++i) {
+		const auto room = i + 1u < ours.size() ? ours[i + 1u].offset - ours[i].offset : NoRoot;
+		if (i + 1u < ours.size() && ours[i + 1u].offset < ours[i].offset) return false;
+		if (fixed != NoRoot && ours[i].offset < fixed) return false;
+		const auto* table = FindTable(needed, ours[i]);
+		if (table != nullptr && room != NoRoot && table->length > room) return false;
+	}
+	return true;
+}
+
+void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& compiled,
+                 const ResourceSpecialization& wanted, ResourceSnapshot& snapshot) {
+	// A zero stride would leave the buffer bound, but reads through another shape must miss it.
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		if (compiled.buffers[i] != wanted.buffers[i] && EmptyShape(program.info.buffers[i], wanted.buffers[i]))
+			snapshot.buffers[i] = {.dword_count = 4u};
+	}
+	// Ordinals index a root's own children, so null entries follow each root's last one. No key
+	// maps to them.
+	const auto pad = [](const auto& ours, const auto& needed, size_t roots, uint32_t dwords,
+	                    std::vector<DescriptorValue>& descriptors) {
+		if (ours.size() == needed.size()) return;
+		const auto to = TableChildren(ours, roots), from = TableChildren(needed, roots);
+		std::vector<DescriptorValue> padded(ours.size(), DescriptorValue {.dword_count = dwords});
+		std::copy_n(descriptors.begin(), roots, padded.begin());
+		for (size_t root = 0; root < roots; ++root) {
+			for (size_t i = 0; i < from[root].size(); ++i) padded[to[root][i]] = descriptors[from[root][i]];
+		}
+		descriptors = std::move(padded);
+	};
+	pad(compiled.buffers, wanted.buffers, program.info.buffers.size(), 4u, snapshot.buffers);
+	pad(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images);
+	auto&      flat   = snapshot.flattened_srt;
+	const auto ours   = Tables(program, compiled, NoRoot);
+	const auto needed = Tables(program, wanted, FlatSize(&snapshot));
+	if (std::ranges::equal(ours, needed, [](const TableKeys& lhs, const TableKeys& rhs) {
+		    return lhs.kind == rhs.kind && lhs.root == rhs.root && lhs.offset == rhs.offset;
+	    })) return;
+	// Zeros fill the gaps, so a table without keys counts none.
+	const auto old = flat;
+	if (!needed.empty()) flat.resize(needed.front().offset);
+	for (const auto& table: ours) {
+		const auto* keys = FindTable(needed, table);
+		flat.resize(std::max<size_t>(flat.size(), table.offset + (keys != nullptr ? keys->length : 2u)), 0u);
+		if (keys != nullptr) std::copy_n(old.begin() + keys->offset, keys->length, flat.begin() + table.offset);
+	}
+}
+
+void MergeSpecializations(const ResourcePlan& program,
+                          std::span<const ResourceSpecialization* const> known,
+                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization) {
+	const auto& info   = program.info;
+	auto        merged = specialization;
+	auto        keys   = Tables(program, specialization, FlatSize(snapshot));
+	for (const auto* other: known) {
+		for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+			auto&       shape = merged.buffers[i];
+			const auto& theirs = other->buffers[i];
+			if (EmptyBuffer(program, i, shape, snapshot)) {
+				if (!EmptyShape(info.buffers[i], theirs) && !theirs.zero_stride_oob &&
+				    SameWhenEmpty(program, i, theirs, shape)) shape = theirs;
+			} else if (shape.packed_stride != theirs.packed_stride && EqualExceptStride(shape, theirs) &&
+			           PlainStride(program, i, shape) && PlainStride(program, i, theirs)) {
+				shape.packed_stride = BufferResource::RuntimeStride;
+			}
+		}
+		// A table takes the larger one's entries, if the smaller one's are the first of them.
+		const auto grow = [&](auto& ours, const auto& theirs, const auto& resources) {
+			const auto roots    = resources.size();
+			const auto children = TableChildren(ours, roots), more = TableChildren(theirs, roots);
+			auto       result   = ours;
+			result.resize(roots);
+			for (uint32_t root = 0; root < roots; ++root) {
+				bool larger = more[root].size() > children[root].size() && ServesShape(theirs[root], ours[root]);
+				for (size_t i = 0; larger && i < children[root].size(); ++i)
+					larger = ServesShape(theirs[more[root][i]], ours[children[root][i]]);
+				if constexpr (requires { ours[root].heap; }) {
+					if (children[root].empty() && ServesDirectImage(theirs[root], ours[root], root, snapshot)) {
+						result[root] = theirs[root];
+						larger       = true;
+					}
+				}
+				if (result[root].indirect_root == root && theirs[root].indirect_root == root &&
+				    result[root].indirect_search_iterations != 0u) {
+					result[root].indirect_search_iterations = std::max(
+					    result[root].indirect_search_iterations, theirs[root].indirect_search_iterations);
+				}
+				for (const auto child: larger ? more[root] : children[root])
+					result.push_back(larger ? theirs[child] : ours[child]);
+			}
+			ours = std::move(result);
+		};
+		grow(merged.buffers, other->buffers, info.buffers);
+		grow(merged.images, other->images, info.images);
+		for (const auto& table: Tables(program, *other, NoRoot)) {
+			const auto found = std::ranges::find_if(keys, [&](const TableKeys& mine) {
+				return mine.kind == table.kind && mine.root == table.root;
+			});
+			if (found == keys.end()) keys.push_back(table);
+			else if (found->length == NoRoot) found->length = table.length;
+			else if (table.length != NoRoot) found->length = std::max(found->length, table.length);
+		}
+	}
+	const auto pad = [](auto& ours, size_t roots) {
+		const auto children = TableChildren(ours, roots);
+		const auto old      = ours;
+		ours.resize(roots);
+		for (uint32_t root = 0; root < roots; ++root) {
+			for (const auto child: children[root]) ours.push_back(old[child]);
+			if (!children[root].empty() && CanPad(old[root]))
+				ours.insert(ours.end(), TableCapacity(children[root].size()) - children[root].size(),
+				            old[children[root].back()]);
+		}
+	};
+	pad(merged.buffers, info.buffers.size());
+	if (std::ranges::none_of(merged.images, &ResourceSpecialization::Image::fmask)) pad(merged.images, info.images.size());
+	// The keys need the same room, and a search enough steps for it.
+	uint32_t next = NoRoot;
+	for (const auto& table: keys) next = std::min(next, table.offset);
+	const auto place = [&](uint32_t kind, auto& resources, size_t roots) {
+		for (uint32_t i = 0; i < roots; ++i) {
+			auto& root = resources[i];
+			if (root.indirect_root != i) continue;
+			const auto* table = FindTable(keys, {.kind = kind, .root = i});
+			const auto  words = TableCapacity(table == nullptr || table->length == NoRoot ? 1u : table->length);
+			root.indirect_mapping_offset = next;
+			if (root.indirect_search_iterations != 0u)
+				root.indirect_search_iterations = std::max<uint32_t>(root.indirect_search_iterations,
+				                                                     std::bit_width((words - 1u) / 2u));
+			next += words;
+		}
+	};
+	place(0u, merged.buffers, info.buffers.size());
+	place(1u, merged.images, info.images.size());
+	place(2u, merged.samplers, info.samplers.size());
+	// The entries of an image heap repeat their root's offset.
+	for (auto& image: merged.images) {
+		if (image.heap && image.indirect_root != NoRoot)
+			image.indirect_mapping_offset = merged.images[image.indirect_root].indirect_mapping_offset;
+	}
+	if (ServesSpecialization(program, merged, specialization, snapshot)) specialization = std::move(merged);
+}
+
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 	// Mirrors BuildResourceSpecialization for sampled roots: entries it would reject, entries of
 	// another dimension and entries that need shader-side conversion read as null instead of

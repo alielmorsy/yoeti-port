@@ -1468,6 +1468,271 @@ void TestIndirectImageSamplerClasses(bool mixed) {
   }
 }
 
+Libs::Graphics::ShaderRecompiler::IR::DescriptorValue BufferDescriptor(uint32_t stride,
+                                                                        uint32_t records) {
+  return {.dwords = {0x1000u, stride << 16u, records, 0u}, .dword_count = 4u};
+}
+
+void TestEmptyBufferSharesModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Shape = ResourceSpecialization::Buffer;
+  const auto plan = [](MemoryInfo memory) {
+    ResourcePlan result;
+    result.stage = ShaderType::Compute;
+    result.info.buffers.push_back({.read = true, .formatted = memory.formatted});
+    memory.kind = ResourceKind::Buffer;
+    result.memory_info.push_back(memory);
+    return result;
+  };
+  const Shape null_shape{.descriptor_swizzle = 0u, .zero_stride_oob = true};
+  // X from memory, W constant 1.
+  const Shape bound{.packed_stride = 8u, .descriptor_format = Prospero::BufferFormat::k32Float,
+                    .descriptor_swizzle = DstSel(4, 0, 0, 1)};
+  const ResourceSpecialization compiled{.buffers = {bound}}, wanted{.buffers = {null_shape}};
+  const auto serves = [&](const ResourcePlan &p, const DescriptorValue &descriptor) {
+    const ResourceSnapshot snapshot{.buffers = {descriptor}};
+    return ServesSpecialization(p, compiled, wanted, &snapshot);
+  };
+  const auto reads = [](uint32_t components, bool typed = false, uint32_t bits = 32u) {
+    return MemoryInfo{.data_dwords = bits == 16u ? (components + 1u) / 2u : components,
+                      .data_bits = bits, .component_count = components, .typed = typed,
+                      .formatted = true};
+  };
+  const DescriptorValue null{.dword_count = 4u};
+  Check(serves(plan({.data_dwords = 4u}), null), "a raw null buffer needed its own module");
+  Check(serves(plan(reads(3u)), null), "a formatted null buffer needed its own module");
+  Check(serves(plan(reads(4u, true)), null), "a typed load does not read the constant channel");
+  // The bound shape returns 1 out of bounds where the null descriptor's module returns 0.
+  Check(!serves(plan(reads(4u)), null), "a constant-one channel was read through the wrong shape");
+  Check(!serves(plan(reads(4u, false, 16u)), null) && serves(plan(reads(3u, false, 16u)), null),
+        "D16 loads checked the wrong channels");
+  Check(serves(plan({.data_dwords = 1u}), BufferDescriptor(8u, 0u)),
+        "a buffer without records needed its own module");
+  // The reverse: a module built for the null shape has no reads left.
+  const ResourceSnapshot live{.buffers = {BufferDescriptor(8u, 4u)}};
+  Check(!ServesSpecialization(plan({.data_dwords = 1u}), wanted, compiled, &live),
+        "a bound buffer used the null module");
+
+  // A new variant takes the known shape of what it leaves empty, and only of that.
+  ResourcePlan two = plan({.data_dwords = 1u});
+  two.descriptor_sources.resize(1u);
+  two.info.buffers.push_back(two.info.buffers[0]);
+  const Shape raw{.packed_stride = 16u};
+  const Shape other_raw{.packed_stride = 32u};
+  const ResourceSnapshot snapshot{.buffers = {null, BufferDescriptor(32u, 4u)}};
+  const ResourceSpecialization earlier{.buffers = {raw, null_shape}};
+  const std::array known{&earlier};
+  ResourceSpecialization merged{.buffers = {null_shape, other_raw}};
+  MergeSpecializations(two, known, &snapshot, merged);
+  Check(merged.buffers == std::vector{raw, other_raw}, "merged variant has the wrong shapes");
+
+  // A bound buffer whose zero stride puts every read out of bounds must not be read through the
+  // other shape, so its descriptor goes.
+  ResourceSnapshot zero_stride{.buffers = {BufferDescriptor(0u, 64u), BufferDescriptor(32u, 4u)}};
+  const ResourceSpecialization seen{.buffers = {null_shape, other_raw}};
+  Check(ServesSpecialization(two, merged, seen, &zero_stride), "a zero stride needed its own module");
+  FitSnapshot(two, merged, seen, zero_stride);
+  Check(zero_stride.buffers == snapshot.buffers, "a zero-stride buffer stayed bound");
+  // Writes would reach a bound buffer, and scalar reads ignore the stride.
+  for (const bool scalar : {false, true}) {
+    auto kept = plan({.data_dwords = 1u});
+    kept.info.buffers[0].written = !scalar;
+    kept.info.buffers[0].scalar = scalar;
+    const ResourceSnapshot bound_zero{.buffers = {BufferDescriptor(0u, 64u)}};
+    Check(!ServesSpecialization(kept, {.buffers = {raw}}, {.buffers = {null_shape}}, &bound_zero) &&
+              ServesSpecialization(kept, {.buffers = {raw}}, {.buffers = {null_shape}}, &snapshot),
+          "a live buffer was taken for an empty one");
+  }
+}
+
+void TestRuntimeStrideSharesModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Shape = ResourceSpecialization::Buffer;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.descriptor_sources.resize(1u);
+  plan.info.buffers.push_back({.read = true, .written = true});
+  const ResourceSnapshot snapshot{.buffers = {BufferDescriptor(4u, 64u)}};
+  const auto merge = [&](Shape known, Shape wanted) {
+    const ResourceSpecialization earlier{.buffers = {known}};
+    const std::array list{&earlier};
+    ResourceSpecialization result{.buffers = {wanted}};
+    MergeSpecializations(plan, list, &snapshot, result);
+    return result;
+  };
+  const Shape eight{.packed_stride = 8u}, four{.packed_stride = 4u};
+  const auto merged = merge(eight, four);
+  Check(merged.buffers[0].packed_stride == BufferResource::RuntimeStride, "two strides stayed baked");
+  Check(merge(four, four).buffers[0] == four, "a single stride was not baked");
+  for (const uint32_t stride : {1u, 4u, 8u, 0x3fffu}) {
+    Check(ServesSpecialization(plan, merged, {.buffers = {{.packed_stride = stride}}}, &snapshot),
+          "a runtime stride did not serve a stride");
+  }
+  Check(!ServesSpecialization(plan, {.buffers = {eight}}, {.buffers = {four}}, &snapshot),
+        "a baked stride served another");
+  // Swizzled and thread-id addressing, another format, and records of an indexed table stay baked.
+  const uint32_t swizzled = 4u | 1u << 14u, thread_id = 4u | 1u << 20u;
+  for (const auto stride : {swizzled, thread_id}) {
+    const Shape shape{.packed_stride = stride};
+    Check(merge(eight, shape).buffers[0] == shape && merge(shape, four).buffers[0] == four &&
+              !ServesSpecialization(plan, merged, {.buffers = {shape}}, &snapshot),
+          "a stride with other addressing was read at runtime");
+  }
+  Shape formatted = four;
+  formatted.descriptor_format = Prospero::BufferFormat::k32Float;
+  Check(merge(eight, formatted).buffers[0] == formatted, "shapes of two formats were merged");
+  plan.descriptor_sources[0].indirect_descriptor.emplace();
+  Check(merge(eight, four).buffers[0] == four &&
+            !ServesSpecialization(plan, merged, {.buffers = {four}}, &snapshot),
+        "a table record's stride was read at runtime");
+}
+
+void TestTableCapacitySharesModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.info.buffers.resize(1u);
+  plan.info.images.resize(1u);
+  plan.info.samplers.resize(1u);
+  // One flattened word, then each table: a count and one ordinal per key.
+  const auto table = [](uint32_t entries, ResourceSnapshot &snapshot) {
+    ResourceSpecialization result;
+    snapshot = {.buffers = {DescriptorValue{.dword_count = 4u}}, .flattened_srt = {77u, entries}};
+    result.buffers.push_back({.zero_stride_oob = true, .indirect_root = 0u, .indirect_mapping_offset = 1u});
+    for (uint32_t i = 1; i <= entries; ++i) {
+      snapshot.buffers.push_back(BufferDescriptor(4u, i));
+      snapshot.flattened_srt.push_back(i);
+      result.buffers.push_back({.packed_stride = 4u, .indirect_root = 0u});
+    }
+    for (const uint32_t word : {1u, 501u}) snapshot.flattened_srt.push_back(word);
+    result.images.push_back({.indirect_root = 0u, .indirect_mapping_offset = entries + 2u});
+    for (const uint32_t word : {1u, 601u}) snapshot.flattened_srt.push_back(word);
+    result.samplers.push_back({.indirect_root = 0u, .indirect_mapping_offset = entries + 4u});
+    return result;
+  };
+  ResourceSnapshot small_snapshot, large_snapshot;
+  const auto small = table(2u, small_snapshot), large = table(5u, large_snapshot);
+  Check(ServesSpecialization(plan, large, small, &small_snapshot) &&
+            !ServesSpecialization(plan, small, large, &large_snapshot),
+        "table capacity was compared the wrong way");
+  auto snapshot = small_snapshot;
+  FitSnapshot(plan, large, small, snapshot);
+  auto buffers = small_snapshot.buffers;
+  buffers.resize(large.buffers.size(), {.dword_count = 4u});
+  Check(snapshot.buffers == buffers, "unused table entries are not null descriptors");
+  // Every table keeps its live count and keys at the place the module reads them from.
+  Check(snapshot.flattened_srt == std::vector<uint32_t>{77u, 2u, 1u, 2u, 0u, 0u, 0u, 1u, 501u, 1u, 601u},
+        "tables moved to the wrong place");
+
+  auto other = large;
+  other.buffers.back().packed_stride = 8u;
+  Check(ServesSpecialization(plan, other, small, &small_snapshot), "an unused entry's shape mattered");
+  other.buffers[1].packed_stride = 8u;
+  Check(!ServesSpecialization(plan, other, small, &small_snapshot), "a used entry changed its shape");
+  other = large;
+  other.images[0].cube = true;
+  Check(!ServesSpecialization(plan, other, small, &small_snapshot), "an image changed its shape");
+  other = large;
+  other.buffers[0].indirect_search_iterations = 3u;
+  Check(!ServesSpecialization(plan, other, small, &small_snapshot), "the key search changed");
+  other = large;
+  other.images[0].indirect_mapping_offset = 3u;
+  Check(!ServesSpecialization(plan, other, small, &small_snapshot), "tables overlapped");
+
+  // Merging leaves room for the variants it was made from and the next larger ones.
+  auto merged = small;
+  const std::array known{&large};
+  MergeSpecializations(plan, known, &small_snapshot, merged);
+  ResourceSnapshot next_snapshot;
+  const auto next = table(9u, next_snapshot);
+  Check(merged.buffers.size() == 17u && ServesSpecialization(plan, merged, small, &small_snapshot) &&
+            ServesSpecialization(plan, merged, large, &large_snapshot) &&
+            ServesSpecialization(plan, merged, next, &next_snapshot),
+        "a merged table does not serve its growth");
+  FitSnapshot(plan, merged, next, next_snapshot);
+  const auto &flat = next_snapshot.flattened_srt;
+  const auto image = merged.images[0].indirect_mapping_offset;
+  const auto sampler = merged.samplers[0].indirect_mapping_offset;
+  Check(next_snapshot.buffers.size() == 17u && flat[1] == 9u && flat[10] == 9u && flat[11] == 0u &&
+            flat[image] == 1u && flat[image + 1u] == 501u && flat[sampler] == 1u && flat[sampler + 1u] == 601u,
+        "a grown table lost its keys");
+}
+
+void TestSearchedImageTablesShareModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Image = ResourceSpecialization::Image;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.info.images.resize(2u);
+  // Two tables of sorted {key, ordinal} pairs after one flattened word; zero entries need none.
+  const auto tables = [](uint32_t first, uint32_t second, ResourceSnapshot &snapshot) {
+    ResourceSpecialization result{.images = {Image{}, Image{}}};
+    snapshot = {.images = {DescriptorValue{.dword_count = 8u}, DescriptorValue{.dword_count = 8u}},
+                .flattened_srt = {77u}};
+    for (const auto [root, count] : {std::pair{0u, first}, std::pair{1u, second}}) {
+      if (count == 0u) continue;
+      result.images[root].indirect_root = root;
+      result.images[root].indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+      result.images[root].indirect_search_iterations = std::bit_width(count);
+      snapshot.flattened_srt.push_back(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        snapshot.flattened_srt.push_back(root * 1000u + i * 4u);
+        snapshot.flattened_srt.push_back(i);
+        if (i == 0u) continue;
+        result.images.push_back({.indirect_root = root});
+        snapshot.images.push_back({.dwords = {root * 1000u + i}, .dword_count = 8u});
+      }
+    }
+    return result;
+  };
+  ResourceSnapshot small_snapshot, large_snapshot, direct_snapshot;
+  const auto small = tables(2u, 3u, small_snapshot), large = tables(6u, 2u, large_snapshot);
+  const auto direct = tables(0u, 3u, direct_snapshot);
+  auto merged = small;
+  const std::array known{&large};
+  MergeSpecializations(plan, known, &small_snapshot, merged);
+  for (auto [wanted, snapshot] : {std::pair{&small, &small_snapshot}, std::pair{&large, &large_snapshot},
+                                  std::pair{&direct, &direct_snapshot}}) {
+    Check(ServesSpecialization(plan, merged, *wanted, snapshot), "an image table needed its own module");
+    const auto before = *snapshot;
+    FitSnapshot(plan, merged, *wanted, *snapshot);
+    Check(snapshot->images.size() == merged.images.size(), "image tables have the wrong size");
+    // Search as the shader does, with the merged module's steps.
+    for (uint32_t root = 0; root < 2u; ++root) {
+      const auto &flat = snapshot->flattened_srt;
+      const auto base = merged.images[root].indirect_mapping_offset;
+      const auto old = wanted->images[root].indirect_root == root
+                           ? before.flattened_srt[wanted->images[root].indirect_mapping_offset] : 0u;
+      Check(flat[base] == old, "a table lost its count");
+      for (uint32_t key = root * 1000u; key < root * 1000u + 32u; ++key) {
+        uint32_t low = 0u, high = flat[base];
+        for (uint32_t step = 0; step < merged.images[root].indirect_search_iterations; ++step) {
+          const bool active = low < high;
+          const auto mid = (low + high) / 2u;
+          const bool less = flat[base + 1u + (active ? mid : 0u) * 2u] < key;
+          if (active && less) low = mid + 1u;
+          if (active && !less) high = mid;
+        }
+        const bool match = low < flat[base] && flat[base + 1u + low * 2u] == key;
+        const bool listed = key % 4u == 0u && (key - root * 1000u) / 4u < old;
+        Check(match == listed && (!match || flat[base + 2u + low * 2u] == (key - root * 1000u) / 4u),
+              "a key found the wrong entry");
+      }
+    }
+  }
+  // Heap and direct images stay apart, and so do images of another kind.
+  auto other = merged;
+  other.images[0].heap = true;
+  Check(!ServesSpecialization(plan, other, direct, &direct_snapshot), "a heap served a direct image");
+  other = merged;
+  other.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+  Check(!ServesSpecialization(plan, other, direct, &direct_snapshot), "a direct image changed its class");
+}
+
 void TestShaderCacheRecords() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   // Equivalent selector domains share one key group, which a load rebuilds.
@@ -1546,6 +1811,10 @@ int main() {
   TestSignedStorageSpecialization();
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
+  TestEmptyBufferSharesModule();
+  TestRuntimeStrideSharesModule();
+  TestTableCapacitySharesModule();
+  TestSearchedImageTablesShareModule();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;

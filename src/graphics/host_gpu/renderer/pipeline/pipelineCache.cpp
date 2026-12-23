@@ -470,7 +470,35 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 		return &candidate;
 	}
-	return nullptr;
+	if constexpr (HasCalls) return nullptr;
+	// Graphics stages share push data and pipeline keys, so only compute reuses other variants.
+	if (resource_plan.stage != ShaderType::Compute) return nullptr;
+	ShaderModule* best = nullptr;
+	for (auto& candidate: modules) {
+		const auto& layout = candidate.info.bindings;
+		// The smallest table binds the fewest unused descriptors; the oldest module wins a tie.
+		if ((best == nullptr ||
+		     candidate.specialization.buffers.size() < best->specialization.buffers.size()) &&
+		    layout.push_data_start_dword ==
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		    ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
+		                                               specialization, &resources)) {
+			best = &candidate;
+		}
+	}
+	if (best != nullptr) {
+		ShaderRecompiler::IR::FitSnapshot(resource_plan, best->specialization, specialization, resources);
+	}
+	return best;
+}
+
+void PipelineCache::Program::GeneralizeSpecialization() {
+	if (resource_plan.stage != ShaderType::Compute || call_source != nullptr || modules.empty()) return;
+	const auto wanted = specialization;
+	std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> known;
+	for (const auto& module: modules) known.push_back(&module.specialization);
+	ShaderRecompiler::IR::MergeSpecializations(resource_plan, known, &resources, specialization);
+	ShaderRecompiler::IR::FitSnapshot(resource_plan, specialization, wanted, resources);
 }
 
 PipelineCache::CompiledModule PipelineCache::CompileInputs(
@@ -640,7 +668,7 @@ std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleI
 	}
 	rebuilt.compiled = CompileInputs(key, options, std::move(translated), inputs.specialization,
 	                                 inputs.push_data, {});
-	if (const auto& module = rebuilt.compiled.module; module.id != inputs.id) {
+	if (const auto& module = rebuilt.compiled.module; inputs.id != 0 && module.id != inputs.id) {
 		PipelineCacheLog("Shader list: skipping shader 0x{:016x}, module {:016x} became {:016x}",
 		                 inputs.hash, inputs.id, module.id);
 		m_graphics.device.destroyShaderModule(module.module, nullptr);
@@ -780,6 +808,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
+	entry->second.GeneralizeSpecialization();
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
 	                          push_data));
 }
@@ -943,7 +972,7 @@ void PipelineCache::WriteDriverCache() {
 			break;
 		}
 		// The cache only grows, so the same size means the file already holds everything.
-		if (size == m_driver_cache_size) {
+		if (size == m_driver_cache_size && Common::File::IsFileExisting(m_driver_cache_path)) {
 			PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
 			return;
 		}

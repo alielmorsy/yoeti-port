@@ -7,6 +7,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +15,8 @@
 #include <fmt/format.h>
 #include <optional>
 #include <ranges>
+#include <unordered_set>
+#include <utility>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -39,8 +42,9 @@ struct Frame {
 };
 
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
-// Bump when serialized record layouts or ShaderRecompiler IR serialization changes.
-constexpr uint64_t kShaderStoreVersion = 3;
+// Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
+// same guest shader gives other SPIR-V or another resource plan: the store holds both.
+constexpr uint64_t kShaderStoreVersion = 4;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
@@ -228,6 +232,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		listed_pipelines = LoadShaderList(stop);
 	}
 
+	DropServedModules();
+	MergeListedModules(stop);
 	const auto modules = MapModules();
 	SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
 	                            static_cast<uint32_t>(modules.size() - 1));
@@ -299,6 +305,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	const auto                              loaded = MapModules();
 	std::vector<ModuleInputs>               missing;
 	std::vector<const GraphicsPipelineKey*> pipelines;
+	std::unordered_set<ProgramKey, ProgramKeyHash> sources;
 	uint32_t                                found = 0, cached = 0, skipped = 0;
 	auto                                    records = std::span<const uint8_t>(bytes);
 	std::vector<uint8_t>                    raw;
@@ -317,6 +324,13 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			case Record::ModuleInputs: {
 				ModuleInputs inputs;
 				IoInputs(reader, inputs);
+				if (complete() && inputs.stage == ShaderType::Compute) {
+					ProgramKey key {.stage           = inputs.stage,
+					                .hash            = inputs.hash,
+					                .user_data_count = inputs.user_data_count};
+					BuildStageStaticKey(inputs.compute, key.static_state);
+					if (sources.insert(key).second) m_listed_sources.push_back({std::move(key), inputs});
+				}
 				if (!complete()) {
 					skipped++;
 				} else if (!m_listed.insert(inputs.id).second || loaded.contains(inputs.id)) {
@@ -521,6 +535,95 @@ void PipelineCache::ListLayout(uint64_t key, const ShaderTessellationInputInfo& 
 	if (m_list != nullptr && m_listed.insert(key).second) {
 		m_list->Append(LayoutRecord(key, layout));
 	}
+}
+
+void PipelineCache::MergeListedModules(std::stop_token stop) {
+	using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
+	auto                      sources = std::exchange(m_listed_sources, {});
+	std::vector<ModuleInputs> merges;
+	for (auto& [key, inputs]: sources) {
+		const auto found = m_program_cache.find(key);
+		// Two variants are both compiled already; from three on, more combinations are likely.
+		if (found == m_program_cache.end() || found->second.modules.size() < 3u ||
+		    found->second.call_source != nullptr) {
+			continue;
+		}
+		const auto& [program_key, program] = *found;
+		std::vector<const Specialization*> variants;
+		for (const auto& module: program.modules) {
+			variants.push_back(&module.specialization);
+		}
+		// Shapes come from the variant with the fewest empty buffers. The order does not depend on
+		// that of the records, so that every start gives the same module.
+		const auto empty = [](const Specialization* variant) {
+			return std::ranges::count_if(variant->buffers, [](const auto& buffer) {
+				return buffer.zero_stride_oob || buffer.scalar_empty;
+			});
+		};
+		std::ranges::sort(variants, {}, [&](const Specialization* variant) {
+			ShaderRecompiler::IR::Writer bytes;
+			IoAll(bytes, *variant);
+			return std::pair {empty(variant), XXH3_64bits(bytes.bytes.data(), bytes.bytes.size())};
+		});
+		auto merged = *variants.front();
+		ShaderRecompiler::IR::MergeSpecializations(program.resource_plan, std::span(variants).subspan(1),
+		                                           nullptr, merged);
+		// A module that already serves the merged variant is the merged one of an earlier start.
+		if (std::ranges::any_of(variants, [&](const Specialization* variant) {
+			    return ShaderRecompiler::IR::ServesSpecialization(program.resource_plan, *variant, merged,
+			                                                      nullptr);
+		    })) {
+			continue;
+		}
+		inputs.id             = 0;
+		inputs.specialization = std::move(merged);
+		merges.push_back(std::move(inputs));
+	}
+	std::vector<std::optional<RebuiltModule>> results(merges.size());
+	Common::ParallelFor(merges.size(), [&](size_t i) {
+		if (!stop.stop_requested()) results[i] = RebuildModule(merges[i]);
+	});
+	uint32_t merged = 0;
+	for (size_t i = 0; i < merges.size(); ++i) {
+		if (!results[i]) {
+			continue;
+		}
+		auto& compiled = results[i]->compiled;
+		auto& program  = m_program_cache.at(results[i]->key);
+		StoreModule(results[i]->key, program, compiled.module, compiled.spirv);
+		merges[i].id = compiled.module.id;
+		ListInputs(merges[i]);
+		program.modules.push_back(std::move(compiled.module));
+		merged++;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("Shader list: merged the variants of {} compute shaders\n", merged));
+	DropServedModules();
+}
+
+void PipelineCache::DropServedModules() {
+	uint32_t dropped = 0;
+	for (auto& [key, program]: m_program_cache) {
+		if (key.stage != ShaderType::Compute || program.call_source != nullptr) {
+			continue;
+		}
+		auto& modules = program.modules;
+		for (size_t i = 0; i < modules.size();) {
+			const auto& module = modules[i];
+			if (std::ranges::none_of(modules, [&](const ShaderModule& other) {
+				    return &other != &module && ShaderRecompiler::IR::ServesSpecialization(
+				                                    program.resource_plan, other.specialization,
+				                                    module.specialization, nullptr);
+			    })) {
+				i++;
+				continue;
+			}
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+			modules.erase(modules.begin() + static_cast<ptrdiff_t>(i));
+			dropped++;
+		}
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("Shader cache: {} compute modules are served by others\n", dropped));
 }
 
 PipelineCache::ModuleMap PipelineCache::MapModules() const {

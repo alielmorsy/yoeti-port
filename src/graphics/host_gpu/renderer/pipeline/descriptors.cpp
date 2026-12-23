@@ -930,9 +930,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	auto stride_dword = layout.MemoryStrideDword();
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
+		if (resource.packed_stride == ShaderRecompiler::IR::BufferResource::RuntimeStride) {
+			const auto& descriptor = snapshot.buffers[static_cast<size_t>(&resource - program.info.buffers.data())];
+			prepared.shader_data[stride_dword++] =
+			    DecodeNativeDescriptor<ShaderBufferResource>(descriptor).Stride();
+		}
 		uint32_t buffer_offset = 0;
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset);

@@ -52166,6 +52166,11 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     cache.Save();
     Require(name, "driver cache at exit", std::filesystem::exists(driver_cache),
             "Save() returned before the changed driver cache was written");
+    std::filesystem::resize_file(driver_cache, 1);
+    PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/false);
+    cache.Save();
+    Require(name, "unchanged driver cache", std::filesystem::file_size(driver_cache) == 1,
+            "a driver cache that did not grow was written again");
   }
   std::filesystem::remove_all(store.parent_path());
   Require(name, "release",

@@ -71,6 +71,11 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		// A null entry of an indirect table, such as the ones that pad it, writes nothing.
+		if (descriptor.Base48() == 0u && resource.indirect_root != i &&
+		    resource.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+			continue;
+		}
 		const bool  meta       = cache.IsMeta(descriptor.Base48());
 		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
 		// fully overwritten, and writes to other memory must still happen.

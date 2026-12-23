@@ -115,6 +115,8 @@ struct ExportInfo {
 
 struct BufferResource {
 	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
+	// A packed stride no descriptor has: the module takes the stride from its shader data.
+	static constexpr uint32_t RuntimeStride    = 1u << 31u;
 
 	uint32_t               source             = 0;
 	uint32_t               descriptor_index   = UINT32_MAX;
@@ -525,17 +527,20 @@ struct Bindings {
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	uint32_t memory_offset_dword = 0;
+	uint32_t runtime_strides     = 0; // Bound buffers with BufferResource::RuntimeStride.
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
-	// reads 0 for ranges of 2 GiB or more on NVIDIA.
+	// reads 0 for ranges of 2 GiB or more on NVIDIA. The runtime strides follow, in the order of
+	// the shader's buffers.
 	[[nodiscard]] uint32_t MemorySizeDword() const {
 		return memory_offset_dword +
 		       (descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] + 3u) / 4u;
 	}
-	[[nodiscard]] uint32_t ShaderDataDwords() const {
+	[[nodiscard]] uint32_t MemoryStrideDword() const {
 		return MemorySizeDword() +
 		       descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)];
 	}
+	[[nodiscard]] uint32_t ShaderDataDwords() const { return MemoryStrideDword() + runtime_strides; }
 	[[nodiscard]] bool UsesPushData() const {
 		return push_data_start_dword != PushData::NoStart;
 	}

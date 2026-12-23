@@ -267,6 +267,10 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	for (const auto& buffer: info.buffers) {
+		bindings.runtime_strides += buffer.descriptor_index != UINT32_MAX &&
+		                            buffer.packed_stride == IR::BufferResource::RuntimeStride;
+	}
 	bindings.push_data_start_dword =
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =

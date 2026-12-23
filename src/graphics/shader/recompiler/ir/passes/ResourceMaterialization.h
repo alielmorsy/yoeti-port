@@ -70,6 +70,24 @@ bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePl
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
+// Whether a module compiled for one specialization gives what another asks for. It may differ in
+// the shape of a buffer whose descriptor is empty, since any shape reads and writes such a buffer
+// alike, in strides it takes at runtime, and may have room for more entries and keys in indirect
+// tables. Without a snapshot, only shapes that are always empty count as such.
+bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
+                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot);
+
+// Changes a snapshot to the layout of the module that serves its specialization.
+void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& compiled,
+                 const ResourceSpecialization& wanted, ResourceSnapshot& snapshot);
+
+// Changes a specialization that needs a new module so that the module also serves the known ones as
+// far as it can: an empty buffer takes the shape they have for it, strides that differ are taken at
+// runtime, and indirect tables get room to grow. The module serves the original either way.
+void MergeSpecializations(const ResourcePlan& program,
+                          std::span<const ResourceSpecialization* const> known,
+                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization);
+
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
 

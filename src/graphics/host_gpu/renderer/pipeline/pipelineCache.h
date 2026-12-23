@@ -237,6 +237,8 @@ private:
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		// Makes a new variant's module serve later variants too.
+		void GeneralizeSpecialization();
 	};
 
 	struct ProgramKey {
@@ -277,6 +279,11 @@ private:
 		ShaderComputeInputInfo                       compute;
 	};
 
+	struct ListedSource {
+		ProgramKey   key;
+		ModuleInputs inputs; // Of any variant.
+	};
+
 	struct CompiledModule {
 		ShaderModule          module;
 		std::vector<uint32_t> spirv;
@@ -299,6 +306,7 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::filesystem::path         m_shader_store_path;
 	std::filesystem::path         m_shader_list_path;
+	std::vector<ListedSource>     m_listed_sources; // Compute programs, until the warm-up is done.
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
@@ -354,6 +362,12 @@ private:
 	// These two also add to the shader list.
 	void StorePipeline(const GraphicsPipelineKey& key);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
+	// Compiles one module for the listed variants of a compute program that differ only in what a
+	// module can serve together.
+	void MergeListedModules(std::stop_token stop);
+	// Forgets the compute modules that another one of their program serves, so that they need no
+	// pipeline. They stay in the shader store and the shader list.
+	void DropServedModules();
 	// Every module by id, with id 0 naming an absent stage.
 	[[nodiscard]] ModuleMap MapModules() const;
 	// False when a stage id of the key is not in `modules`.
