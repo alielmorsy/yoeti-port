@@ -67,6 +67,10 @@ std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan);
 bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
+// Lists the GPU-written ranges MaterializeResources would wait for, without waiting, using the image
+// heap or keeping a result. Reads that depend on a missing word show up once that word is there.
+void ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
+                    std::vector<std::pair<uint64_t, uint64_t>>& missing);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 

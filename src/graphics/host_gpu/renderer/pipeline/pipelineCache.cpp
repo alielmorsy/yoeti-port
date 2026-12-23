@@ -194,8 +194,15 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
 	PerfDiag::g_reader = {ShaderRecompiler::IR::LastWalkedShader(), 0};
-	return !values.empty() &&
-	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
+	if (values.empty()) {
+		return false;
+	}
+	if (Libs::LibKernel::Memory::NeedsGpuReadback(address, values.size_bytes()) &&
+	    ShaderRecompiler::IR::MissSrtRead(address, values.size_bytes())) {
+		std::ranges::fill(values, 0u);
+		return true;
+	}
+	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
 // The host itself reads the flattened words that hold global memory and TLAS addresses.
@@ -718,7 +725,8 @@ void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& inpu
 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
-                                              ShaderRecompiler::IR::PushData::Window& push_data) {
+                                              ShaderRecompiler::IR::PushData::Window& push_data,
+                                              std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -758,7 +766,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
-			module = cached.FindModule<false>(runtime, push_data);
+			if (missing != nullptr && cached.needs_readbacks) {
+				ShaderRecompiler::IR::ProbeResources(cached.resource_plan, runtime, *missing);
+				if (!missing->empty()) return nullptr;
+			}
+			auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
+			needed       = false;
+			module       = cached.FindModule<false>(runtime, push_data);
+			cached.needs_readbacks |= needed;
 		}
 		if (module != nullptr) return bind(*module);
 	}
@@ -1246,12 +1261,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 }
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
-                                                     ShaderComputeInputInfo&      input_info) {
+                                                     ShaderComputeInputInfo&      input_info,
+                                                     std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 	input_info.host_subgroup_size = ComputeSubgroupSize(m_graphics);
 	const auto        params      = PrepareProgram(regs, input_info);
 	input_info.lds_storage = ComputeLdsInStorage(m_graphics, input_info);
 	ShaderRecompiler::IR::PushData::Window push_data;
-	const auto* module = GetProgram(params, input_info, push_data);
+	const auto* module = GetProgram(params, input_info, push_data, missing);
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
 	                     module->info.info.reads_queue_id);

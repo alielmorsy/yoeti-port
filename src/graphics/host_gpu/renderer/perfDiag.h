@@ -152,6 +152,15 @@ struct WriteHistory {
 		std::chrono::steady_clock::time_point start;
 		std::chrono::steady_clock::duration   waited {}; // Queues suspended; others can run.
 	} cond_exec;
+	// Queues suspended until the host can read GPU-written words: graphics, then async compute.
+	struct Suspended {
+		uint32_t                            count   = 0;
+		uint32_t                            starved = 0; // No other queue had work for a while.
+		std::chrono::steady_clock::duration waited {}, idle {}; // Idle: with nothing else to do.
+		uint32_t                            waiting  = 0; // Right now.
+		bool                                starving = false;
+	};
+	std::array<Suspended, 2> suspended;
 };
 
 struct Reader {
@@ -507,6 +516,18 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             std::chrono::duration<double, std::milli>(
 	                 std::exchange(history.cond_exec.waited, {})).count() / seconds);
 	history.cond_exec.count = history.cond_exec.no_effect = history.cond_exec.skipped = 0;
+	std::fprintf(out, "  SUSPENDED_QUEUES for GPU-written words:");
+	for (size_t i = 0; i < history.suspended.size(); ++i) {
+		auto& queue = history.suspended[i];
+		const auto ms = [&](auto& time) {
+			return std::chrono::duration<double, std::milli>(std::exchange(time, {})).count() / seconds;
+		};
+		const auto waited = ms(queue.waited), idle = ms(queue.idle);
+		std::fprintf(out, "%s x%u %.1f ms/s, nothing else to do x%u %.1f ms/s",
+		             i == 0 ? " graphics" : " | async compute", std::exchange(queue.count, 0), waited,
+		             std::exchange(queue.starved, 0), idle);
+	}
+	std::fprintf(out, "\n");
 	std::fprintf(out, "  COMMAND_PROCESSOR_READS of GPU data:");
 	for (const auto& [opcode, read]: history.cp_reads) {
 		std::fprintf(out, " op 0x%02x x%u last 0x%llx", opcode, read.first,

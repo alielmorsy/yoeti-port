@@ -7673,6 +7673,58 @@ public:
       dispatch();
       Require(name, "GPU-written pointer", read(output + 4) == 99,
               "the host followed a stale pointer or the shader read a stale word behind it");
+      // A compute queue suspends for that pointer instead of blocking. Another queue runs on, and the
+      // dispatch follows the pointer that is there when it runs, rewritten or not.
+      CommandProcessor compute(context, 0x20);
+      compute.BufferInit();
+      compute.GetShCtx() = shaders;
+      constexpr uint64_t leaf = base + 0x30000,
+                         other_table = base + 0x20000, other_output = base + 0x90000;
+      *reinterpret_cast<uint64_t *>(other_table + 0x20) = leaf;
+      *reinterpret_cast<u32 *>(leaf + 0x8) = 500;
+      *reinterpret_cast<u32 *>(leaf + 0x208) = 600;
+      *reinterpret_cast<u32 *>(leaf + 0x308) = 700;
+      const std::array<u32, 5> packet{KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1,
+                                      0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT};
+      for (const bool rewritten : {false, true}) {
+        write(table + 0x20, static_cast<u32>(leaf + 0x200));
+        write(table + 0x24, static_cast<u32>(leaf >> 32u));
+        compute.BufferInit();
+        Pm4Execution execution;
+        auto result = compute.Process(execution, packet);
+        Require(name, "suspended for a shader input",
+                result == Pm4ProcessResult::Blocked && !execution.MadeProgress() &&
+                    cache.HasGpuDirtyBytes(table + 0x20, 8),
+                "a pointer still on the GPU did not suspend the queue");
+        shaders.SetCsUserSgpr(0, static_cast<u32>(other_table));
+        target.UpdateAddress48(other_output);
+        for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(12 + i, target.fields[i]);
+        processor.BufferInit(); // As GuestGpu does when it changes queues.
+        Pm4Execution other;
+        Require(name, "another queue runs",
+                processor.Process(other, packet) == Pm4ProcessResult::Complete &&
+                    cache.HasGpuDirtyBytes(other_output, 8),
+                "a suspended queue held another one");
+        if (rewritten) write(table + 0x20, static_cast<u32>(leaf + 0x300));
+        compute.BufferInit();
+        const auto start = std::chrono::steady_clock::now();
+        while (result == Pm4ProcessResult::Blocked &&
+               std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+          result = compute.Process(execution, packet);
+        }
+        Require(name, "resumed dispatch",
+                result == Pm4ProcessResult::Complete && read(output + 4) == (rewritten ? 700u : 600u) &&
+                    read(other_output + 4) == 500u,
+                "a resumed dispatch did not run, or used a stale pointer");
+      }
+      processor.BufferInit();
+      shaders.SetCsUserSgpr(0, static_cast<u32>(table));
+      target.UpdateAddress48(output);
+      for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(12 + i, target.fields[i]);
+      write(table + 0x20, static_cast<u32>(nested + 0x100));
+      write(table + 0x24, static_cast<u32>(nested >> 32u));
+      write(nested + 0x108, 99);
+      dispatch();
       Require(name, "no exceptions", PerfDiag::GetStats().srt_load_exceptions.load() == exceptions,
               "a walker load of a GPU-written page raised an exception");
 
@@ -7931,13 +7983,14 @@ public:
       });
       on_gpu([&] {
         auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
-        for (u32 fill = 0; fill < 2000; ++fill) buffer.Fill(buffer.Offset(base + 0x80000), 0x80000, fill);
-        write(0x60000, 600 + round);
+        for (u32 fill = 0; fill < 2000; ++fill) buffer.Fill(buffer.Offset(base + 0x80000), 0x60000, fill);
+        // Outside the guest page's copy window: a copy that covers the page must publish it first.
+        write(0xf0000, 600 + round);
         cache.StampGpuWrites();
         scheduler.Flush();
         waiting = true;
-        cache.ReadMemory(base + 0x60000, 4);
-        Require(name, "packet read", read(0x60000) == 600 + round, "the GPU thread's read was stale");
+        cache.ReadMemory(base + 0xf0000, 4);
+        Require(name, "packet read", read(0xf0000) == 600 + round, "the GPU thread's read was stale");
       });
     }
     Require(name, "served inside a packet", inside.load() != inside_before,
@@ -21396,6 +21449,12 @@ public:
                 "stencil acquisition lost bytes or overwrote the independent depth plane");
           }
         };
+        // The command processor copies guest stores in between packets.
+        const auto store_plane = [&] {
+          std::memcpy(reinterpret_cast<void *>(plane_address), plane_words.data(), plane_size);
+          context.GetBufferCache().EndDrawWindow();
+          context.GetBufferCache().ApplyHostStores();
+        };
         check_plane("GPU stencil buffer write", false);
         write_plane();
         vk::ClearValue stencil_again{};
@@ -21407,20 +21466,20 @@ public:
         for (uint32_t i = 0; i < texels; ++i) {
           plane_bytes[plane_offsets[i]] += 0x10;
         }
-        std::memcpy(reinterpret_cast<void *>(plane_address), plane_words.data(), plane_size);
+        store_plane();
         check_plane("CPU stencil plane write", false);
-        std::memcpy(reinterpret_cast<void *>(plane_address), plane_words.data(), plane_size);
+        store_plane();
         TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), plane_depth_id,
             {vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, stencil_again);
         for (uint32_t i = 0; i < texels; ++i) {
           plane_bytes[plane_offsets[i]] += 0x10;
         }
-        std::memcpy(reinterpret_cast<void *>(plane_address), plane_words.data(), plane_size);
+        store_plane();
         check_plane("CPU stencil write after native clear", false);
         for (uint32_t i = 0; i < texels; ++i) {
           plane_bytes[plane_offsets[i]] += 0x10;
         }
-        std::memcpy(reinterpret_cast<void *>(plane_address), plane_words.data(), plane_size);
+        store_plane();
         Require(name, "sampled stencil view",
                 texture_cache.FindTexture(plane_depth_id, sampled_plane) != nullptr,
                 "an associated stencil plane could not be sampled");

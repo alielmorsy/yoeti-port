@@ -294,7 +294,20 @@ void GpuTimer::EndBuffer() {
 	m_next     = (m_next + 1) % Blocks;
 }
 
+// KYTY_GPU_LABELS=1 names each draw and dispatch by shader hash for Nsight Graphics.
+static bool LabelsEnabled() {
+	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_LABELS");
+	return enabled;
+}
+
 uint32_t GpuTimer::BeginSpan(uint64_t shader) {
+	if (LabelsEnabled()) {
+		char name[24];
+		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
+		vk::DebugUtilsLabelEXT label {};
+		label.pLabelName = name;
+		m_scheduler.Current().Native().beginDebugUtilsLabelEXT(&label);
+	}
 	if (!m_open || m_blocks[m_next].shaders.size() >= m_spans) {
 		return 0;
 	}
@@ -307,6 +320,9 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader) {
 }
 
 void GpuTimer::EndSpan(uint32_t span) {
+	if (LabelsEnabled()) {
+		m_scheduler.Current().Native().endDebugUtilsLabelEXT();
+	}
 	if (span != 0) {
 		m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 		                                              m_pool, (m_next * m_spans + span) * 2 + 1);

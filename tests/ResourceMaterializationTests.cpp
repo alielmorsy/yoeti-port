@@ -1137,6 +1137,14 @@ void TestWalkerAsksBeforeLoading() {
         "a GPU-written word was not left to the GPU");
   FakeGuestMemory::gpu_written = base + page + 0x40u;
   Check(compare(8u, 2u, 6u).gpu_words.empty(), "a word the host needs was left to the GPU");
+  std::vector<std::pair<uint64_t, uint64_t>> missing;
+  t_srt_readbacks.needed = false;
+  ProbeResources(plan, asking, missing);
+  Check(missing == std::vector{std::pair{base + page + 0x40u, uint64_t{4}}} &&
+            !t_srt_readbacks.needed && t_srt_readbacks.missing == nullptr,
+        "a probe did not list the word the host needs, or read it");
+  Check(compare(8u, 2u, 6u).flat[8] == PageWord(base + page + 0x40u) && t_srt_readbacks.needed,
+        "a walk after a probe kept its zero, or its wait went unnoticed");
   FakeGuestMemory::gpu_written = 0;
 
   // The page closes and opens while the walk runs: a load asks, reads or traps, all the same.

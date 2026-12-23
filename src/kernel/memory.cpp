@@ -841,6 +841,7 @@ const void* PageWatchers() {
 uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr) {
 	namespace IR = Graphics::ShaderRecompiler::IR;
 	auto& stats  = Graphics::PerfDiag::GetStats();
+	const bool probe = IR::t_srt_readbacks.missing != nullptr;
 	stats.srt_load_calls.fetch_add(1, std::memory_order_relaxed);
 	if (vaddr < IR::SrtNullPageEnd) {
 		return 0;
@@ -848,8 +849,11 @@ uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr) {
 	uint32_t value = 0;
 	if (NeedsGpuReadback(vaddr, sizeof(value))) {
 		if (IR::DeferSrtWalkerLoad(rip, vaddr)) {
-			stats.gpu_srt_words.fetch_add(1, std::memory_order_relaxed);
+			stats.gpu_srt_words.fetch_add(probe ? 0 : 1, std::memory_order_relaxed);
 			return 1; // Nonzero, as the walker requires of a value left to the GPU.
+		}
+		if (IR::MissSrtRead(vaddr, sizeof(value))) {
+			return 0;
 		}
 		Graphics::PerfDiag::g_reader = {IR::LastWalkedShader(), IR::SrtWalkerLoadUses(rip)};
 	}

@@ -58,7 +58,6 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
-	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is submitted, and publishes the finished ones.
 	void                   CopyHotPages() {
@@ -70,6 +69,7 @@ public:
 		}
 	}
 	void                   PublishHotCopies();
+	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
@@ -300,7 +300,7 @@ private:
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
-	GuestTransfer* m_polled_readback = nullptr; // Of PollReadback.
+	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 };
 
 } // namespace Libs::Graphics

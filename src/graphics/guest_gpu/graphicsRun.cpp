@@ -664,7 +664,13 @@ void GuestGpu::ThreadRun(void* data) {
 						gpu->m_processing = true;
 					} else {
 						gpu->m_processing = false;
+						const auto idle_since = std::chrono::steady_clock::now();
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						for (auto& suspended: PerfDiag::GetWriteHistory().suspended) {
+							if (suspended.waiting == 0) continue;
+							suspended.idle += std::chrono::steady_clock::now() - idle_since;
+							suspended.starved += std::exchange(suspended.starving, true) ? 0 : 1;
+						}
 						for (auto& queue: gpu->m_queues) {
 							if (!queue.empty()) {
 								queue.front().blocked = false;
@@ -855,7 +861,23 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 }
 
 bool CommandProcessor::AwaitReadback(uint64_t address, uint64_t size) {
-	if (m_renderer.GetBufferCache().PollReadback(address, size)) {
+	auto& cache = m_renderer.GetBufferCache();
+	if (cache.PollReadback(address, size)) {
+		return true;
+	}
+	// A copy is dropped if the GPU writes the bytes again before it lands. Words that keep changing
+	// are read the blocking way.
+	constexpr auto MaxSuspension = std::chrono::milliseconds(100);
+	auto&          since         = g_current_execution->m_awaiting_since;
+	const auto     now           = std::chrono::steady_clock::now();
+	if (since == std::chrono::steady_clock::time_point {}) {
+		since           = now;
+		auto& suspended = PerfDiag::GetWriteHistory().suspended[IsAsyncComputeQueue() ? 1 : 0];
+		suspended.count++;
+		suspended.waiting++;
+		suspended.starving = false;
+	} else if (now - since > MaxSuspension) {
+		cache.ReadMemory(address, size);
 		return true;
 	}
 	SuspendPm4();
@@ -941,6 +963,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
+		if (execution.m_awaiting_since != std::chrono::steady_clock::time_point {}) {
+			auto& suspended = PerfDiag::GetWriteHistory().suspended[IsAsyncComputeQueue() ? 1 : 0];
+			suspended.waited += std::chrono::steady_clock::now() -
+			                    std::exchange(execution.m_awaiting_since, {});
+			suspended.waiting--;
+		}
 		if (!execution.m_next_buffer.empty()) {
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
@@ -1224,12 +1252,40 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	}
 }
 
+template <typename Dispatch>
+void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
+	// Outside a command buffer no packet can run again.
+	auto* execution = g_current_execution;
+	if (execution == nullptr || execution->m_awaiting_since == std::chrono::steady_clock::time_point {}) {
+		GetScheduler().CountWork();
+	}
+	if (execution == nullptr) {
+		dispatch(nullptr);
+		return;
+	}
+	auto& missing = execution->m_missing_inputs;
+	do {
+		bool ready = true;
+		for (const auto& [address, size]: missing) {
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
+			ready &= AwaitReadback(address, size); // Asks for all of them at once.
+		}
+		if (!ready) {
+			return;
+		}
+		missing.clear();
+		dispatch(&missing);
+	} while (!missing.empty());
+}
+
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
-	GetScheduler().CountWork();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
-	                                              thread_group_z, mode, IsAsyncComputeQueue());
+	DispatchWithInputs([&](std::vector<std::pair<uint64_t, uint64_t>>* missing) {
+		m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x,
+		                                              thread_group_y, thread_group_z, mode,
+		                                              IsAsyncComputeQueue(), missing);
+	});
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
@@ -1245,10 +1301,11 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
-	GetScheduler().CountWork();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
-	                                                IsAsyncComputeQueue());
+	DispatchWithInputs([&](std::vector<std::pair<uint64_t, uint64_t>>* missing) {
+		m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
+		                                                IsAsyncComputeQueue(), missing);
+	});
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {

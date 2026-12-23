@@ -8,9 +8,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -50,6 +52,10 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	// For a packet suspended until the host can read GPU-written words: since when, and the shader
+	// inputs it found missing.
+	std::chrono::steady_clock::time_point      m_awaiting_since;
+	std::vector<std::pair<uint64_t, uint64_t>> m_missing_inputs;
 };
 
 class CommandProcessor {
@@ -129,6 +135,9 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
+	template <typename Dispatch>
+	void DispatchWithInputs(Dispatch&& dispatch);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

@@ -7105,6 +7105,41 @@ void TestWorkgroupSelectedBufferRecords() {
             "batched selector prefix escaped writable-alias tracking");
   }
   const auto valid = specialization;
+  {
+    // While the GPU still holds the arguments and the selectors, probes ask for each in turn and
+    // touch nothing. The real pass then gives what it gave before.
+    struct Pending {
+      LinearTestMemory &memory;
+      std::vector<std::pair<uint64_t, uint64_t>> dirty;
+      uint32_t waits = 0;
+    } pending{memory, {{memory.base, 12u}, {memory.base + selector, 0x1000u}}};
+    auto waiting = runtime;
+    waiting.userdata = &pending;
+    waiting.read_specialization_memory = +[](void *data, uint64_t address, std::span<uint32_t> values) {
+      auto &pending = *static_cast<Pending *>(data);
+      const bool dirty = std::ranges::any_of(pending.dirty, [&](const auto &range) {
+        return address < range.first + range.second && range.first < address + values.size_bytes();
+      });
+      if (dirty && MissSrtRead(address, values.size_bytes())) {
+        std::ranges::fill(values, 0u);
+        return true;
+      }
+      pending.waits += dirty ? 1u : 0u;
+      return ReadLinearTestMemory(&pending.memory, address, values);
+    };
+    const auto kept = snapshot.buffers;
+    using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+    for (const auto &expected : {Ranges{{memory.base, 12u}}, Ranges{{memory.base + selector, 16u}}, Ranges{}}) {
+      Ranges missing;
+      ProbeResources(plan, waiting, missing);
+      Check(missing == expected && pending.waits == 0u && specialization == valid && snapshot.buffers == kept,
+            "a probe listed the wrong ranges, waited or changed a result");
+      if (!pending.dirty.empty()) pending.dirty.erase(pending.dirty.begin());
+    }
+    Check(MaterializeResources(plan, waiting, snapshot, specialization) && specialization == valid &&
+              snapshot.buffers == kept,
+          "materializing after the probes gave another result");
+  }
   memory.words[selector / 4u] = 0x40000001u; // key*192 wraps to the valid second row.
   Check(materialize() && specialization == valid,
         "GPU descriptor key lost its native U32 multiplication wrap");

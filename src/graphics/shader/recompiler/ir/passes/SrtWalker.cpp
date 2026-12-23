@@ -1739,6 +1739,20 @@ bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address) {
 	return true;
 }
 
+bool MissSrtRead(uint64_t address, uint64_t size) {
+	auto& [needed, missing] = t_srt_readbacks;
+	if (missing == nullptr) {
+		needed = true;
+		return false;
+	}
+	if (!missing->empty() && missing->back().first + missing->back().second == address) {
+		missing->back().second += size;
+	} else {
+		missing->emplace_back(address, size);
+	}
+	return true;
+}
+
 bool LastWalkAssumedNonzero() {
 	return t_assumed_nonzero;
 }

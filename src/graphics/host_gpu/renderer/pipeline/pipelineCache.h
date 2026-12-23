@@ -212,8 +212,11 @@ public:
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// Null skips the dispatch.
+	// With missing, a program known to need GPU-written words may return null and list them there,
+	// having changed nothing. The caller tries again once the host can read them.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
-	                                      ShaderComputeInputInfo&      input_info);
+	                                      ShaderComputeInputInfo&      input_info,
+	                                      std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
@@ -231,6 +234,7 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
+		bool                                         needs_readbacks = false; // Seen to wait for them.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -324,7 +328,8 @@ private:
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
-	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	                               ShaderRecompiler::IR::PushData::Window& push_data,
+	                               std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,

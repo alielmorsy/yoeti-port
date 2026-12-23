@@ -31,6 +31,7 @@ namespace {
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
 bool SpecializationFail(std::string_view message) {
+	if (t_srt_readbacks.missing != nullptr) return false; // A probe's zeros may make no sense.
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -1644,6 +1645,19 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		plan.resource_tracking_complete &= !program.has_address_writes;
 	DerivePlanState(plan);
 	return plan;
+}
+
+void ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
+                    std::vector<std::pair<uint64_t, uint64_t>>& missing) {
+	struct NoHeap final: ImageHeapSource {
+		bool Acquire(const ImageHeapRequest&, ImageHeapView&) override { return true; }
+	} heap;
+	if (runtime.image_heap != nullptr) runtime.image_heap = &heap;
+	static thread_local ResourceSnapshot       snapshot;
+	static thread_local ResourceSpecialization specialization;
+	t_srt_readbacks.missing = &missing;
+	(void)MaterializeResources(program, runtime, snapshot, specialization);
+	t_srt_readbacks.missing = nullptr;
 }
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,

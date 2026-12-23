@@ -70,6 +70,8 @@ private:
   static uint32_t Read(uint64_t rip, uint64_t address) {
     if (address == gpu_written &&
         Libs::Graphics::ShaderRecompiler::IR::DeferSrtWalkerLoad(rip, address)) return 1u;
+    if (address == gpu_written &&
+        Libs::Graphics::ShaderRecompiler::IR::MissSrtRead(address, sizeof(uint32_t))) return 0u;
     uint32_t word = 0;
     const auto [reader, userdata] = Current();
     return reader != nullptr && reader(userdata, address, {&word, 1}) ? word : 0u;
