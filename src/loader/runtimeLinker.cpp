@@ -645,30 +645,24 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
-			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
-			// needs no readback. Otherwise the load retries once its fault is handled, or
-			// reads zero.
-			uint32_t value = 0;
-			if (Libs::LibKernel::Memory::NeedsGpuReadback(info->r10, sizeof(value)) &&
-			    Libs::Graphics::ShaderRecompiler::IR::DeferSrtWalkerLoad(info->exception_address,
-			                                                             info->r10)) {
-				Libs::Graphics::PerfDiag::GetStats().gpu_srt_words.fetch_add(
-				    1, std::memory_order_relaxed);
-				// Nonzero, as the walker requires of a value left to the GPU.
-				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, 1u);
-				return true;
+			// Walkers ask before they load, so this is unmapped memory, a page that closed in
+			// between, or one that cannot be served. The load then retries once its fault is
+			// handled, or reads zero.
+			Libs::Graphics::PerfDiag::GetStats().srt_load_exceptions.fetch_add(
+			    1, std::memory_order_relaxed);
+			auto value =
+			    Libs::LibKernel::Memory::ServeSrtWalkerLoad(info->exception_address, info->r10);
+			if (value == Libs::Graphics::ShaderRecompiler::IR::SrtLoadUnserved) {
+				Libs::Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
+				    Libs::Graphics::PerfDiag::WaitReason::SrtWalkerFault);
+				if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+					return true;
+				}
+				value = 0;
 			}
-			Libs::Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
-			    Libs::Graphics::PerfDiag::WaitReason::SrtWalkerFault);
-			Libs::Graphics::PerfDiag::g_reader = {
-			    Libs::Graphics::ShaderRecompiler::IR::LastWalkedShader(),
-			    Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadUses(info->exception_address)};
-			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
-			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
-				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
-				return true;
-			}
-			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
+			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length,
+			                                             static_cast<uint32_t>(value));
 			return true;
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {

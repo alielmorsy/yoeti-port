@@ -23,6 +23,10 @@ public:
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
 
+	// The live watcher table (TRACKER_PAGE_STATE_SIZE), for code that asks without a lock whether a
+	// read would trap. The count changes before the protection does, so a page can still trap.
+	[[nodiscard]] const void* Watchers() const noexcept;
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;

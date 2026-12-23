@@ -145,6 +145,11 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 // Whether reading the range on this thread needs bytes the GPU wrote.
 bool                   NeedsGpuReadback(uint64_t vaddr, uint64_t size);
+// The page watchers SRT walkers ask before they load, or null.
+const void*            PageWatchers();
+// An SrtLoadServer. The backing serves the load, so false sharing with GPU-written bytes needs no
+// readback; GPU-written bytes are left to the GPU where the walker allows it, else read back.
+uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr);
 // Whether binding the range to a shader that may not touch it changes nothing the guest can see:
 // it is mapped, and a written range holds no image or metadata.
 bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);

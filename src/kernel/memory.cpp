@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
@@ -831,6 +832,30 @@ bool NeedsGpuReadback(uint64_t vaddr, uint64_t size) {
 	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
 	       Graphics::GuestGpu::IsGpuThread() &&
 	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
+}
+
+const void* PageWatchers() {
+	return g_gpu_resources != nullptr ? GetGpuResources().GetPageManager().Watchers() : nullptr;
+}
+
+uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr) {
+	namespace IR = Graphics::ShaderRecompiler::IR;
+	auto& stats  = Graphics::PerfDiag::GetStats();
+	stats.srt_load_calls.fetch_add(1, std::memory_order_relaxed);
+	if (vaddr < IR::SrtNullPageEnd) {
+		return 0;
+	}
+	uint32_t value = 0;
+	if (NeedsGpuReadback(vaddr, sizeof(value))) {
+		if (IR::DeferSrtWalkerLoad(rip, vaddr)) {
+			stats.gpu_srt_words.fetch_add(1, std::memory_order_relaxed);
+			return 1; // Nonzero, as the walker requires of a value left to the GPU.
+		}
+		Graphics::PerfDiag::g_reader = {IR::LastWalkedShader(), IR::SrtWalkerLoadUses(rip)};
+	}
+	Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
+	    Graphics::PerfDiag::WaitReason::SrtWalkerFault);
+	return TryReadBufferBacking(vaddr, &value, sizeof(value)) ? value : IR::SrtLoadUnserved;
 }
 
 bool CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written) {

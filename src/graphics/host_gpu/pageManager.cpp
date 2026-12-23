@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -125,12 +126,14 @@ struct PageManager::Impl {
 			}
 		}
 	};
-	static_assert(sizeof(PageState) == 2);
+	static_assert(sizeof(PageState) == TRACKER_PAGE_STATE_SIZE &&
+	              offsetof(PageState, access_watchers) == TRACKER_PAGE_ACCESS_OFFSET);
 
 	struct Region {
-		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
 		std::array<PageState, REGION_PAGES> pages;
+		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
 	};
+	static_assert(offsetof(Region, pages) == 0);
 
 	Impl() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -268,11 +271,16 @@ struct PageManager::Impl {
 	std::mutex                              region_mutex;
 };
 
-static_assert(std::atomic<void*>::is_always_lock_free);
+static_assert(std::atomic<void*>::is_always_lock_free &&
+              sizeof(std::atomic<void*>) == sizeof(void*));
 
 PageManager::PageManager(): m_impl(std::make_unique<Impl>()) {}
 
 PageManager::~PageManager() = default;
+
+const void* PageManager::Watchers() const noexcept {
+	return m_impl->regions.get();
+}
 
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {

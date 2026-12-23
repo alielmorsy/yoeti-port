@@ -726,6 +726,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
 	    .can_bind_unreached         = Libs::LibKernel::Memory::CanBindUnreachedBuffer,
+	    .page_watchers              = Libs::LibKernel::Memory::PageWatchers(),
+	    .serve_load                 = Libs::LibKernel::Memory::ServeSrtWalkerLoad,
 	};
 	auto options = StageOptions(input_info);
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {

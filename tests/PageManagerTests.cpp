@@ -259,6 +259,30 @@ void TestSharedWatcherCounts() {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
+void TestWatcherTable() {
+  PageManager manager;
+  constexpr auto page_size = TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(page_size * 2);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto traps_reads = [&](uint64_t vaddr) {
+    const auto *pages = static_cast<const uint8_t *const *>(
+        manager.Watchers())[vaddr / TRACKER_REGION_SIZE];
+    return pages != nullptr &&
+           pages[vaddr % TRACKER_REGION_SIZE / page_size * Libs::Graphics::TRACKER_PAGE_STATE_SIZE +
+                 Libs::Graphics::TRACKER_PAGE_ACCESS_OFFSET] != 0;
+  };
+  Check(!traps_reads(address), "the table knows a page nobody watched");
+  manager.UpdatePageWatchers<true>(address, page_size * 2);
+  Check(!traps_reads(address), "a write watcher looks like a read watcher");
+  manager.UpdatePageWatchers<true, true>(address, page_size);
+  Check(traps_reads(address) && !traps_reads(address + page_size),
+        "the table does not show which page traps reads");
+  manager.UpdatePageWatchers<false, true>(address, page_size);
+  Check(!traps_reads(address), "the table kept a released read watcher");
+  manager.UpdatePageWatchers<false>(address, page_size * 2);
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
 void TestCrossRegionRange() {
   PageManager manager;
   constexpr auto page_size = TRACKER_PAGE_SIZE;
@@ -695,6 +719,7 @@ int main(int argc, char **argv) {
   TestWatchAndUnwatch();
   TestWatchAndUnwatch(Libs::LibKernel::Memory::kExtendedMemoryBase);
   TestSharedWatcherCounts();
+  TestWatcherTable();
   TestCrossRegionRange();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();

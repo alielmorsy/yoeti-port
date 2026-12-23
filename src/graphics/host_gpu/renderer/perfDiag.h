@@ -93,6 +93,8 @@ struct Stats {
 	std::atomic<uint64_t>                           idle_submits {0};
 	std::atomic<uint64_t>                           hot_submits {0};
 	std::atomic<uint64_t>                           gpu_srt_words {0}; // Copied on the GPU.
+	std::atomic<uint64_t>                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
+	std::atomic<uint64_t>                           srt_load_exceptions {0};
 	std::atomic<uint64_t>                           gpu_draw_counts {0};
 	std::atomic<uint64_t>                           gpu_instance_counts {0};
 	std::atomic<uint64_t>                           compute_barriers {0};
@@ -409,6 +411,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.upload_frame_peak.load(std::memory_order_relaxed) / MB,
 	             s.lds_peak.load(std::memory_order_relaxed) / MB,
 	             s.scratch_peak.load(std::memory_order_relaxed) / MB);
+	const auto exceptions = s.srt_load_exceptions.exchange(0, std::memory_order_relaxed);
+	const auto calls      = s.srt_load_calls.exchange(0, std::memory_order_relaxed);
+	const auto frames     = static_cast<double>(std::max<uint64_t>(gc, 1));
+	std::fprintf(out, "  SRT_LOADS of closed pages or null per frame: direct=%.1f exceptions=%.1f\n",
+	             static_cast<double>(calls - std::min(calls, exceptions)) / frames,
+	             static_cast<double>(exceptions) / frames);
 	auto&                                                            history = GetWriteHistory();
 	std::vector<std::pair<uint32_t, decltype(history.reads)::const_iterator>> readers;
 	for (auto it = history.reads.cbegin(); it != history.reads.cend(); ++it) {

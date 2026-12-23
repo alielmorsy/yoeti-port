@@ -52,6 +52,14 @@ public:
 
   // A DWORD the GPU wrote: loads of it are left to the GPU where the walker allows it.
   static inline thread_local uint64_t gpu_written = 0;
+  static inline thread_local uint32_t traps = 0;  // Loads completed after they faulted.
+  static inline thread_local uint32_t served = 0; // Loads completed by Serve.
+
+  // An SrtLoadServer: what the fault handler would do.
+  static uint64_t KYTY_SYSV_ABI Serve(uint64_t rip, uint64_t address) {
+    ++served;
+    return Read(rip, address);
+  }
 
 private:
   using Reader = std::pair<Libs::Graphics::ShaderRecompiler::IR::SrtMemoryReader, void *>;
@@ -86,6 +94,7 @@ private:
 #endif
     const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(rip);
     if (length == 0) std::abort();
+    ++traps;
     rax = Read(rip, r10);
     rip += length;
   }
@@ -96,6 +105,7 @@ private:
     const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(context.Rip);
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || length == 0)
       return EXCEPTION_CONTINUE_SEARCH;
+    ++traps;
     context.Rax = Read(context.Rip, context.R10);
     context.Rip += length;
     return EXCEPTION_CONTINUE_EXECUTION;

@@ -7649,6 +7649,7 @@ public:
       Require(name, "host-written table", read(output) == 0 && read(output + 4) == 77,
               "a table the host wrote was read wrong");
       auto &words = PerfDiag::GetStats().gpu_srt_words;
+      const auto exceptions = PerfDiag::GetStats().srt_load_exceptions.load();
       for (u32 round = 0; round < 4; ++round) {
         const auto before = words.load();
         write(table + 0x10, 1000 + round);
@@ -7672,6 +7673,8 @@ public:
       dispatch();
       Require(name, "GPU-written pointer", read(output + 4) == 99,
               "the host followed a stale pointer or the shader read a stale word behind it");
+      Require(name, "no exceptions", PerfDiag::GetStats().srt_load_exceptions.load() == exceptions,
+              "a walker load of a GPU-written page raised an exception");
 
       // A copy of host bytes replaces GPU-written ones in GPU order and stays host-readable.
       constexpr uint64_t source = base + 0x50000, copied = table + 0x10;

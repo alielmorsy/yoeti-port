@@ -2,11 +2,19 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "SrtWalkerTestMemory.h"
+#include "common/virtualMemory.h"
+#include "graphics/host_gpu/pageManager.h"
 
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -1014,6 +1022,146 @@ void TestGpuWrittenLaneCount(bool host_bound) {
   FakeGuestMemory::gpu_written = 0;
 }
 
+uint32_t PageWord(uint64_t address) { return static_cast<uint32_t>(address) * 2654435761u | 1u; }
+
+// Reserves inaccessible pages at an address the page table covers, and opens the first `open`.
+uint8_t *ReservePages(size_t open, size_t total) {
+  auto *hint = reinterpret_cast<void *>(uint64_t{0x5100000000});
+#if defined(_WIN32)
+  auto *memory = VirtualAlloc(hint, total, MEM_RESERVE, PAGE_NOACCESS);
+  Check(memory != nullptr && VirtualAlloc(memory, open, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+        "page allocation failed");
+#else
+  auto *memory = mmap(hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  Check(memory != MAP_FAILED && reinterpret_cast<uint64_t>(memory) < (uint64_t{1} << 40u) &&
+            mprotect(memory, open, PROT_READ | PROT_WRITE) == 0,
+        "page allocation failed");
+#endif
+  return static_cast<uint8_t *>(memory);
+}
+
+// Walks over real pages with real watchers: only loads the page table cannot answer may trap, and
+// every value, captured address and word left to the GPU is the one the trapping walk gives.
+void TestWalkerAsksBeforeLoading() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::PageManager;
+  constexpr uint64_t page = Libs::Graphics::TRACKER_PAGE_SIZE;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  program.user_data_count = 2;
+  auto &block = AddValueBlock(program);
+  const auto emit = [&](ValueOpcode opcode, std::initializer_list<Value> args) {
+    return Value(&block.AppendNewInst(opcode, args));
+  };
+  const auto load = [&](Value low, Value high, uint64_t offset) {
+    const auto value = emit(ValueOpcode::LoadAddressU32,
+                            {emit(ValueOpcode::GetAddressResource, {low, high}),
+                             Value(static_cast<uint32_t>(offset)), Value(0u), Value(true)});
+    value.Instruction()->SetFlags(
+        MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size())});
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress, .planning_only = true});
+    return value;
+  };
+  const auto low = emit(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0))});
+  const auto high = emit(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(1))});
+  // Page 0 is clean, 1 holds GPU-written bytes, 2 only traps writes, 3 is unmapped.
+  const std::array<uint64_t, 9> offsets{0x10u,        page - 4u,        page,
+                                        page + 0x20u, page + 0x24u,     2u * page - 4u,
+                                        2u * page,    3u * page + 0x8u, page + 0x40u};
+  const auto flat_read = [&](Value value) {
+    program.srt_reads.push_back({value, static_cast<uint32_t>(program.srt_reads.size())});
+  };
+  for (const auto offset : offsets) flat_read(load(low, high, offset));
+  flat_read(load(Value(0u), Value(0u), 0x10u));        // Null.
+  flat_read(load(Value(0u), Value(0xc000u), 0x10u));   // Past the table.
+  DescriptorSource source;
+  source.dwords[0] = program.srt_reads[8].value; // The host needs this one.
+  source.dwords[1] = Value(0u);
+  source.dword_count = 2;
+  program.descriptor_sources.push_back(source);
+  program.info.buffers.push_back({.source = 0});
+  auto plan = Extract(program);
+
+  auto *memory = ReservePages(3u * page, 4u * page);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  for (uint64_t offset = 0; offset < 3u * page; offset += 4u)
+    *reinterpret_cast<uint32_t *>(memory + offset) = PageWord(base + offset);
+  FakeGuestMemory fake(+[](void *start, uint64_t address, std::span<uint32_t> words) {
+    if (address - reinterpret_cast<uint64_t>(start) >= 3u * page) return false;
+    words[0] = PageWord(address);
+    return true;
+  }, memory);
+
+  PageManager manager;
+  const std::array user_data{static_cast<uint32_t>(base), static_cast<uint32_t>(base >> 32u)};
+  const SrtRuntime trapping{.user_data = user_data};
+  const SrtRuntime asking{.user_data = user_data, .page_watchers = manager.Watchers(),
+                          .serve_load = FakeGuestMemory::Serve};
+  struct Result {
+    std::vector<uint32_t> flat;
+    std::vector<std::pair<uint64_t, uint64_t>> reads;
+    std::vector<std::pair<uint32_t, uint64_t>> gpu_words;
+    uint32_t traps = 0, served = 0;
+  };
+  const auto walk = [&](const SrtRuntime &runtime) {
+    Result result;
+    FakeGuestMemory::traps = FakeGuestMemory::served = 0;
+    Check(WalkSrt(plan, runtime, result.flat, &result.reads, &result.gpu_words), "page walk failed");
+    result.traps = FakeGuestMemory::traps;
+    result.served = FakeGuestMemory::served;
+    return result;
+  };
+  const auto compare = [&](uint32_t trapping_traps, uint32_t traps, uint32_t served) {
+    const auto before = walk(trapping), after = walk(asking);
+    Check(before.flat == after.flat && before.reads == after.reads &&
+              before.gpu_words == after.gpu_words && before.reads.size() == offsets.size() + 2u,
+          "asking first changed what a walk returns");
+    Check(before.traps == trapping_traps && before.served == 0u, "the plain walk changed");
+    Check(after.traps == traps && after.served == served,
+          "a load trapped that could have asked, or asked for nothing");
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      const bool left = !after.gpu_words.empty() && after.gpu_words[0].first == i;
+      Check(after.flat[i] == (left ? 1u : i == 7u ? 0u : PageWord(base + offsets[i])),
+            "a walk read a wrong value");
+    }
+    return after;
+  };
+  // Nothing watched: null asks, the unmapped page and the address past the table trap.
+  Check(compare(3u, 2u, 1u).gpu_words.empty(), "a clean word was left to the GPU");
+  manager.UpdatePageWatchers<true>(base + 2u * page, page);
+  manager.UpdatePageWatchers<true, true>(base + page, page);
+  FakeGuestMemory::gpu_written = base + page + 0x20u; // Clean words around it are still served.
+  Check(compare(8u, 2u, 6u).gpu_words ==
+            std::vector{std::pair{3u, base + page + 0x20u}},
+        "a GPU-written word was not left to the GPU");
+  FakeGuestMemory::gpu_written = base + page + 0x40u;
+  Check(compare(8u, 2u, 6u).gpu_words.empty(), "a word the host needs was left to the GPU");
+  FakeGuestMemory::gpu_written = 0;
+
+  // The page closes and opens while the walk runs: a load asks, reads or traps, all the same.
+  const auto expected = walk(asking).flat;
+  std::atomic_bool stop{false};
+  std::thread writer([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      manager.UpdatePageWatchers<false, true>(base + page, page);
+      manager.UpdatePageWatchers<true, true>(base + page, page);
+    }
+  });
+  for (uint32_t i = 0; i < 20000u; ++i)
+    Check(walk(asking).flat == expected, "a page that changed state gave a wrong value");
+  stop = true;
+  writer.join();
+  manager.UpdatePageWatchers<false, true>(base + page, page);
+  manager.UpdatePageWatchers<false>(base + 2u * page, page);
+  compare(3u, 2u, 1u);
+#if defined(_WIN32)
+  VirtualFree(memory, 0, MEM_RELEASE);
+#else
+  munmap(memory, 4u * page);
+#endif
+}
+
 void TestCyclicControlPredicatesRemainUnknown() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
@@ -1871,6 +2019,27 @@ void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 
 } // namespace Common
 
+namespace Libs::LibKernel::Memory {
+
+bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) {
+  using Mode = Common::VirtualMemory::Mode;
+#if defined(_WIN32)
+  DWORD old = 0;
+  return VirtualProtect(reinterpret_cast<void *>(vaddr), size,
+                        mode == Mode::NoAccess ? PAGE_NOACCESS
+                        : mode == Mode::Read   ? PAGE_READONLY
+                                               : PAGE_READWRITE,
+                        &old) != 0;
+#else
+  return mprotect(reinterpret_cast<void *>(vaddr), size,
+                  mode == Mode::NoAccess ? PROT_NONE
+                  : mode == Mode::Read   ? PROT_READ
+                                         : PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+} // namespace Libs::LibKernel::Memory
+
 int main() {
   TestWalkerLoadsBypassSpecializationReader();
   TestNativeNestedSrtRefresh();
@@ -1889,6 +2058,7 @@ int main() {
     TestEmptyTraversalSkipsUnmappedDescriptor(independent_mask);
   TestEmptyTraversalSkipsUnmappedDescriptor(false, true);
   for (const bool host_bound : {false, true}) TestGpuWrittenLaneCount(host_bound);
+  TestWalkerAsksBeforeLoading();
   TestCyclicControlPredicatesRemainUnknown();
   TestBackEdgeReachesPhiPredecessor();
   TestEmptyScalarBufferSpecialization();

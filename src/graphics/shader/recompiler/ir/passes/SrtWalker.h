@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
 
+#include "common/abi.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -37,6 +38,13 @@ protected:
 	~ImageHeapSource() = default;
 };
 
+// Completes the running walker's load of address at rip without touching the page. Returns its
+// value, or SrtLoadUnserved when the load has to be made.
+using SrtLoadServer = uint64_t KYTY_SYSV_ABI (*)(uint64_t rip, uint64_t address);
+inline constexpr uint64_t SrtLoadUnserved = UINT64_MAX;
+// Neither the guest nor the host maps anything below this address: loads there read zero.
+inline constexpr uint64_t SrtNullPageEnd = 0x10000;
+
 struct SrtRuntime {
 	std::span<const uint32_t> user_data;
 	uint64_t                  shader_base                = 0;
@@ -48,6 +56,10 @@ struct SrtRuntime {
 	// Whether binding a buffer range is harmless even if the shader never reaches it. Without it,
 	// zero-tested values are read (SrtLoadZeroTest).
 	bool (*can_bind_unreached)(uint64_t address, uint64_t size, bool written) = nullptr;
+	// PageManager::Watchers. With it, loads of null and from pages that trap reads go to serve_load;
+	// without it every load is made, and the exception handler completes those that trap.
+	const void*   page_watchers = nullptr;
+	SrtLoadServer serve_load    = nullptr;
 };
 
 class SrtReadCapture {

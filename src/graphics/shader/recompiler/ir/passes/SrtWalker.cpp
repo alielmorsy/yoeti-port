@@ -2,6 +2,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -415,10 +416,14 @@ private:
 		const Xbyak::Label* unknown = nullptr;
 		Xbyak::Label        entry, back;
 	};
+	// The out-of-line part of a guest load whose page may trap.
+	struct Ask {
+		Xbyak::Label entry, load, back;
+	};
 
 	static constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
 
-	// The scratch address at offset; offsets m_reach to m_reach + 255 take 8-bit displacements.
+	// The scratch address at offset; offsets m_watchers to m_watchers + 255 take 8-bit displacements.
 	Xbyak::RegExp At(size_t offset) const { return m_code.rdx - m_bias + offset; }
 
 	bool Thunk(uint32_t index) const {
@@ -454,6 +459,8 @@ private:
 	void Store(const Node& node);
 	void EmitNode(uint32_t index);
 	void EmitRead(const Node& node);
+	void CheckPage(Ask& ask);
+	void EmitAsks();
 	void EmitStrict(const Node& node);
 
 	ResourcePlan&                                     m_plan;
@@ -468,8 +475,9 @@ private:
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
 	std::deque<Stub>                                  m_stubs;
+	std::deque<Ask>                                   m_asks;
 	Xbyak::Label                                      m_ret;
-	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
+	uint32_t m_shader_base = 0, m_serve = 0, m_watchers = 0, m_regions = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
 	uint32_t m_fill_outputs = 0; // Outputs from here on only serve the uniform fill.
 	bool     m_body = true;
@@ -716,7 +724,8 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 void WalkerCompiler::Layout() {
 	uint32_t offset = OutputOffset(m_plan) + static_cast<uint32_t>(m_outputs.size()) * 8u;
 	m_shader_base = offset;
-	offset += 8u;
+	m_serve       = offset + 8u;
+	offset += 16u;
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (!Thunk(index)) continue;
 		auto& node = m_nodes[index];
@@ -732,8 +741,12 @@ void WalkerCompiler::Layout() {
 			m_bases.try_emplace({node.args[skip].value, node.args[skip + 1].value}, 0u);
 		}
 	}
-	m_reach = offset;
-	m_bias  = m_reach + 128u;
+	// Every load reads these two, so they take 8-bit displacements as well.
+	m_watchers = offset;
+	m_regions  = offset + 8u;
+	m_reach    = offset + 16u;
+	m_bias     = m_watchers + 128u;
+	offset     = m_reach;
 	offset += static_cast<uint32_t>(m_plan.control_flow.size());
 	m_states = offset;
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
@@ -1036,12 +1049,15 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
+		auto& ask = m_asks.emplace_back();
+		CheckPage(ask);
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 		if (!node.flat.empty() || node.uses == SrtLoadZeroTest)
 			m_plan.srt_flat_loads.emplace_back(static_cast<uint32_t>(c.getSize()), node.flat);
 		if (node.flat.empty() || (node.uses & SrtLoadZeroTest) != 0u)
 			m_plan.srt_host_loads.emplace_back(static_cast<uint32_t>(c.getSize()), node.uses);
 		c.mov(c.eax, c.dword[c.r10]);
+		c.L(ask.back);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1052,6 +1068,56 @@ void WalkerCompiler::EmitRead(const Node& node) {
 	c.L(zero);
 	c.xor_(c.eax, c.eax);
 	Store(node);
+}
+
+// Jumps to ask.entry when the page of r10 traps reads or r10 is null, else falls through to
+// ask.load. The load can still trap if the page closes in between.
+void WalkerCompiler::CheckPage(Ask& ask) {
+	using namespace Libs::Graphics;
+	auto& c = m_code;
+	c.mov(c.rcx, c.r10);
+	c.shr(c.rcx, std::countr_zero(TRACKER_REGION_SIZE));
+	c.cmp(c.rcx, c.qword[At(m_regions)]);
+	c.jae(ask.load);
+	c.cmp(c.r10, static_cast<uint32_t>(SrtNullPageEnd));
+	c.jb(ask.entry, Near);
+	c.mov(c.rax, c.qword[At(m_watchers)]);
+	c.mov(c.rax, c.qword[c.rax + c.rcx * sizeof(void*)]);
+	c.test(c.rax, c.rax);
+	c.jz(ask.load);
+	c.mov(c.ecx, c.r10d);
+	c.shr(c.ecx, std::countr_zero(TRACKER_PAGE_SIZE));
+	c.and_(c.ecx, static_cast<uint32_t>(TRACKER_REGION_PAGES - 1u));
+	c.cmp(c.byte[c.rax + c.rcx * TRACKER_PAGE_STATE_SIZE + TRACKER_PAGE_ACCESS_OFFSET], 0);
+	c.jne(ask.entry, Near);
+	c.L(ask.load);
+}
+
+void WalkerCompiler::EmitAsks() {
+	auto& c = m_code;
+	if (m_asks.empty()) return;
+	Xbyak::Label serve;
+	for (auto& ask: m_asks) {
+		c.L(ask.entry);
+		c.lea(c.rax, c.ptr[c.rip + ask.load]);
+		c.call(serve);
+		c.cmp(c.rax, -1); // SrtLoadUnserved
+		c.je(ask.load, Near);
+		c.jmp(ask.back, Near);
+	}
+	// rax = serve_load(rax, r10). Thunks nest, so the stack needs aligning.
+	c.L(serve);
+	const std::array saved {c.rbp, c.rdi, c.rsi, c.rdx, c.r8, c.r10};
+	for (const auto& reg: saved) c.push(reg);
+	c.mov(c.rbp, c.rsp);
+	c.and_(c.rsp, -16);
+	c.mov(c.rdi, c.rax);
+	c.mov(c.rsi, c.r10);
+	c.mov(c.rax, c.qword[At(m_serve)]);
+	c.call(c.rax);
+	c.mov(c.rsp, c.rbp);
+	for (auto reg = saved.rbegin(); reg != saved.rend(); ++reg) c.pop(*reg);
+	c.ret();
 }
 
 void WalkerCompiler::EmitStrict(const Node& node) {
@@ -1368,6 +1434,14 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	std::deque<Xbyak::Label> exits;
 	c.add(c.rdx, m_bias);
 	c.mov(c.qword[At(m_shader_base)], c.rcx);
+	c.mov(c.qword[At(m_serve)], c.r9);
+	c.mov(c.qword[At(m_watchers)], c.r8);
+	// Without a table no region is in it.
+	c.xor_(c.eax, c.eax);
+	c.mov(c.ecx, static_cast<uint32_t>(TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE));
+	c.test(c.r8, c.r8);
+	c.cmovnz(c.eax, c.ecx);
+	c.mov(c.qword[At(m_regions)], c.rax);
 	for (const auto& [pair, slot]: m_bases) {
 		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
 		c.mov(c.qword[At(slot)], c.rax);
@@ -1523,6 +1597,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		Branch(stub.operand, *stub.unknown);
 		c.jmp(stub.back, Near);
 	}
+	EmitAsks();
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
 	m_plan.srt_user_data = m_user_data;
 	c.readyRE();
@@ -1555,7 +1630,8 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
              std::vector<std::pair<uint64_t, uint64_t>>* reads,
              std::vector<std::pair<uint32_t, uint64_t>>* gpu_words) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
-	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t,
+	                                                 const void*, SrtLoadServer);
 	t_running_plan   = &plan;
 	t_last_shader    = plan.shader_hash;
 	t_gpu_words      = gpu_words;
@@ -1566,7 +1642,8 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		flat.assign(plan.srt_reads.size(), 0u);
 		t_assumed_nonzero = false;
 		end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-		                                       plan.srt_scratch.data(), runtime.shader_base);
+		                                       plan.srt_scratch.data(), runtime.shader_base,
+		                                       runtime.page_watchers, runtime.serve_load);
 		if (!t_assumed_nonzero || (end != nullptr && CanBindUnreached(plan, runtime))) break;
 		t_assume_nonzero = false;
 		gpu_words->clear();
