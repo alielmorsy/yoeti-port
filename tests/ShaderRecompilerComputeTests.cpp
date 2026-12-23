@@ -10026,7 +10026,7 @@ public:
 
       // Image heaps keep a BC6H array and a raw block view of its first cube resident together.
       // That raw read views the BC image and creates its view; a raw writer or a raw image of
-      // other levels, whose layers lie elsewhere, still replaces it.
+      // other levels, whose layers lie elsewhere, gets an image of its own beside it.
       for (uint32_t scenario = 0; scenario < 3; ++scenario) {
         const uint64_t address = base + 0x1b00000 + scenario * 0x180000;
         auto bc = MakeLinearDesc(address, 0, vk::Format::eBc6HUfloatBlock,
@@ -10052,9 +10052,9 @@ public:
         const bool viewed = scenario == 0;
         Require(name, "raw block view of a BC image",
                 (raw_image == bc_image) == viewed &&
-                    texture_cache.GetImage(bc_image).registered == viewed,
+                    texture_cache.GetImage(bc_image).registered,
                 "a raw block read did not view the clean BC image, or a raw writer or "
-                "raw image of other levels kept it");
+                "raw image of other levels replaced it");
         if (viewed) (void)texture_cache.FindTexture(raw_image, raw);
       }
 
@@ -12581,6 +12581,221 @@ public:
                 direct_offset, allocation_size) == 0,
             "cache direct-memory allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // PPSA26344 encodes a BC6H probe array on the GPU: every level of every face it updates is
+  // written through a raw image of its own, then the whole array is sampled.
+  void CheckBlockAliasFlips(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "ImageFlips";
+    constexpr uint32_t levels = 6, layers = 12, faces = 6, rounds = 4;
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    auto array = MakeLinearDesc(base, 0, vk::Format::eBc6HUfloatBlock,
+        Prospero::BufferFormat::kBc6UFloat, Prospero::ImageType::kColor2D,
+        {256, 256, 1}, layers, 16, 1);
+    array.info.resources.levels = levels;
+    array.info.tile_mode = Prospero::TileMode::kStandard4KB;
+    array.info.UpdateSize();
+    array.view_info.level_count = levels;
+    std::memset(memory, 0xff, array.info.data.size);
+    const auto address_of = [&](uint32_t layer, uint32_t level) {
+      const auto &mip = array.info.mip_layout[level];
+      uint32_t offset = 0;
+      Require(name, "probe level address",
+              TileGetBlockOffset(array.info.tiling.block, mip.tail_x, mip.tail_y, 0, offset),
+              "a probe level origin has no guest address");
+      return base + layer * array.info.tiled_slice_stride + mip.offset + offset;
+    };
+    const auto value_of = [](uint32_t round, uint32_t layer, uint32_t level) {
+      return 0x10000000u | (round << 16) | (layer << 8) | level;
+    };
+    const auto block = [&](ImageId id, uint32_t layer, uint32_t level) {
+      return ReadCachedTexel(name, context, id, {}, {4, 4, 1}, layer, level).front();
+    };
+    ImageId array_id{};
+    uint64_t created = 0;
+    uint32_t guest_value = UINT32_MAX, buffer_value = UINT32_MAX;
+    for (uint32_t round = 0; round < rounds; ++round) {
+      for (uint32_t face = 0; face < faces; ++face) {
+        for (uint32_t level = 0; level < levels; ++level) {
+          auto raw = MakeLinearDesc(address_of(face, level), 0, vk::Format::eR32G32B32A32Uint,
+              Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D,
+              {64u >> level, 64u >> level, 1}, 1, 16, 1);
+          raw.type = BindingType::Storage;
+          raw.info.tile_mode = array.info.tile_mode;
+          raw.info.UpdateSize();
+          raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto id = cache.FindImage(raw);
+          (void)cache.FindTexture(id, raw);
+          vk::ClearValue clear{};
+          std::fill_n(clear.color.uint32.data(), 4, value_of(round, face, level));
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        }
+      }
+      if (round == 2) {
+        // The guest streams one layer while the GPU owns others.
+        guest_value = 0x5a5a1234u;
+        for (uint32_t word = 0; word < 4; ++word) {
+          reinterpret_cast<volatile u32 *>(memory + address_of(7, 0) - base)[word] = guest_value;
+        }
+      }
+      if (round == 3) {
+        buffer_value = 0x6b6b4321u;
+        const auto written = context.GetBufferCache().ObtainBuffer(address_of(9, 0), 16, true);
+        written.first->Fill(written.second, 16, buffer_value);
+        cache.InvalidateMemoryFromGPU(address_of(9, 0), 16);
+      }
+      const auto id = cache.FindImage(array);
+      (void)cache.FindTexture(id, array);
+      if (round == 0) {
+        array_id = id;
+        created = Libs::Graphics::Image::serials.load();
+      }
+      Require(name, "block alias images kept",
+              id == array_id && Libs::Graphics::Image::serials.load() == created,
+              "alternating raw writes and BC reads created an image after the first round");
+      for (uint32_t face = 0; face < faces; ++face) {
+        for (uint32_t level = 0; level < levels; ++level) {
+          Require(name, "block alias contents",
+                  block(array_id, face, level) == value_of(round, face, level),
+                  "the BC array missed a raw write of this round");
+        }
+      }
+      Require(name, "block alias other layers",
+              block(array_id, 7, 0) == guest_value && block(array_id, 9, 0) == buffer_value &&
+                  block(array_id, 11, 5) == UINT32_MAX,
+              "the BC array lost a guest or buffer write, or changed an untouched layer");
+    }
+    Require(name, "block alias guest readback",
+            *reinterpret_cast<volatile u32 *>(memory + address_of(1, 0) - base) ==
+                value_of(rounds - 1, 1, 0),
+            "a guest read missed what the raw image wrote");
+  }
+
+  // The same title writes its D32S8 scene depth as R32F storage and its stencil plane as R8_UINT
+  // storage, and binds the depth target again, every frame.
+  void CheckDepthColorFlips(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "ImageFlips";
+    constexpr uint64_t stencil_offset = 0x40000;
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    auto depth = MakeLinearDesc(base, 0, vk::Format::eD32SfloatS8Uint,
+        Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 4, 1);
+    depth.type = BindingType::DepthTarget;
+    depth.info.tile_mode = Prospero::TileMode::kDepth;
+    depth.info.UpdateSize();
+    depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+    depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    auto color = depth;
+    color.type = BindingType::Storage;
+    color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+    color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+    color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+    auto stencil = MakeLinearDesc(base + stencil_offset, 0, vk::Format::eR8Uint,
+        Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 1, 1);
+    stencil.type = BindingType::Storage;
+    stencil.info.tile_mode = Prospero::TileMode::kDepth;
+    stencil.info.UpdateSize();
+    stencil.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+    depth.info.stencil = stencil.info.data;
+    std::memset(memory, 0, depth.info.data.size);
+    std::memset(memory + stencil_offset, 0x33, stencil.info.data.size);
+
+    std::array<vk::Image, 3> native{};
+    ImageId depth_id{}, color_id{};
+    float color_value = 0.0f;
+    for (uint32_t round = 0; round < 4; ++round) {
+      const auto stencil_id = cache.FindImage(stencil);
+      (void)cache.FindTexture(stencil_id, stencil);
+      Require(name, "stencil storage contents",
+              ReadCachedTexel(name, context, stencil_id, {}, {4, 1, 1}).front() == 0x33333333u,
+              "a new stencil storage image did not start from guest memory");
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = 0x44u + round;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), stencil_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+
+      depth_id = cache.FindImage(depth);
+      (void)cache.FindDepthTarget(depth_id, depth);
+      Require(name, "color to depth contents",
+              ReadCachedTexel(name, context, depth_id).front() == std::bit_cast<u32>(color_value) &&
+                  cache.GetImage(stencil_id).depth_id == depth_id &&
+                  (!color_id || !TextureCacheTestAccess::Contains(cache, color_id)),
+              "the depth target missed the storage write or left two owners");
+      const float depth_value = 0.5f / static_cast<float>(round + 1);
+      clear = {};
+      clear.depthStencil.depth = depth_value;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth_id,
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+      const auto depth_image = cache.GetImage(depth_id).backing.image;
+      const auto stencil_image = cache.GetImage(stencil_id).backing.image;
+
+      color_id = cache.FindImage(color);
+      (void)cache.FindTexture(color_id, color);
+      Require(name, "depth to color contents",
+              ReadCachedTexel(name, context, color_id).front() == std::bit_cast<u32>(depth_value) &&
+                  !TextureCacheTestAccess::Contains(cache, depth_id) &&
+                  !TextureCacheTestAccess::Contains(cache, stencil_id),
+              "the storage image missed the depth write or left two owners");
+      color_value = 0.125f * static_cast<float>(round + 1);
+      clear = {};
+      clear.color.float32[0] = color_value;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), color_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      const std::array images{depth_image, stencil_image, cache.GetImage(color_id).backing.image};
+      Require(name, "depth and color images kept", round == 0 || images == native,
+              "alternating depth and storage uses created an image after the first round");
+      native = images;
+    }
+    TextureCacheTestAccess::SkipFrames(cache, 8);
+    cache.RunGarbageCollector();
+    scheduler.Finish();
+    Require(name, "retired image release",
+            TextureCacheTestAccess::Owner(cache, depth_id) == nullptr,
+            "an image no flip took back was never destroyed");
+  }
+
+  void CheckImageFlips() {
+    constexpr const char *name = "ImageFlips";
+    constexpr uintptr_t base = 0x0000000204000000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x200000, 0, &direct_offset) == 0,
+            "image flip direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x200000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "image flip fixed mapping failed");
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, allocation_size);
+    auto *memory = static_cast<uint8_t *>(mapped);
+    CheckBlockAliasFlips(context, memory, base);
+    CheckDepthColorFlips(context, memory + 0x300000, base + 0x300000);
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "image flip mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "image flip allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckBgra16Readback() {
@@ -60009,6 +60224,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
+    vulkan.CheckImageFlips();
     vulkan.CheckBgra16Readback();
     return 0;
   }
@@ -60375,6 +60591,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
   vulkan.CheckUnifiedTextureCacheFlow();
+  vulkan.CheckImageFlips();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();
   vulkan.CheckCubeFaceStorage();

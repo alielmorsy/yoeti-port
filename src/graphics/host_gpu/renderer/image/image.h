@@ -90,6 +90,22 @@ public:
 		m_cpu_dirty       = hash != m_maybe_cpu_hash;
 	}
 
+	// Starts over as a new image of the same native layout. Its contents are the caller's concern.
+	void Reuse(const ImageInfo& next) {
+		info                 = next;
+		usage                = {};
+		binding.needs_rebind = false;
+		depth_id             = {};
+		stencil_subresources = {0, next.resources.levels, 0, next.resources.layers};
+		block_alias          = false;
+		head_hash            = 0;
+		tail_hash            = 0;
+		m_cpu_dirty          = next.metadata.compression == VideoOutCompression::Uncompressed;
+		m_maybe_cpu_dirty    = false;
+		m_gpu_modified       = false;
+		m_buffer_modified    = false;
+	}
+
 	void RefreshComplete() {
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
@@ -161,6 +177,9 @@ public:
 	size_t           lru_id             = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
+	// A BC image and raw images of its blocks are cached over the same guest memory. A write to one
+	// makes the others upload again, and an upload first publishes what the others wrote.
+	bool block_alias = false;
 
 private:
 	friend struct ImageTestAccess;

@@ -38,7 +38,6 @@ struct TextureCacheTestAccess;
 namespace BcAlias {
 [[nodiscard]] bool Matches(const ImageInfo& requested, const ImageInfo& cached);
 [[nodiscard]] bool Publish(TextureCache& cache, Image& image);
-void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 } // namespace BcAlias
 
 class TextureCache {
@@ -217,9 +216,15 @@ private:
 	}
 
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	// A retired image with info's guest range and native layout, zeroed as new memory is, or none.
+	[[nodiscard]] ImageId     ReuseImage(const ImageInfo& info);
+	// Drops an image whose contents moved to its replacement, but keeps it and its stencil planes a
+	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
+	void                      RetireImage(ImageId id);
+	void                      TrimRetiredImages();
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
-	void                      DeleteImage(ImageId id);
+	void                      DeleteImage(ImageId id, bool retire = false);
 	void FreeImage(ImageId id, std::source_location from = std::source_location::current());
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
@@ -243,6 +248,11 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	// Calls func for each image over the same memory whose texels are the other's blocks.
+	template <typename Func>
+	void ForEachBlockAlias(const ImageInfo& info, Func&& func);
+	void PublishBlockAliases(const Image& image);
+	void SupersedeBlockAliases(const Image& image);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
@@ -285,6 +295,8 @@ private:
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
+	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
+	uint32_t                                          m_reused_images = 0; // Since the last print.
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
@@ -307,7 +319,6 @@ private:
 	friend class ResolveCache;
 	friend bool BcAlias::Matches(const ImageInfo&, const ImageInfo&);
 	friend bool BcAlias::Publish(TextureCache&, Image&);
-	friend void BcAlias::Resolve(TextureCache&, ImageId, ImageId);
 };
 
 } // namespace Libs::Graphics

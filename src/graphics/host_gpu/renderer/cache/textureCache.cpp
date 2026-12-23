@@ -39,6 +39,7 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
+constexpr uint64_t RetiredImageFrames     = 4;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
@@ -237,7 +238,10 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 }
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	auto id = ReuseImage(info);
+	if (!id) {
+		id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	}
 	RegisterImage(id);
 	auto& frees = PerfDiag::GetImageFrees();
 	if (const auto freed = frees.freed.find(
@@ -249,6 +253,63 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		frees.freed.erase(freed);
 	}
 	return id;
+}
+
+ImageId TextureCache::ReuseImage(const ImageInfo& info) {
+	const auto retired = std::ranges::find_if(m_retired_images, [&](const auto& entry) {
+		const auto& image   = m_slot_images[entry.first];
+		const auto& backing = image.backing;
+		return image.info.data == info.data && backing.format == info.pixel_format &&
+		       (backing.image_type == vk::ImageType::e3D) == info.IsVolume() &&
+		       backing.extent == info.extent && backing.mip_levels == info.resources.levels &&
+		       backing.layers == (info.IsVolume() ? 1u : info.resources.layers) &&
+		       backing.samples == info.samples;
+	});
+	if (retired == m_retired_images.end()) {
+		return {};
+	}
+	const auto id = retired->first;
+	m_retired_images.erase(retired);
+	auto& image = m_slot_images[id];
+	image.Reuse(info);
+	m_scheduler.EndRendering();
+	const auto command = m_scheduler.Current().Handle();
+	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+	              command);
+	const vk::ImageSubresourceRange all {ImageAspectMask(image.backing.format), 0,
+	                                     VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+	if (all.aspectMask == vk::ImageAspectFlagBits::eColor) {
+		const vk::ClearColorValue zero {};
+		command.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &zero, 1,
+		                        &all);
+	} else {
+		const vk::ClearDepthStencilValue zero {};
+		command.clearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                               &zero, 1, &all);
+	}
+	// Image heap elements without an image retry as they do for a new one.
+	Image::serials.fetch_add(1u, std::memory_order_relaxed);
+	m_reused_images++;
+	return id;
+}
+
+void TextureCache::RetireImage(ImageId id) {
+	m_slot_images[id].ClearGpuModified();
+	DeleteImage(id, true);
+}
+
+void TextureCache::TrimRetiredImages() {
+	std::erase_if(m_retired_images, [&](const auto& entry) {
+		if (m_gc_tick - entry.second <= RetiredImageFrames) {
+			return false;
+		}
+		if (m_scheduler.Active()) {
+			m_scheduler.DeferOperation([this, id = entry.first] { m_slot_images.erase(id); });
+		} else {
+			m_slot_images.erase(entry.first);
+		}
+		return true;
+	});
 }
 
 void TextureCache::RegisterImage(ImageId id) {
@@ -269,6 +330,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
+	ForEachBlockAlias(image.info, [&](Image& other) { image.block_alias = other.block_alias = true; });
 }
 
 void TextureCache::UnregisterImage(ImageId id) {
@@ -293,7 +355,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_resolve_cache.Invalidate();
 }
 
-void TextureCache::DeleteImage(ImageId id) {
+void TextureCache::DeleteImage(ImageId id, bool retire) {
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
 		return;
@@ -303,7 +365,11 @@ void TextureCache::DeleteImage(ImageId id) {
 	} else {
 		// Detach first: deleting each association also unlinks it from its depth owner.
 		for (const auto association: std::exchange(image.stencil_ids, {})) {
-			FreeImage(association);
+			if (retire) {
+				RetireImage(association);
+			} else {
+				FreeImage(association);
+			}
 		}
 	}
 	m_download_images.erase(id);
@@ -315,6 +381,10 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	UnregisterImage(id);
+	if (retire && image.backing.image != nullptr && m_scheduler.Active()) {
+		m_retired_images.emplace_back(id, m_gc_tick);
+		return;
+	}
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
 	} else {
@@ -799,7 +869,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		// The grown image keeps the pending HTile clears of every slice.
 		metadata->second.owner = replacement_id;
 	}
-	FreeImage(cached_id);
+	RetireImage(cached_id);
 	return replacement_id;
 }
 
@@ -829,27 +899,41 @@ bool Publish(TextureCache& cache, Image& image) {
 	return true;
 }
 
-void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
-	auto& cached = cache.m_slot_images[cached_id];
-	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
-	// PS5 raw block images can span several packed BC mips. Transfer their complete
-	// guest bytes, including tail padding, before retiring the incompatible backing.
-	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
-			return;
+} // namespace BcAlias
+
+template <typename Func>
+void TextureCache::ForEachBlockAlias(const ImageInfo& info, Func&& func) {
+	Common::SmallVector<ImageId, 8> others;
+	ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId id, const Image& other) {
+		if (BcAlias::Matches(info, other.info)) {
+			others.push_back(id);
 		}
-		if (!Publish(cache, cached)) {
-			return;
-		}
-		if (merged) {
-			merged->MarkBufferModified();
-		}
+	});
+	for (const auto id: others) {
+		func(m_slot_images[id]);
 	}
-	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-	cache.FreeImage(cached_id);
 }
 
-} // namespace BcAlias
+// PS5 raw block images can span several packed BC mips, so the complete guest bytes, including
+// tail padding, pass through the buffer cache.
+void TextureCache::PublishBlockAliases(const Image& image) {
+	ForEachBlockAlias(image.info, [&](Image& other) {
+		const bool written = other.binding.shader_write || other.binding.is_target;
+		if (other.SafeToDownload() && BcAlias::Publish(*this, other) && written) {
+			// The draw being bound writes it after this copy.
+			other.ClearBufferModified();
+			other.MarkGpuModified();
+		}
+	});
+}
+
+void TextureCache::SupersedeBlockAliases(const Image& image) {
+	ForEachBlockAlias(image.info, [&](Image& other) {
+		if (!other.SafeToDownload() || BcAlias::Publish(*this, other)) {
+			other.MarkBufferModified();
+		}
+	});
+}
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
@@ -867,7 +951,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
 	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsCpuDirty()) {
-		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
 	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval &&
@@ -1094,6 +1177,9 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		if (image.block_alias) {
+			PublishBlockAliases(image);
+		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -1405,7 +1491,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
-		bool block_alias = false;
+		size_t block_aliases = 0;
 
 		for (const auto id: candidates) {
 			const auto& image = m_slot_images[id];
@@ -1429,12 +1515,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (image.info.resources.levels == desc.info.resources.levels &&
 			    SameBacking(image.info, desc.info, exact_format)) {
 				result = id;
-			} else if (image.SafeToDownload() &&
-			           BcAlias::Matches(desc.info, image.info)) {
-				block_alias = true;
+			} else if (image.block_alias && BcAlias::Matches(desc.info, image.info)) {
+				block_aliases++;
 			}
 		}
-		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
+		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
 		m_diag_lookup = &desc;
 
 		int32_t view_mip   = -1;
@@ -1462,18 +1547,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+					       image->info.extent != desc.info.extent &&
+					       !BcAlias::Matches(desc.info, image->info);
 			    })) {
 				m_diag_lookup = nullptr;
 				return {};
-			}
-		} else if (block_alias) {
-			for (const auto candidate: candidates) {
-				const auto& owner = m_slot_images[candidate];
-				if (candidate != result && owner.registered && !owner.IsCpuDirty() &&
-				    BcAlias::Matches(m_slot_images[result].info, owner.info)) {
-					BcAlias::Resolve(*this, candidate, result);
-				}
 			}
 		}
 
@@ -1584,7 +1662,16 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	const bool first_write =
 	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
+	const bool stale_alias = image.block_alias && (image.IsBufferModified() || image.IsCpuDirty());
 	RefreshImage(id);
+	if (stale_alias) {
+		// A write by this same draw comes after the upload.
+		ForEachBlockAlias(image.info, [&](const Image& other) {
+			if ((other.binding.shader_write || other.binding.is_target) && other.IsGpuModified()) {
+				image.MarkBufferModified();
+			}
+		});
+	}
 	if (image.info.HasSeparateStencil() && desc.info.data.address >= image.info.stencil.address &&
 	    desc.info.data.End() <= image.info.stencil.End()) {
 		if (const auto stencil_id = FindStencilPlane(image, image.info.stencil)) {
@@ -1687,6 +1774,9 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	if (image.block_alias) {
+		SupersedeBlockAliases(image);
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2098,7 +2188,8 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
+		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it.
+		if (image.info.data.address != address && (!image.block_alias || image.IsGpuModified())) {
 			return;
 		}
 		image.ClearGpuModified();
@@ -2381,12 +2472,21 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 		             static_cast<unsigned long long>(age(*img)));
 	}
 	std::fprintf(out, "\n");
+	uint64_t retired_bytes = 0;
+	for (const auto& [id, retired_tick]: m_retired_images) {
+		VmaAllocationInfo allocation {};
+		vmaGetAllocationInfo(m_graphics.allocator, m_slot_images[id].backing.allocation, &allocation);
+		retired_bytes += allocation.size;
+	}
+	std::fprintf(out, "    retired images: %zu kept (%.1f MB) %.1f/s reused\n", m_retired_images.size(),
+	             retired_bytes / (1024.0 * 1024.0), std::exchange(m_reused_images, 0) / seconds);
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 }
 
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
