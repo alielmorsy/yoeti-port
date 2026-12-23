@@ -810,6 +810,14 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 	g_current_execution->m_chain       = chain;
 }
 
+bool CommandProcessor::AwaitReadback(uint64_t address, uint64_t size) {
+	if (m_renderer.GetBufferCache().PollReadback(address, size)) {
+		return true;
+	}
+	SuspendPm4();
+	return false;
+}
+
 void CommandProcessor::SuspendPm4() {
 	EXIT_IF(g_current_execution == nullptr);
 	g_current_execution->m_suspended = true;

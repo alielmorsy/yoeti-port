@@ -7704,19 +7704,48 @@ public:
       // GPU. A wait that would hold the queue needs it, and here it is zero.
       constexpr uint64_t predicate = base + 0x70000, label = base + 0x78000;
       *reinterpret_cast<u32 *>(label) = 5;
-      for (const u32 reference : {5u, 6u}) {
-        write(predicate, 0);
-        const std::array<u32, 12> packets{
+      const auto conditional_wait = [&](u32 reference) {
+        return std::array<u32, 12>{
             KYTY_PM4(5, Pm4::IT_COND_EXEC, 0), static_cast<u32>(predicate),
             static_cast<u32>(predicate >> 32u), 0, 7,
             KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13, static_cast<u32>(label),
             static_cast<u32>(label >> 32u), reference, UINT32_MAX, 10};
+      };
+      const auto ended = conditional_wait(5), open = conditional_wait(6);
+      {
+        write(predicate, 0);
         Pm4Execution execution;
         Require(name, "conditional waits",
-                processor.Process(execution, packets) == Pm4ProcessResult::Complete &&
-                    cache.HasGpuDirtyBytes(predicate, 4) == (reference == 5),
-                "a predicate without effect was read back, or a needed one was not");
+                processor.Process(execution, ended) == Pm4ProcessResult::Complete &&
+                    cache.HasGpuDirtyBytes(predicate, 4),
+                "a predicate without effect was read back");
       }
+      // The queue suspends for a needed predicate instead of blocking, until it arrives...
+      for (const u32 value : {0u, 1u}) {
+        *reinterpret_cast<u32 *>(label) = 5;
+        write(predicate, value);
+        Pm4Execution execution;
+        auto result = processor.Process(execution, open);
+        Require(name, "suspended for a predicate", result == Pm4ProcessResult::Blocked,
+                "a predicate still on the GPU did not suspend the queue");
+        while (cache.HasGpuDirtyBytes(predicate, 4)) result = processor.Process(execution, open);
+        Require(name, "predicate", (result == Pm4ProcessResult::Complete) == (value == 0),
+                "a block did not follow its predicate");
+        *reinterpret_cast<u32 *>(label) = 6;
+        Require(name, "block of a nonzero predicate",
+                value == 0 || processor.Process(execution, open) == Pm4ProcessResult::Complete,
+                "a wait inside the block did not end");
+      }
+      // ...or until the waits in the block end, whatever it is.
+      *reinterpret_cast<u32 *>(label) = 5;
+      write(predicate, 1);
+      Pm4Execution execution;
+      const auto first = processor.Process(execution, open);
+      *reinterpret_cast<u32 *>(label) = 6;
+      Require(name, "waits ended first",
+              first == Pm4ProcessResult::Blocked &&
+                  processor.Process(execution, open) == Pm4ProcessResult::Complete,
+              "a queue stayed suspended for a predicate without effect");
       context.UnmapMemory(base, size);
       scheduler.Finish();
     });

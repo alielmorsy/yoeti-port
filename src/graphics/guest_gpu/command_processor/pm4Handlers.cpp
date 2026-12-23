@@ -13,10 +13,12 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
 #include <string>
+#include <utility>
 
 #define KYTY_HW_SH_PARSER_ARGS                                                                     \
 	[[maybe_unused]] CommandProcessor &cp, uint32_t cmd_id, [[maybe_unused]] uint32_t cmd_offset,  \
@@ -592,19 +594,33 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
 	const auto* block       = buffer + payload_dw;
-	const bool  gpu_written = LibKernel::Memory::NeedsGpuReadback(addr, sizeof(uint32_t));
-	if (gpu_written) {
-		auto& diag  = PerfDiag::GetWriteHistory().cond_exec;
+	auto&       diag        = PerfDiag::GetWriteHistory().cond_exec;
+	const bool  resumed     = std::exchange(diag.suspended, 0) == addr;
+	bool        gpu_written = LibKernel::Memory::NeedsGpuReadback(addr, sizeof(uint32_t));
+	if (gpu_written && !resumed) {
 		auto  known = diag.blocks.size() < 32u ? CondExecBlockPackets(block, exec_count) : "";
 		if (!known.empty() && diag.blocks.insert(known).second) {
 			std::fprintf(stderr, "[PERF_DIAG] COND_EXEC on GPU data at 0x%llx, %u dwords, packets:%s\n",
 			             static_cast<unsigned long long>(addr), exec_count, known.c_str());
 		}
 		diag.count++;
+		diag.start = std::chrono::steady_clock::now();
+	}
+	if (gpu_written) {
 		if (CondExecBlockHasNoEffect(block, exec_count)) {
 			diag.no_effect++;
+			diag.waited += std::chrono::steady_clock::now() - diag.start;
 			return payload_dw + exec_count;
 		}
+		// Either the waits in the block end or the predicate arrives; other queues run until then.
+		if (!cp.AwaitReadback(addr, sizeof(uint32_t))) {
+			diag.suspended = addr;
+			return payload_dw;
+		}
+	}
+	if (gpu_written || resumed) {
+		diag.waited += std::chrono::steady_clock::now() - diag.start;
+		gpu_written = true;
 	}
 	// Only the predicate's own bytes decide whether the GPU must finish first.
 	uint32_t predicate = 0;
@@ -617,7 +633,7 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 		LibKernel::Memory::ReadGuestMemory(addr, &predicate, sizeof(predicate));
 	}
 	if (predicate == 0) {
-		PerfDiag::GetWriteHistory().cond_exec.skipped += gpu_written ? 1 : 0;
+		diag.skipped += gpu_written ? 1 : 0;
 		return payload_dw + exec_count;
 	}
 

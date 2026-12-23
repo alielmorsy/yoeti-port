@@ -719,6 +719,40 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 	return true;
 }
 
+bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
+	if (m_polled_readback != nullptr) {
+		const auto status = m_polled_readback->busy
+		                        ? m_graphics.device.getFenceStatus(m_polled_readback->fence)
+		                        : vk::Result::eNotReady; // Another reader published it.
+		if (status == vk::Result::eSuccess) {
+			FinishGuestTransfer(*m_polled_readback);
+		} else if (m_polled_readback->busy) {
+			EXIT_IF(status != vk::Result::eNotReady);
+			return !HasGpuDirtyBytes(vaddr, size);
+		}
+		m_polled_readback = nullptr;
+	}
+	if (!HasGpuDirtyBytes(vaddr, size)) {
+		return true;
+	}
+	if (m_graphics.transfer_queue != nullptr) {
+		const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first;
+		const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		const auto tick  = PendingWriteTick(first, bytes);
+		if (tick == m_scheduler.CurrentTick()) {
+			m_scheduler.Flush();
+		}
+		m_polled_readback = SubmitGuestTransfer(m_slot_buffers[FindBuffer(vaddr, size)], first,
+		                                        bytes, std::max(tick, known));
+		if (m_polled_readback != nullptr) {
+			return false;
+		}
+	}
+	ReadMemory(vaddr, size);
+	return true;
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;

@@ -132,6 +132,9 @@ struct WriteHistory {
 		uint32_t              no_effect = 0; // Not read: the block does nothing either way.
 		uint32_t              skipped   = 0; // Read, and zero.
 		std::set<std::string> blocks;        // Distinct packet lists already printed.
+		uint64_t              suspended = 0; // The predicate a queue is suspended for.
+		std::chrono::steady_clock::time_point start;
+		std::chrono::steady_clock::duration   waited {}; // Queues suspended; others can run.
 	} cond_exec;
 };
 
@@ -430,8 +433,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             uses == 0 ? " table or arguments" : "");
 	}
 	history.reads.clear();
-	std::fprintf(out, "  COND_EXEC on GPU data: x%u, without effect %u, skipped %u\n",
-	             history.cond_exec.count, history.cond_exec.no_effect, history.cond_exec.skipped);
+	std::fprintf(out,
+	             "  COND_EXEC on GPU data: x%u, without effect %u, skipped %u | queue suspended "
+	             "%.1f ms/s\n",
+	             history.cond_exec.count, history.cond_exec.no_effect, history.cond_exec.skipped,
+	             std::chrono::duration<double, std::milli>(
+	                 std::exchange(history.cond_exec.waited, {})).count() / seconds);
 	history.cond_exec.count = history.cond_exec.no_effect = history.cond_exec.skipped = 0;
 	std::fprintf(out, "  COMMAND_PROCESSOR_READS of GPU data:");
 	for (const auto& [opcode, read]: history.cp_reads) {

@@ -101,6 +101,9 @@ public:
 	void SynchronizeBda(const RangeSet& mapped);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
+	// GPU thread, between packets: whether guest memory holds the page's GPU-written bytes. Until
+	// it does, a copy is on its way; ask again later.
+	[[nodiscard]] bool PollReadback(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 	void               DumpDiagStats(FILE* out);
 	// Between guest GPU packets: every write noted so far is recorded by the current tick.
@@ -252,6 +255,7 @@ private:
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	GuestTransfer* m_polled_readback = nullptr; // Of PollReadback.
 };
 
 } // namespace Libs::Graphics

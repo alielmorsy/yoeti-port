@@ -117,6 +117,10 @@ public:
 	// Reads a DWORD on the host. It waits for the GPU only if the GPU wrote these very bytes.
 	[[nodiscard]] static uint32_t ReadDword(uint64_t address);
 
+	// Whether the host can read the bytes without waiting for the GPU. If not, the queue suspends
+	// and runs the current packet again once other queues had their turn.
+	[[nodiscard]] bool AwaitReadback(uint64_t address, uint64_t size);
+
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
 
