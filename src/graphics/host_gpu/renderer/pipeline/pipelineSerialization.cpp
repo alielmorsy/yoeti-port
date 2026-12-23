@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <unordered_set>
@@ -237,18 +238,40 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	const auto modules = MapModules();
 	SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
 	                            static_cast<uint32_t>(modules.size() - 1));
+	// Names the pipelines that hold up a rebuild. The log takes one writer at a time.
+	std::mutex slow_mutex;
+	const auto log_slow = [&](std::chrono::steady_clock::time_point job_start, const char* stage,
+	                          uint64_t hash, uint64_t id) {
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                    std::chrono::steady_clock::now() - job_start)
+		                    .count();
+		if (ms >= 10000) {
+			std::scoped_lock lock(slow_mutex);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: slow {} pipeline, shader 0x{:016x} module {}, {} ms\n", stage, hash,
+			    id, ms));
+		}
+	};
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node] {
-			CreateGraphicsPipeline(node.second, node.first, modules);
+		jobs.emplace_back([this, &modules, &node, &log_slow] {
+			const auto job_start = std::chrono::steady_clock::now();
+			if (CreateGraphicsPipeline(node.second, node.first, modules)) {
+				const auto* last = modules.at(node.first.stage_ids.back());
+				log_slow(job_start, "graphics", last != nullptr ? last->info.shader_hash : 0,
+				         node.first.stage_ids.back());
+			}
 		});
 	}
 	// A compute pipeline depends only on its module.
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
+			jobs.emplace_back([this, module, &log_slow,
+			                   &pipeline = m_compute_pipelines[module->id]] {
+				const auto job_start = std::chrono::steady_clock::now();
 				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
+				log_slow(job_start, "compute", module->info.shader_hash, module->id);
 			});
 		}
 	}
