@@ -14,6 +14,12 @@
 #include <utility>
 #include <variant>
 
+// The shader-compile HUD, which creating a feature reports to, is not part of these tests.
+namespace Libs::Graphics {
+void BeginLiveShaderCompile(uint64_t, bool) noexcept {}
+void EndLiveShaderCompile(uint32_t, bool) noexcept {}
+} // namespace Libs::Graphics
+
 namespace {
 
 using namespace Libs::Graphics;
@@ -192,12 +198,12 @@ TEST(DlssTest, ModeRangesPickTheCreation) {
 	using Creation = std::optional<Dlss::Creation>;
 	// Of the modes taking a size, the one with the nearest optimal size wins.
 	EXPECT_EQ(choose(1920, 1080),
-	          Creation({3840, 2160, Pssr::kReverseDepth, 0, 1280, 720, 2560, 1440}));
+	          Creation({3840, 2160, Pssr::kReverseDepth, 0, 1280, 720, 2560, 1440, 1920, 1080}));
 	EXPECT_EQ(choose(1280, 720),
-	          Creation({3840, 2160, Pssr::kReverseDepth, 3, 1280, 720, 1280, 720}));
+	          Creation({3840, 2160, Pssr::kReverseDepth, 3, 1280, 720, 1280, 720, 1280, 720}));
 	// DLAA takes the output size only, and an absent mode takes nothing.
 	EXPECT_EQ(choose(3840, 2160),
-	          Creation({3840, 2160, Pssr::kReverseDepth, 5, 3840, 2160, 3840, 2160}));
+	          Creation({3840, 2160, Pssr::kReverseDepth, 5, 3840, 2160, 3840, 2160, 3840, 2160}));
 	EXPECT_EQ(choose(3000, 1688), std::nullopt);
 
 	// Without dynamic ranges each mode takes its optimal size.
@@ -205,7 +211,7 @@ TEST(DlssTest, ModeRangesPickTheCreation) {
 	capabilities.values.clear();
 	capabilities.values["DLSSOptimalSettingsCallback"] = reinterpret_cast<void*>(&OptimalSettings);
 	EXPECT_EQ(choose(2227, 1252),
-	          Creation({3840, 2160, Pssr::kReverseDepth, 1, 2227, 1252, 2227, 1252}));
+	          Creation({3840, 2160, Pssr::kReverseDepth, 1, 2227, 1252, 2227, 1252, 2227, 1252}));
 	EXPECT_EQ(choose(2000, 1125), std::nullopt);
 	g_dynamic = true;
 }
@@ -237,13 +243,14 @@ TEST(DlssTest, FeaturesTakeRequestsInTheirRange) {
 TEST(DlssTest, CreationSetsTheModeAndFlags) {
 	Recorder recorder;
 	Dlss::SetCreation(
-	    recorder, {3840, 2160, Pssr::kReverseDepth | Pssr::kAutoExposure, 2, 1707, 960, 2560, 1440},
+	    recorder, {3840, 2160, Pssr::kReverseDepth | Pssr::kAutoExposure, 2, 1707, 960, 2560, 1440,
+	               2227, 1252},
 	    11);
 	auto& values = recorder.values;
 	EXPECT_EQ(values["CreationNodeMask"], Value(1u));
 	EXPECT_EQ(values["VisibilityNodeMask"], Value(1u));
-	EXPECT_EQ(values["Width"], Value(2560u));
-	EXPECT_EQ(values["Height"], Value(1440u));
+	EXPECT_EQ(values["Width"], Value(2227u));
+	EXPECT_EQ(values["Height"], Value(1252u));
 	EXPECT_EQ(values["OutWidth"], Value(3840u));
 	EXPECT_EQ(values["OutHeight"], Value(2160u));
 	EXPECT_EQ(values["PerfQualityValue"], Value(2));

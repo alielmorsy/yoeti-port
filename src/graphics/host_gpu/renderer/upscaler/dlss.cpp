@@ -195,7 +195,8 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
 		}
 		Creation creation {
 		    inputs.output.width, inputs.output.height, flags,         mode,
-		    optimal_width,       optimal_height,       optimal_width, optimal_height};
+		    optimal_width,       optimal_height,       optimal_width, optimal_height,
+		    optimal_width,       optimal_height};
 		if (mode == DLAA) {
 			creation.min_width = creation.max_width = inputs.output.width;
 			creation.min_height = creation.max_height = inputs.output.height;
@@ -226,8 +227,8 @@ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t prese
 	}
 	parameters.Set("CreationNodeMask", 1u);
 	parameters.Set("VisibilityNodeMask", 1u);
-	parameters.Set("Width", creation.max_width);
-	parameters.Set("Height", creation.max_height);
+	parameters.Set("Width", creation.optimal_width);
+	parameters.Set("Height", creation.optimal_height);
 	parameters.Set("OutWidth", creation.output_width);
 	parameters.Set("OutHeight", creation.output_height);
 	parameters.Set("PerfQualityValue", creation.mode);

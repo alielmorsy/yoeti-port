@@ -9,6 +9,12 @@
 #include <tuple>
 #include <upscalers/include/ffx_upscale.h>
 
+// The shader-compile HUD, which creating a feature reports to, is not part of these tests.
+namespace Libs::Graphics {
+void BeginLiveShaderCompile(uint64_t, bool) noexcept {}
+void EndLiveShaderCompile(uint32_t, bool) noexcept {}
+} // namespace Libs::Graphics
+
 namespace {
 
 using namespace Libs::Graphics;
