@@ -8426,6 +8426,39 @@ public:
       });
     }
 
+    // A thread that joins a polled copy also finishes it. The slot's next transfer is not a polled one.
+    {
+      bool polled = false, forgotten = false;
+      for (u32 round = 0; round < 20 && !forgotten; ++round) {
+        on_gpu([&] {
+          auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
+          for (u32 fill = 0; fill < 200; ++fill)
+            buffer.Fill(buffer.Offset(base + 0x80000), 0x60000, fill);
+          write(0x44000, 3000 + round);
+          cache.StampGpuWrites();
+          scheduler.Flush();
+          polled = !cache.PollReadback(base + 0x44000, 4);
+        });
+        Require(name, "joined poll",
+                *reinterpret_cast<const volatile u32 *>(base + 0x44000) == 3000 + round,
+                "a joined copy was stale");
+        on_gpu([&] {
+          write(0x48000, 3100 + round);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+        });
+        Require(name, "reused slot",
+                *reinterpret_cast<const volatile u32 *>(base + 0x48000) == 3100 + round,
+                "a copy in a reused slot was stale");
+        on_gpu([&] {
+          forgotten = polled && !cache.HasPolledReadback();
+          (void)cache.FinishPolledReadbacks();
+        });
+      }
+      Require(name, "reused slot, polled list", forgotten,
+              "the polled list kept another transfer's slot");
+    }
+
     // Another thread, through the fault route, for submitted and recorded writes.
     for (u32 round = 0; round < 32; ++round) {
       on_gpu([&] {

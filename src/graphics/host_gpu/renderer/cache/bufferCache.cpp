@@ -449,6 +449,9 @@ BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffe
 	if (slot == m_guest_transfers.end() || size > DownloadWindowSize) {
 		return nullptr;
 	}
+	// A waiting thread may have finished the slot's last transfer before its list noticed.
+	std::erase(m_hot_transfers, &*slot);
+	std::erase(m_polled_readbacks, &*slot);
 	slot->ranges.clear();
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    start, size, [&](uint64_t address, uint64_t bytes) noexcept {
