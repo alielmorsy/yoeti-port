@@ -306,6 +306,16 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
+// Large images get memory of their own, which goes back to the driver with them. The driver
+// rounds it up to 64 KiB. A device promises only so many (4096 on NVIDIA), and VMA does not watch
+// the limit when asked for dedicated memory, so the last quarter is kept for shared blocks.
+VmaAllocationCreateFlags GraphicContext::DedicatedFlag(uint64_t size) const {
+	return size >= 512u << 10u && m_device_memories < physical_device_properties.limits
+	                                                          .maxMemoryAllocationCount / 4u * 3u
+	           ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT
+	           : 0;
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  bool texture) {
 	KYTY_PROFILER_FUNCTION();
@@ -317,14 +327,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	alloc_info.usage = texture && m_texture_device_bytes >= m_texture_device_limit
 	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-	// Large images get memory of their own, which goes back to the driver with them. The driver
-	// rounds it up to 64 KiB. A device promises only so many (4096 on NVIDIA), and VMA does not watch
-	// the limit when asked for dedicated memory, so the last quarter is kept for shared blocks.
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	if (m_device_memories < physical_device_properties.limits.maxMemoryAllocationCount / 4u * 3u &&
-	    device.getImageMemoryRequirements(query).memoryRequirements.size >= 512u << 10u) {
-		alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-	}
+	alloc_info.flags =
+	    DedicatedFlag(device.getImageMemoryRequirements(query).memoryRequirements.size);
 
 	VmaAllocationInfo allocated {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;
@@ -336,7 +341,103 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		LogMemoryBudget();
 		return false;
 	}
+	DescribeImage(image_info, allocated, texture, image);
+	return true;
+}
 
+bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
+                                          VulkanImage& image) {
+	KYTY_PROFILER_FUNCTION();
+	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+	info.flags |=
+	    vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;
+	if (info.arrayLayers != 1 || first_level >= info.mipLevels ||
+	    GetImageFormatProperties(info.format, info.imageType, info.tiling, info.usage, info.flags,
+	                             nullptr) != vk::Result::eSuccess) {
+		return false;
+	}
+	vk::Image native = nullptr;
+	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
+		return false;
+	}
+	const auto fail = [&] {
+		device.destroyImage(native, nullptr);
+		return false;
+	};
+	auto       requirements = static_cast<VkMemoryRequirements>(device.getImageMemoryRequirements(native));
+	const auto sparse       = device.getImageSparseMemoryRequirements(native);
+	if (sparse.size() != 1 || first_level > sparse.front().imageMipTailFirstLod) {
+		return fail(); // The skipped levels share the tail's memory.
+	}
+	const auto& layout  = sparse.front();
+	const auto  page    = layout.formatProperties.imageGranularity;
+	const auto  tail    = std::min(layout.imageMipTailFirstLod, info.mipLevels);
+	uint64_t    size    = 0;
+	std::array<vk::SparseImageMemoryBind, 16> levels {};
+	EXIT_IF(info.mipLevels > levels.size());
+	for (uint32_t level = first_level; level < tail; level++) {
+		const vk::Extent3D extent {std::max(info.extent.width >> level, 1u),
+		                           std::max(info.extent.height >> level, 1u), 1u};
+		levels[level] = {.subresource  = {vk::ImageAspectFlagBits::eColor, level, 0},
+		                 .extent       = extent,
+		                 .memoryOffset = size};
+		size += requirements.alignment * ((extent.width + page.width - 1u) / page.width) *
+		        ((extent.height + page.height - 1u) / page.height);
+	}
+	vk::SparseMemoryBind tail_bind {
+	    .resourceOffset = layout.imageMipTailOffset, .size = layout.imageMipTailSize, .memoryOffset = size};
+	const bool has_tail = tail < info.mipLevels;
+	size += has_tail ? layout.imageMipTailSize : 0;
+	requirements.size = size;
+
+	VmaAllocationCreateInfo alloc_info {};
+	alloc_info.flags          = DedicatedFlag(size);
+	alloc_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
+	                                ? 0
+	                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	VmaAllocationInfo allocated {};
+	if (vmaAllocateMemory(allocator, &requirements, &alloc_info, &image.allocation, &allocated) !=
+	    VK_SUCCESS) {
+		image.allocation = nullptr;
+		return fail();
+	}
+	for (auto& bind: levels) {
+		bind.memory = allocated.deviceMemory;
+		bind.memoryOffset += allocated.offset;
+	}
+	tail_bind.memory = allocated.deviceMemory;
+	tail_bind.memoryOffset += allocated.offset;
+	const vk::SparseImageMemoryBindInfo level_binds {
+	    .image = native, .bindCount = tail - std::min(first_level, tail), .pBinds = &levels[first_level]};
+	const vk::SparseImageOpaqueMemoryBindInfo tail_binds {
+	    .image = native, .bindCount = 1, .pBinds = &tail_bind};
+	const vk::BindSparseInfo bind_info {.imageOpaqueBindCount = has_tail ? 1u : 0u,
+	                                    .pImageOpaqueBinds    = &tail_binds,
+	                                    .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
+	                                    .pImageBinds          = &level_binds};
+	vk::Fence                 fence;
+	const vk::FenceCreateInfo fence_info {};
+	RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &fence), "create texture bind fence");
+	if (ready_transfer_queue != nullptr) {
+		// Its copies never wait for the GPU, so neither does this. Used by the GPU thread only.
+		RequireVulkanSuccess(ready_transfer_queue.bindSparse(1, &bind_info, fence), "bind texture memory");
+	} else {
+		CommandRecorder::SyncQueue();
+		Common::LockGuard lock(queue_mutex);
+		RequireVulkanSuccess(queue.bindSparse(1, &bind_info, fence), "bind texture memory");
+	}
+	RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for texture memory");
+	device.destroyFence(fence, nullptr);
+
+	image.image = native;
+	DescribeImage(info, allocated, true, image);
+	image.first_level = first_level;
+	return true;
+}
+
+void GraphicContext::DescribeImage(const vk::ImageCreateInfo& image_info,
+                                   const VmaAllocationInfo& allocated, bool texture,
+                                   VulkanImage& image) {
 	if (texture && IsDeviceLocal(allocated.memoryType)) {
 		image.texture_device_bytes = allocated.size;
 		m_texture_device_bytes += allocated.size;
@@ -351,8 +452,6 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.flags      = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
-
-	return true;
 }
 
 void GraphicContext::DeleteImage(VulkanImage& image) {
@@ -362,8 +461,9 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	CommandRecorder::DrainBeforeDestroy();
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	m_texture_device_bytes -= std::exchange(image.texture_device_bytes, 0);
-	image.image      = nullptr;
-	image.allocation = nullptr;
+	image.image       = nullptr;
+	image.allocation  = nullptr;
+	image.first_level = 0;
 }
 
 } // namespace Libs::Graphics

@@ -741,6 +741,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
+	// Fetches and gathers take texels as they are; table textures are only sampled by known games.
+	desc.info.all_levels = !resource.heap && !resource.sample_access_only;
 	desc.stencil_clear = stencil_clear;
 
 	auto id = texture_cache.FindImage(desc);

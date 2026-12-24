@@ -141,6 +141,10 @@ const std::filesystem::path& GetFsrFolder() {
 	return g_config->fsr_folder;
 }
 
+uint32_t GetSkippedTextureLevels() {
+	return g_config->skip_texture_levels;
+}
+
 bool Fsr3ToDlssEnabled() {
 	return g_config->fsr3_to_dlss;
 }

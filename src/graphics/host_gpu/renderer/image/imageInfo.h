@@ -109,6 +109,8 @@ struct ImageInfo {
 	uint32_t                     samples         = 1;
 	Prospero::TileMode           tile_mode       = Prospero::TileMode::kLinear;
 	bool                         bgra16          = false;
+	// Needed with every level: a shader reads single texels, or the GPU writes it.
+	bool                         all_levels      = false;
 	// Records of levels [0, resources.levels); an array image's level sizes span every layer.
 	std::array<TileMipLayout, 16> mip_layout {};
 	TileTextureBlockLayout        tiling;

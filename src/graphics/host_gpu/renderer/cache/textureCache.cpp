@@ -686,6 +686,9 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+	if (m_slot_images[source_id].backing.first_level != 0) {
+		return; // Holds nothing but guest data, which the destination has, and not all of it.
+	}
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
@@ -744,6 +747,9 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
+	if (m_slot_images[source_id].backing.first_level != 0) {
+		return; // See CopyImage.
+	}
 	RefreshCopySource(source_id);
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
@@ -1668,6 +1674,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				block_aliases++;
 			}
 		}
+		// What the GPU wrote moves between overlapping images level by level.
+		desc.info.all_levels |=
+		    desc.type != BindingType::Texture ||
+		    std::ranges::any_of(candidates, [&](ImageId id) { return m_slot_images[id].IsGpuModified(); });
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
 		m_diag_lookup = &desc;
 
@@ -1716,6 +1726,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			} else if (resolved.info.resources < desc.info.resources) {
 				FreeImage(result);
 				result = {};
+			}
+		}
+		if (result && m_slot_images[result].backing.first_level != 0) {
+			auto&      partial = m_slot_images[result];
+			const auto base    = view_mip >= 0 ? static_cast<uint32_t>(view_mip) : desc.view_info.base_level;
+			if (desc.info.all_levels ||
+			    base + desc.view_info.level_count <= partial.backing.first_level) {
+				partial.binding.needs_rebind |= partial.binding.is_bound;
+				FreeImage(result);
+				result   = {};
+				view_mip = view_layer = -1;
+				desc.info.all_levels  = true;
 			}
 		}
 		m_diag_lookup = nullptr;
@@ -1833,6 +1855,10 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			RefreshImage(stencil_id);
 		}
 	}
+	auto view = desc.view_info;
+	if (const auto first = image.backing.first_level; first > view.base_level) {
+		view.min_lod = std::max(view.min_lod, (first - view.base_level) * 256u);
+	}
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
@@ -1844,7 +1870,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
-	return image.FindView(desc.view_info);
+	return image.FindView(view);
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {

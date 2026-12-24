@@ -64,6 +64,9 @@ static void PrintUsage() {
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
+	::printf("  --skip-texture-levels <0-4>          Finest levels of large compressed textures\n"
+	         "                                       to leave out, to save video memory.\n"
+	         "                                       0 loads all. Default: 1.\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
@@ -413,6 +416,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.config.dlss_preset = static_cast<uint32_t>(value[0] - 'A' + 1);
+		} else if (arg == "--skip-texture-levels") {
+			if (value.size() != 1 || value[0] < '0' || value[0] > '4') {
+				::printf("invalid number of texture levels: %s\n", value.c_str());
+				return false;
+			}
+			options.config.skip_texture_levels = static_cast<uint32_t>(value[0] - '0');
 		} else if (arg == "--fsr-folder") {
 			options.config.fsr_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--gpu") {

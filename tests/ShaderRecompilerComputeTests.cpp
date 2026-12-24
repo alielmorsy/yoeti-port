@@ -14538,6 +14538,154 @@ public:
     scheduler.Finish();
   }
 
+  // The finest level of a large compressed texture gets no memory, and samples read the next one.
+  // Whatever needs single texels gets a texture with every level.
+  void CheckSkippedTextureLevels() {
+    constexpr const char *name = "SkippedTextureLevels";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t allocation_size = 0x800000;
+    EnsureRuntimeContext();
+    if (!m_sparse_images) {
+      std::printf("[host]    %-32s skipped: no sparse images\n", name);
+      return;
+    }
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x200000,
+                0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                           direct_offset, 0x200000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed mapping failed");
+    const auto previous = std::exchange(m_runtime_context.skipped_texture_levels, 1u);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+
+      // Every level of the BC1 textures has one red of its own: 31, 28, 25, ... of 31.
+      const auto red = [](uint32_t level) { return level < 9 ? 31u - 3u * level : 2u; };
+      const auto describe = [&](uint64_t offset, uint32_t size, uint32_t first, uint32_t levels) {
+        TileSurfaceLayout surface{};
+        TileMipLayout mips[16];
+        Require(name, "layout",
+                TileGetTiledTextureLayout({.format = Prospero::BufferFormat::kBc1UNorm,
+                                           .tile_mode = Prospero::TileMode::kStandard64KB,
+                                           .width = size, .height = size, .levels = levels},
+                                          surface, mips),
+                "no layout for the texture");
+        auto *blocks = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(mapped) + offset);
+        for (uint32_t level = 0; level < std::min(levels, surface.first_tail_level); ++level) {
+          std::fill_n(blocks + mips[level].offset / 8, mips[level].size / 8,
+                      static_cast<uint64_t>(red(level)) << 11u);
+        }
+        const auto address = (base + offset) >> 8u;
+        ShaderRecompiler::IR::DescriptorValue value{};
+        value.dword_count = 8;
+        value.dwords[0] = static_cast<uint32_t>(address);
+        value.dwords[1] = static_cast<uint32_t>(address >> 32u) |
+                          (static_cast<uint32_t>(Prospero::BufferFormat::kBc1UNorm) << 20u) |
+                          (((size - 1u) & 3u) << 30u);
+        value.dwords[2] = ((size - 1u) >> 2u) | ((size - 1u) << 14u);
+        value.dwords[3] = DstSel(4, 5, 6, 7) | (first << 12u) | ((levels - 1u) << 16u) |
+                          (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+                          (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+        value.dwords[5] = 0x00700000u | ((levels - 1u) << 4u);
+        return value;
+      };
+      ShaderSamplerResource sampler_descriptor{
+          {0, 0, static_cast<uint32_t>(Prospero::SamplerMipFilter::kLinear) << 26u, 0}};
+      const auto large = describe(0, 2048, 0, 12);
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.image_descriptor_swizzle = DstSel(4, 5, 6, 7);
+      std::copy_n(large.dwords.begin(), 8, test.user_data.begin());
+      std::copy_n(sampler_descriptor.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(uint32_t);
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+      test.code.push_back(EncodeMimg0(0x27, 1));
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      const auto program = CompileCase(test, SubgroupSize());
+      const auto sampler = context.GetSamplerCache().GetSampler(
+          sampler_descriptor, program.program.info.samplers[0].integer_border);
+      auto output = CreateStorageBuffer(name, {}, 1);
+      auto sampled_only = program.program.info.images[0];
+      Require(name, "sampled resource", sampled_only.sample_access_only,
+              "the test shader does more than sample");
+      auto fetched = sampled_only;
+      fetched.sample_access_only = false;
+
+      // Binds the texture, samples level 0 of its view and compares.
+      const auto check = [&](const char *what, const ShaderRecompiler::IR::ImageResource &resource,
+                             const ShaderRecompiler::IR::DescriptorValue &value,
+                             uint32_t first_level, uint32_t expected_level) {
+        std::copy_n(value.dwords.begin(), 8, test.user_data.begin());
+        const auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Image sampled;
+        sampled.view = cache.FindTexture(binding.image_id, binding.desc);
+        auto &image = cache.GetImage(binding.image_id);
+        Require(name, what, image.backing.first_level == first_level && image.backing.mip_levels ==
+                                image.info.resources.levels,
+                "wrong levels have memory");
+        image.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
+                      scheduler.Current().Handle());
+        sampled.layout = image.backing.state.layout;
+        scheduler.Finish();
+        Dispatch(test, program, output, nullptr, &sampled, nullptr, nullptr, sampler);
+        const auto result = std::bit_cast<float>(ReadBuffer(name, output, 1)[0]);
+        Require(name, what, std::abs(result - static_cast<float>(red(expected_level)) / 31.0f) < 0.005f,
+                "the sample read the wrong level");
+        return binding.image_id;
+      };
+      const auto partial = check("large texture", sampled_only, large, 1, 1);
+      auto coarser = large;
+      coarser.dwords[3] |= 2u << 12u;
+      Require(name, "base level", check("view from level 2", sampled_only, coarser, 1, 2) == partial,
+              "a view of coarser levels made a second texture");
+      auto clamped = large;
+      clamped.dwords[1] |= (3u * 256u) << 8u;
+      Require(name, "descriptor clamp", check("clamp to level 3", sampled_only, clamped, 1, 3) == partial,
+              "a clamped view made a second texture");
+      const auto full = check("fetched texture", fetched, large, 0, 0);
+      Require(name, "every level", full != partial, "a fetch got the texture without level 0");
+      Require(name, "one texture for both", check("sampled again", sampled_only, large, 0, 0) == full,
+              "a sample made the full texture again without level 0");
+      (void)check("small texture", sampled_only, describe(0x400000, 1024, 0, 11), 0, 0);
+      (void)check("one level", sampled_only, describe(0x500000, 2048, 0, 1), 0, 0);
+      DestroyBuffer(&output);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+    }
+    m_runtime_context.skipped_texture_levels = previous;
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "could not unmap the textures");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckImageFlips() {
     constexpr const char *name = "ImageFlips";
     constexpr uintptr_t base = 0x0000000204000000ull;
@@ -27791,6 +27939,8 @@ private:
     m_sparse_buffers = GraphicContext::SupportsSparseBuffers(m_physical_device, m_queue_family);
     device_features.sparseBinding = m_sparse_buffers;
     device_features.sparseResidencyBuffer = m_sparse_buffers;
+    m_sparse_images = m_sparse_buffers && available_features.sparseResidencyImage2D;
+    device_features.sparseResidencyImage2D = m_sparse_images;
     device_features.shaderFloat64 = available_features.shaderFloat64;
     device_features.fillModeNonSolid = m_rasterization_supported;
     device_features.tessellationShader = m_rasterization_supported;
@@ -28159,6 +28309,7 @@ private:
   vk::Queue m_transfer_queue = nullptr;
   vk::Queue m_ready_transfer_queue = nullptr;
   bool m_sparse_buffers = false;
+  bool m_sparse_images = false;
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
@@ -62932,6 +63083,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
     vulkan.CheckImageFlips();
+    vulkan.CheckSkippedTextureLevels();
     vulkan.CheckBgra16Readback();
     return 0;
   }

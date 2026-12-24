@@ -66,6 +66,8 @@ struct GraphicContext {
 	vk::Queue                          ready_transfer_queue  = nullptr;
 	// Partially resident buffers whose unbound ranges read zero, bound on `queue`.
 	bool                               sparse_buffers_enabled = false;
+	// Finest levels of large compressed textures that get no memory. 0 without sparse images.
+	uint32_t                           skipped_texture_levels = 0;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -154,12 +156,20 @@ struct GraphicContext {
 		return static_cast<bool>(physical_device_memory_properties.memoryTypes[memory_type].propertyFlags &
 		                         vk::MemoryPropertyFlagBits::eDeviceLocal);
 	}
+	// A compressed texture whose levels before first_level have no memory: writes to them are
+	// dropped, so views must not read them. False if the device cannot do it.
+	[[nodiscard]] bool     CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
+	                                            VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
 
 private:
+	[[nodiscard]] VmaAllocationCreateFlags DedicatedFlag(uint64_t size) const;
+	void DescribeImage(const vk::ImageCreateInfo& info, const VmaAllocationInfo& allocated,
+	                   bool texture, VulkanImage& image);
+
 	uint64_t              m_texture_device_limit = UINT64_MAX;
 	std::atomic<uint64_t> m_texture_device_bytes {0};
 	std::atomic<uint64_t> m_hidden_host_blocks {0};
@@ -188,6 +198,7 @@ struct VulkanImage {
 	vk::Extent3D                  extent      = {1, 1, 1};
 	uint32_t                      layers      = 1;
 	uint32_t                      mip_levels  = 1;
+	uint32_t                      first_level = 0; // The finest one with memory.
 	uint32_t                      samples     = 1;
 	vk::ImageUsageFlags           usage       = {};
 	vk::ImageCreateFlags          flags       = {};

@@ -47,6 +47,24 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	return flags;
 }
 
+// The finest level of a texture that is worth its memory. Smaller textures keep all levels.
+constexpr uint32_t LARGE_TEXTURE_SIZE = 2048;
+
+[[nodiscard]] uint32_t FirstLoadedLevel(const GraphicContext& graphics, const ImageInfo& info) {
+	if (info.all_levels || !info.IsBlock() || !info.IsTiled() || info.HasMetadata() ||
+	    info.type != Prospero::ImageType::kColor2D || info.resources.layers != 1 ||
+	    info.samples != 1) {
+		return 0;
+	}
+	const auto size  = std::max(info.extent.width, info.extent.height);
+	uint32_t   level = 0;
+	while (level < graphics.skipped_texture_levels && level + 1 < info.resources.levels &&
+	       size >> level >= LARGE_TEXTURE_SIZE) {
+		level++;
+	}
+	return level;
+}
+
 [[nodiscard]] bool HasFormatFeature(vk::FormatProperties      properties,
                                     vk::FormatFeatureFlagBits feature) {
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
@@ -249,6 +267,16 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	// VkImage of its own; copying into VK_NULL_HANDLE would be invalid, and it has no pixels to fill.
 	if (backing.image == nullptr) {
 		return;
+	}
+	std::vector<vk::BufferImageCopy> loaded;
+	if (backing.first_level != 0) {
+		std::ranges::copy_if(copies, std::back_inserter(loaded), [&](const auto& copy) {
+			return copy.imageSubresource.mipLevel >= backing.first_level;
+		});
+		copies = loaded;
+		if (copies.empty()) {
+			return;
+		}
 	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
@@ -745,7 +773,9 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	if (!graphics.CreateImage(create, backing, info.IsBlock())) {
+	const auto first_level = FirstLoadedLevel(graphics, info);
+	if ((first_level == 0 || !graphics.CreateImageFromLevel(create, first_level, backing)) &&
+	    !graphics.CreateImage(create, backing, info.IsBlock())) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);

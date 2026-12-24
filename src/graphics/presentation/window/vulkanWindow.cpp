@@ -659,6 +659,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
 	device_features.sparseResidencyBuffer = graphics.sparse_buffers_enabled;
+	if (graphics.sparse_buffers_enabled && supported2.features.sparseResidencyImage2D) {
+		device_features.sparseResidencyImage2D = VK_TRUE;
+		graphics.skipped_texture_levels        = Config::GetSkippedTextureLevels();
+	}
+	LOGF("Finest levels of large textures left out: %u\n", graphics.skipped_texture_levels);
 	const bool transfer_queue = graphics.transfer_queue_family != static_cast<uint32_t>(-1);
 	const auto transfer_queues =
 	    GraphicContext::TransferQueueCount(physical_device, graphics.transfer_queue_family);
