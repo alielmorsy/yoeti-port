@@ -31,6 +31,10 @@ class TextureCache;
 using BufferId = Common::SlotId;
 inline constexpr BufferId NULL_BUFFER_ID {0};
 
+// Finished writes are read at once and a landed copy is noticed without a sleep. KYTY_FAST_POLLS=0
+// turns it off.
+[[nodiscard]] bool FastReadbackPolls();
+
 class BufferCache {
 public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
@@ -117,6 +121,9 @@ public:
 	// GPU thread, between packets: whether guest memory holds the page's GPU-written bytes. Until
 	// it does, a copy is on its way; ask again later.
 	[[nodiscard]] bool PollReadback(uint64_t vaddr, uint64_t size);
+	// Publishes the landed copies of PollReadback. True if there was one.
+	bool               FinishPolledReadbacks();
+	[[nodiscard]] bool HasPolledReadback() const { return !m_polled_readbacks.empty(); }
 	// Whether the GPU still has to finish a write to the range's pages.
 	[[nodiscard]] bool HasUnfinishedWrites(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();

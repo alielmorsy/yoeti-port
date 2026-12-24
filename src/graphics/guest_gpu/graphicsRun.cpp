@@ -278,6 +278,22 @@ void GuestGpu::SendReadbackSync(std::function<bool(bool)>&& request) {
 	shared->finished.acquire();
 }
 
+void GuestGpu::SpinForReadback() {
+	const auto end   = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+	auto&      cache = m_renderer.GetBufferCache();
+	while (!cache.FinishPolledReadbacks() && std::chrono::steady_clock::now() < end) {
+		{
+			Common::LockGuard lock(m_queue_mutex);
+			if (!m_commands.empty() || std::ranges::any_of(m_queues, [](const auto& queue) {
+				    return !queue.empty() && !queue.front().blocked;
+			    })) {
+				return;
+			}
+		}
+		std::this_thread::yield();
+	}
+}
+
 void GuestGpu::ProcessReadbacks() {
 	std::vector<std::shared_ptr<ReadbackRequest>> requests;
 	{
@@ -666,7 +682,13 @@ void GuestGpu::ThreadRun(void* data) {
 					} else {
 						gpu->m_processing = false;
 						const auto idle_since = std::chrono::steady_clock::now();
-						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						if (FastReadbackPolls() && gpu->m_renderer.GetBufferCache().HasPolledReadback()) {
+							gpu->m_queue_mutex.Unlock();
+							gpu->SpinForReadback();
+							gpu->m_queue_mutex.Lock();
+						} else {
+							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						}
 						for (auto& suspended: PerfDiag::GetWriteHistory().suspended) {
 							if (suspended.waiting == 0) continue;
 							suspended.idle += std::chrono::steady_clock::now() - idle_since;

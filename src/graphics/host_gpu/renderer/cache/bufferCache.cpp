@@ -970,8 +970,16 @@ bool BufferCache::HasUnfinishedWrites(uint64_t vaddr, uint64_t size) {
 	return PendingWriteTick(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first) != 0;
 }
 
-bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
-	std::erase_if(m_polled_readbacks, [&](GuestTransfer* transfer) {
+bool FastReadbackPolls() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_FAST_POLLS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool BufferCache::FinishPolledReadbacks() {
+	return std::erase_if(m_polled_readbacks, [&](GuestTransfer* transfer) {
 		if (transfer->busy) {
 			const auto status = m_graphics.device.getFenceStatus(transfer->fence);
 			if (status != vk::Result::eSuccess) {
@@ -981,7 +989,11 @@ bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 			FinishGuestTransfer(*transfer);
 		}
 		return true;
-	});
+	}) != 0;
+}
+
+bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
+	(void)FinishPolledReadbacks();
 	if (!HasGpuDirtyBytes(vaddr, size)) {
 		return true;
 	}
@@ -990,8 +1002,10 @@ bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 	    })) {
 		return false;
 	}
-	// Half of the slots stay free for other threads' readbacks.
+	// A copy of finished writes takes less time than suspending a queue. Half of the slots stay free
+	// for other threads' readbacks.
 	if (m_graphics.transfer_queue != nullptr &&
+	    (!FastReadbackPolls() || HasUnfinishedWrites(vaddr, size)) &&
 	    m_polled_readbacks.size() < m_guest_transfers.size() / 2) {
 		const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first;

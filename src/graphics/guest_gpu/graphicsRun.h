@@ -39,6 +39,8 @@ public:
 	void               SendReadbackSync(std::function<bool(bool)>&& request);
 	// GPU thread, inside a packet: runs the waiting readback requests that can run there.
 	void               ProcessReadbacks();
+	// Returns once a copy a queue is suspended for lands or other work arrives, at most after 1 ms.
+	void               SpinForReadback();
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
