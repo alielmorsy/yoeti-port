@@ -80,6 +80,8 @@ struct SubmitInfo {
 	std::array<uint64_t, MaxSemaphores>               signal_ticks {};
 	uint32_t                                          num_wait_semaphores   = 0;
 	uint32_t                                          num_signal_semaphores = 0;
+	// Whether this work uses what the recording thread submits.
+	bool                                              after_recorded        = true;
 
 	void AddWait(vk::Semaphore semaphore, uint64_t tick = 1,
 	             vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
@@ -268,6 +270,10 @@ public:
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);
 	void                           RebindImages(PreparedBindings& bindings);
+	// For g_depth_writer: the view its writes to a depth image go to, or null to bind as usual.
+	// FinishDepthWrites, after the dispatch, stores them into the depth image.
+	[[nodiscard]] vk::ImageView BindDepthWrites(const ShaderStageRuntime& runtime, uint32_t written);
+	void                        FinishDepthWrites();
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
@@ -371,6 +377,7 @@ private:
 	TargetPass                            m_pass;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
+	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;

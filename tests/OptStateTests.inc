@@ -102,7 +102,7 @@ void CheckDrawState(VulkanHarness &vulkan) {
   const auto pipeline = [&](vk::PrimitiveTopology topology) {
     DrawRenderState state{.topology = topology};
     cache.GetGraphicsPrograms(scheduler.Current(), state);
-    return cache.GetGraphicsPipeline(scheduler.Current(), state, {}).pipeline;
+    return cache.GetGraphicsPipeline(scheduler.Current(), state, {}).Wait();
   };
   const auto list = pipeline(vk::PrimitiveTopology::eTriangleList);
   Require(name, "pipeline",

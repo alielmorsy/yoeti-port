@@ -1359,7 +1359,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	buffer.BeginRendering(rendering);
 	m_pass.number = m_pass.plain ? buffer.OpenPass() : 0;
 	m_pass.epoch  = m_context.GetResolveCache().Epoch();
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eGraphics);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();

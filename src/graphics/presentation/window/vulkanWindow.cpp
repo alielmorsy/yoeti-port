@@ -408,12 +408,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceRayQueryFeaturesKHR,
 	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
-	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT>
+	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
+	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
-	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority] = supported;
+	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
+	       unused_attachments] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
@@ -476,6 +478,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
+	}
+	if (!add(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	const auto extensions_before_dlss = static_cast<uint32_t>(device_extensions.size());
@@ -562,6 +567,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	graphics.conditional_rendering_enabled = conditional_rendering.conditionalRendering;
 	graphics.memory_priority_enabled       = memory_priority.memoryPriority;
+	graphics.unused_attachments_enabled = unused_attachments.dynamicRenderingUnusedAttachments;
+	LOGF("Vulkan unused attachments support: %s\n",
+	     graphics.unused_attachments_enabled ? "true" : "false");
 	LOGF("Vulkan memory priority support: %s\n",
 	     graphics.memory_priority_enabled ? "true" : "false");
 	LOGF("Vulkan maintenance8 support: %s\n",
@@ -635,6 +643,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    float_controls.roundingModeIndependence == vk::ShaderFloatControlsIndependence::eAll &&
 	    (native_f16 == nullptr || std::strcmp(native_f16, "0") != 0);
 	features12.shaderFloat16 = graphics.native_f16_enabled;
+	graphics.vulkan_memory_model_enabled =
+	    supported12.vulkanMemoryModel && supported12.vulkanMemoryModelDeviceScope;
+	features12.vulkanMemoryModel            = graphics.vulkan_memory_model_enabled;
+	features12.vulkanMemoryModelDeviceScope = graphics.vulkan_memory_model_enabled;
 	LOGF("Vulkan native f16: %s\n", graphics.native_f16_enabled ? "true" : "false");
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
@@ -699,7 +711,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
-	    memory_priority,
+	    memory_priority, unused_attachments,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -746,6 +758,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!float8.shaderFloat8) create.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	if (!graphics.memory_priority_enabled) {
 		create.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
+	}
+	if (!graphics.unused_attachments_enabled) {
+		create.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
 	}
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();

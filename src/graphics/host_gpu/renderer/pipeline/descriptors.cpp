@@ -159,8 +159,8 @@ vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 
 vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture, uint32_t element) {
 	if (!texture.image_id) {
-		EXIT_IF(texture.image_view != nullptr || !texture.mip_views.empty());
-		return {nullptr, nullptr, vk::ImageLayout::eGeneral};
+		EXIT_IF(!texture.mip_views.empty());
+		return {nullptr, texture.image_view, vk::ImageLayout::eGeneral}; // Null, or BindDepthWrites.
 	}
 	vk::ImageView view = nullptr;
 	if (texture.mip_views.empty()) {
@@ -822,6 +822,27 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+uint64_t g_depth_writer = 0x925e196a1a265632ull;
+
+vk::ImageView RenderExecutor::BindDepthWrites(const ShaderStageRuntime& runtime, uint32_t written) {
+	const auto& images = runtime.module->info.info.images;
+	const auto& values = runtime.resources->images;
+	for (uint32_t i = 0; i < images.size(); i++) {
+		if (images[i].written || images[i].heap || values[i] != values[written]) continue;
+		const auto id = ResolveTexture(images[i], values[i]).image_id;
+		const auto view = id ? m_context.GetTextureCache().BeginDepthWrites(id) : vk::ImageView {};
+		m_depth_writes  = view ? id : ImageId {};
+		return view;
+	}
+	return nullptr;
+}
+
+void RenderExecutor::FinishDepthWrites() {
+	if (m_depth_writes) [[unlikely]] {
+		m_context.GetTextureCache().ApplyDepthWrites(std::exchange(m_depth_writes, ImageId {}));
+	}
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -846,6 +867,14 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			continue;
 		}
 		auto& source = prepared.image_sources[i];
+		if (program.shader_hash == g_depth_writer && program.info.images[i].written) [[unlikely]] {
+			if (const auto view = BindDepthWrites(runtime, i)) {
+				source           = {};
+				image            = {};
+				image.image_view = view;
+				continue;
+			}
+		}
 		// ResolveTexture counts mip stats.
 		if (m_lod_stats || source.module != runtime.module->id ||
 		    source.value != snapshot.images[i] ||

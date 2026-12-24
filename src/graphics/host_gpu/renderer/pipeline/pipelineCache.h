@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -17,6 +18,7 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -112,6 +114,11 @@ struct alignas(4) GraphicsPipelineKey {
 	PipelineStaticParameters static_params;
 
 	bool operator==(const GraphicsPipelineKey& other) const;
+
+	// Ghost of Yotei draws the same materials with and without target 5 of its G-buffer. Names the
+	// target in either case, so that one pipeline does both; a target that is not bound takes no
+	// writes. Needs GraphicContext::unused_attachments_enabled.
+	void NameMotionTarget();
 };
 
 #pragma pack(pop)
@@ -197,18 +204,53 @@ public:
 	// Loads cached shaders from the configured shader store, rebuilds those only the shader list
 	// has and compiles the pipelines of both.
 	void RunWarmUp(std::stop_token stop = {});
-	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
-	// changed.
+	// Finishes the pipelines being built and the queued writes and stops the store thread, then
+	// writes the driver cache if it changed.
 	void Save();
 
+	// After the warm-up a worker builds the pipeline itself, while the rest is there at once. So
+	// commands can be recorded with it, and only what executes them waits, see Bind.
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
-		vk::Pipeline            pipeline              = nullptr;
+		vk::Pipeline            pipeline              = nullptr; // Ready or Wait while it can be built.
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		// The push constant range's stages, which every update names.
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+
+		// Null while it is built.
+		[[nodiscard]] vk::Pipeline Ready() const noexcept {
+			return vk::Pipeline {Handle().load(std::memory_order_acquire)};
+		}
+		vk::Pipeline Wait() const noexcept {
+			Handle().wait(nullptr, std::memory_order_acquire);
+			return Ready();
+		}
+		void Publish(vk::Pipeline built) noexcept {
+			Handle().store(static_cast<VkPipeline>(built), std::memory_order_release);
+			Handle().notify_all();
+		}
+		// The pipeline must stay in the cache until the command is executed.
+		void Bind(vk::CommandBuffer buffer, vk::PipelineBindPoint point) const {
+			if (const auto ready = Ready(); ready != nullptr) [[likely]] {
+				buffer.bindPipeline(point, ready);
+			} else {
+				CommandRecorder::BindWhenReady(
+				    buffer, point,
+				    [](const void* pipeline) {
+					    return static_cast<VkPipeline>(static_cast<const Pipeline*>(pipeline)->Wait());
+				    },
+				    this);
+			}
+		}
+
+	private:
+		[[nodiscard]] std::atomic_ref<VkPipeline> Handle() const noexcept {
+			static_assert(sizeof(vk::Pipeline) == sizeof(VkPipeline));
+			return std::atomic_ref<VkPipeline> {
+			    reinterpret_cast<VkPipeline&>(const_cast<vk::Pipeline&>(pipeline))};
+		}
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
@@ -265,7 +307,7 @@ private:
 		// Whether a module may serve other variants than its own.
 		[[nodiscard]] bool SharesModules() const;
 		// Makes a new variant's module serve later variants too.
-		void GeneralizeSpecialization();
+		void GeneralizeSpecialization(bool stand_ins);
 	};
 
 	struct ProgramKey {
@@ -367,6 +409,7 @@ private:
 	std::vector<ListedSource>     m_listed_sources; // Compute programs, until the warm-up is done.
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	// The entry of the last draw.
@@ -381,6 +424,13 @@ private:
 	std::unordered_set<uint64_t> m_listed;
 	// Optional worker pool for KYTY_ASYNC_SHADERS=1 (null when disabled).
 	std::unique_ptr<ShaderCompilePool> m_compile_pool;
+	// Builds the pipelines that the warm-up lacked; null until there is one.
+	std::unique_ptr<ShaderCompilePool> m_build_pool;
+	// Pipelines a worker finished that are not stored yet; null for a compute pipeline, whose module
+	// is stored.
+	std::mutex                              m_built_mutex;
+	std::vector<const GraphicsPipelineKey*> m_built;
+	std::atomic<bool>                       m_any_built {false};
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
@@ -408,6 +458,14 @@ private:
 	void ListModule(const ShaderParams& params, const InputInfo& input_info,
 	                ShaderRecompiler::IR::PushData::Window push_data, const Program& program,
 	                const ShaderModule& module);
+	// Creates the layouts of a new pipeline and has a worker build the rest from copies of the stages.
+	// key is null for a compute pipeline, else the key in m_graphics_pipelines.
+	void BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+	                   const std::array<const ShaderModule*, 4>& stages);
+	// Stores what the workers finished since the last call.
+	void StoreBuilt();
+	// Waits for the workers, too.
+	void FinishBuilds();
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
@@ -454,6 +512,10 @@ std::filesystem::path ShaderListPath();
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
+// Creates everything but the pipeline itself, for the stages that are not null.
+void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                           std::span<const ShaderModule* const> stages);
+// Build and publish the pipeline once its layouts exist. Any thread may call these.
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,

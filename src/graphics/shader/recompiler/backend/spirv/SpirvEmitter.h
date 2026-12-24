@@ -28,6 +28,8 @@ struct Profile {
 	bool native_f16 = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	// Vulkan memory model with device scope: loads can name who must see a store.
+	bool vulkan_memory_model = false;
 };
 
 inline constexpr Profile DefaultProfile {};

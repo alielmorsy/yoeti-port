@@ -251,6 +251,16 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		return;
 	}
 	m_scheduler.EndRendering();
+	// An image leaves the undefined layout once. On NVIDIA any barrier parts the dispatches around it.
+	if (command_buffer == m_scheduler.Current().Native() &&
+	    std::ranges::all_of(barriers, [](const auto& barrier) {
+		    return barrier.oldLayout == vk::ImageLayout::eUndefined;
+	    })) {
+		for (const auto& barrier: barriers) {
+			m_scheduler.BarrierFirst(barrier);
+		}
+		return;
+	}
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();

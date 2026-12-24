@@ -38,7 +38,7 @@ uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32
 	return ret;
 }
 
-static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
+uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
 	                          state.flattened_srt_variable, ConstantU32(state, 0), index);
@@ -240,6 +240,14 @@ void EnsureLdsStorage(EmitterState& state) {
 	state.builder.AddName(state.lds_variable, "lds_dwords");
 }
 
+// Ghost of Yotei's cloth solver, one workgroup per dispatch, reads joints and colliders with GLC and
+// DLC. Other dispatches write them, and the game waits for those before it starts this one, so the
+// barrier before the dispatch makes them visible.
+static bool IsClothSolver(uint64_t shader_hash) {
+	return shader_hash == 0x1e2d63c83d26e17cull || shader_hash == 0x45901a54018384eaull ||
+	       shader_hash == 0x41e54626019036bdull || shader_hash == 0x666c48a90778606cull;
+}
+
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
@@ -257,8 +265,11 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
 	                             .non_uniform      = non_uniform,
-	                             .memory_access    = mem.coherent ? spv::MemoryAccessVolatileMask
-	                                                              : spv::MemoryAccessMaskNone};
+	                             .memory_access    = mem.coherent && !(state.workgroup_visibility &&
+	                                                                   (mem.workgroup_coherent ||
+	                                                                    IsClothSolver(state.program.shader_hash)))
+	                                                     ? spv::MemoryAccessVolatileMask
+	                                                     : spv::MemoryAccessMaskNone};
 	// Loads of a buffer this shader writes stay coherent, so they see what other lanes stored.
 	const auto& buffers = state.program.info.buffers;
 	const bool  written = non_uniform ? std::ranges::any_of(buffers, &IR::BufferResource::written)

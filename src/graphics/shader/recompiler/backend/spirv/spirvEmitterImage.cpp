@@ -697,15 +697,16 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	const auto& mem = ctx.Memory(inst);
 	const auto& image = state.program.info.images.at(mem.resource);
 	if (image.indirect_root != mem.resource) return emit(mem.resource, 0u);
+	const bool either = image.indirect_search_iterations == IR::ImageResource::EitherDimension;
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	const auto* source = image.source < state.program.descriptor_sources.size()
 	                         ? &state.program.descriptor_sources[image.source]
 	                         : nullptr;
-	if (handle == nullptr || source == nullptr || !source->indirect_descriptor.has_value() ||
-	    handle->NumArgs() == 0u) {
+	if (!either && (handle == nullptr || source == nullptr || !source->indirect_descriptor.has_value() ||
+	                handle->NumArgs() == 0u)) {
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
-	const auto key = ctx.Def(handle->Arg(0));
+	const auto key = either ? 0u : ctx.Def(handle->Arg(0));
 	if (state.flattened_srt_variable == 0 ||
 	    image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
@@ -725,8 +726,10 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		                              ConstantU32(state, IR::ImageHeapKindShift)),
 		                       kinds, result_type, EmitKind);
 	}
-	const auto selected = EmitIndirectResourceIndex(
-	    state, key, image.indirect_mapping_offset, image.indirect_search_iterations, 0u);
+	const auto selected = either
+	    ? LoadFlattenedSrt(state, ConstantU32(state, image.indirect_mapping_offset))
+	    : EmitIndirectResourceIndex(state, key, image.indirect_mapping_offset,
+	                                image.indirect_search_iterations, 0u);
 	const auto SameType = [&](uint32_t lhs, uint32_t rhs) {
 		const auto& first = state.program.info.images[lhs];
 		const auto& second = state.program.info.images[rhs];

@@ -410,6 +410,8 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+# From SPIR-V 1.6 on glslang turns discard into a demote, which needs a device feature.
+add_gpu_blit_shader(gpu_blit_depth_writes gpu_blit_depth_writes.frag --target-env spirv1.5)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)

@@ -77,6 +77,8 @@ struct MemoryInfo {
 	bool                    idxen                                                 = false;
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
+	// Coherent with the own workgroup only: GLC without DLC passes L0, not the shader array's cache.
+	bool                    workgroup_coherent                                    = false;
 	bool                    planning_only                                         = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
@@ -145,6 +147,9 @@ constexpr uint32_t ShaderImageIdentitySwizzle = 0x00000facu;
 
 struct ImageResource {
 	static constexpr uint32_t NoIndirectImage = UINT32_MAX;
+	// As indirect_search_iterations: a direct image that is bound as 2D and, by its only child, as
+	// 3D. The flattened word at its mapping offset holds the ordinal of the one to read.
+	static constexpr uint32_t EitherDimension = UINT32_MAX;
 
 	uint32_t                      source            = 0;
 	uint32_t                      descriptor_index  = UINT32_MAX;

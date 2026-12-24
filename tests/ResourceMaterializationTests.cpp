@@ -1830,6 +1830,12 @@ void TestRuntimeStrideSharesModule() {
   const auto merged = merge(eight, four);
   Check(merged.buffers[0].packed_stride == BufferResource::RuntimeStride, "two strides stayed baked");
   Check(merge(four, four).buffers[0] == four, "a single stride was not baked");
+  for (const auto stride : {eight, four}) {
+    ResourceSpecialization first{.buffers = {stride}};
+    MergeSpecializations(plan, {}, &snapshot, first, true);
+    Check(first.buffers[0].packed_stride == (stride == eight ? BufferResource::RuntimeStride : 4u),
+          "only the stride of a stand-in is read at runtime from the start");
+  }
   for (const uint32_t stride : {1u, 4u, 8u, 0x3fffu}) {
     Check(ServesSpecialization(plan, merged, {.buffers = {{.packed_stride = stride}}}, &snapshot),
           "a runtime stride did not serve a stride");
@@ -2069,6 +2075,81 @@ void TestMixedTablesShareModule() {
   }
 }
 
+// A vertex program that samples a 3D texture in one draw and a 2D one in another binds both, and a
+// word says which one to read.
+void TestEitherDimensionSharesModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Vertex;
+  plan.descriptor_sources.resize(2u);
+  plan.srt_reads.resize(1u);
+  for (const auto dimension : {ImageDimension::Dim3D, ImageDimension::Dim2D}) {
+    ImageResource image;
+    image.resource_class = ImageResourceClass::Sampled;
+    image.dimension = dimension;
+    image.source = static_cast<uint32_t>(plan.info.images.size());
+    plan.info.images.push_back(image);
+  }
+  MemoryInfo sample;
+  sample.kind = ResourceKind::Image;
+  plan.memory_info.push_back(sample);
+  const auto variant = [](ImageDimension dimension, uint32_t word, ResourceSnapshot &snapshot) {
+    snapshot = {.images = {{.dwords = {word}, .dword_count = 8u}, {.dwords = {9u}, .dword_count = 8u}},
+                .flattened_srt = {77u}};
+    ResourceSpecialization result{.images = {{}, {}}};
+    result.images[0].dimension = dimension;
+    result.images[1].dimension = ImageDimension::Dim2D;
+    for (auto &image : result.images) image.numeric_class = Prospero::TextureNumericClass::Float;
+    return result;
+  };
+  ResourceSnapshot flat_snapshot, volume_snapshot;
+  const auto flat = variant(ImageDimension::Dim2D, 5u, flat_snapshot),
+             volume = variant(ImageDimension::Dim3D, 6u, volume_snapshot);
+  Check(!ServesSpecialization(plan, flat, volume, &volume_snapshot) &&
+            !ServesSpecialization(plan, volume, flat, &flat_snapshot),
+        "a module of one dimension served the other");
+  const auto merge = [&](const ResourceSpecialization &wanted, const ResourceSnapshot &snapshot,
+                         std::vector<const ResourceSpecialization *> known, bool stand_ins) {
+    auto merged = wanted;
+    MergeSpecializations(plan, known, &snapshot, merged, stand_ins);
+    return merged;
+  };
+  const auto merged = merge(volume, volume_snapshot, {&flat}, false);
+  Check(merged.images.size() == 3u && merged.images[1] == flat.images[1] &&
+            merge(flat, flat_snapshot, {&volume}, false) == merged &&
+            merge(flat, flat_snapshot, {}, true) == merged && merge(volume, volume_snapshot, {}, true) == merged &&
+            merge(volume, volume_snapshot, {&volume, &merged}, false) == merged,
+        "the module for both dimensions depends on what led to it");
+  Check(merge(volume, volume_snapshot, {}, false) == volume && merge(volume, volume_snapshot, {&volume}, false) == volume,
+        "an image was bound twice without need");
+  for (const bool is_volume : {false, true}) {
+    auto snapshot = is_volume ? volume_snapshot : flat_snapshot;
+    const auto &wanted = is_volume ? volume : flat;
+    Check(ServesSpecialization(plan, merged, wanted, &snapshot), "a dimension needed its own module");
+    FitSnapshot(plan, merged, wanted, snapshot);
+    const auto offset = merged.images[0].indirect_mapping_offset;
+    const DescriptorValue null{.dword_count = 8u};
+    Check(offset == 1u && snapshot.flattened_srt[0] == 77u && snapshot.flattened_srt[offset] == (is_volume ? 1u : 0u) &&
+              snapshot.images.size() == 3u && snapshot.images[1].dwords[0] == 9u &&
+              snapshot.images[is_volume ? 2u : 0u].dwords[0] == (is_volume ? 6u : 5u) &&
+              snapshot.images[is_volume ? 0u : 2u] == null,
+          "the shader reads the wrong dimension or the other one stayed bound");
+  }
+  // Another class, a cube, or an operand behind the coordinates keep their own modules.
+  auto other = volume;
+  other.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+  Check(!ServesSpecialization(plan, merged, other, &volume_snapshot) &&
+            merge(other, volume_snapshot, {&flat}, false).images[0] == other.images[0],
+        "images that differ in more than the dimension shared a module");
+  plan.memory_info[0].image_has_mip = true;
+  Check(merge(volume, volume_snapshot, {&flat}, true) == volume, "a mip operand would move with the dimension");
+  plan.memory_info[0].image_has_mip = false;
+  plan.stage = ShaderType::Compute;
+  Check(merge(volume, volume_snapshot, {&flat}, true) == volume, "a compute program selects at every access");
+}
+
 // Renumbering a table must leave the words of a resident heap beside it alone.
 void TestHeapBesideMixedTable() {
   using namespace Libs::Graphics;
@@ -2282,6 +2363,7 @@ int main() {
   TestSearchedImageTablesShareModule();
   TestMixedTablesShareModule();
   TestHeapBesideMixedTable();
+  TestEitherDimensionSharesModule();
   TestLargeTableSharesEqualDescriptors();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");

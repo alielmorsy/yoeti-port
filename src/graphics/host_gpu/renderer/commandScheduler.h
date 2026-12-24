@@ -122,6 +122,10 @@ public:
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
+	// The first barrier of a new image, which no command can have used yet, ahead of everything
+	// recorded since the last submission. On NVIDIA any barrier parts the dispatches around it.
+	void BarrierFirst(const vk::ImageMemoryBarrier2& barrier) { m_first_barriers.push_back(barrier); }
+
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
@@ -187,6 +191,8 @@ private:
 	};
 
 	void     BeginNext();
+	// The command buffer for BarrierFirst, or null without any.
+	[[nodiscard]] vk::CommandBuffer RecordFirst();
 	uint64_t SubmitBatched2(SubmitInfo submit);
 	void     PriorityOperationsThread(std::stop_token stop);
 	void     QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
@@ -200,6 +206,7 @@ private:
 	bool                                     m_parallel_cp     = false;
 	bool                                     m_early_submit    = false;
 	bool                                     m_recorded        = false; // By the CommandRecorder.
+	std::vector<vk::ImageMemoryBarrier2>     m_first_barriers;
 	uint64_t                                 m_work_tick       = 0; // Tick m_work counts for.
 	uint32_t                                 m_work            = 0; // Draws and dispatches.
 	CommandPool                              m_command_pool;

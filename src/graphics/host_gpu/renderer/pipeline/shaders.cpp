@@ -11,7 +11,6 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
-#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/rectListShader.h"
@@ -20,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <span>
 #include <vector>
 
@@ -145,6 +143,26 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
 	                                                          &pipeline.pipeline_layout) !=
 	                     vk::Result::eSuccess);
+}
+
+void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                           std::span<const ShaderModule* const> stages) {
+	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
+	for (const auto* stage: stages) {
+		if (stage == nullptr) continue;
+		const auto native_stage = NativeShaderStage(stage->info.stage);
+		AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
+		pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
+		pipeline.push_stages |= native_stage;
+		// Every graphics pipeline names the pixel stage, even without a pixel shader.
+		if (stage->info.stage != ShaderType::Compute) {
+			pipeline.push_stages |= vk::ShaderStageFlagBits::eFragment;
+		}
+		if (stage->mesh_task) {
+			pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
+		}
+	}
+	CreateLayouts(graphics, pipeline, descriptor_bindings);
 }
 
 // Formats with a narrower host variant drop the components the shader does not read.
@@ -350,21 +368,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	color_blending.attachmentCount = rendering.color_count;
 	color_blending.pAttachments    = color_blend_attachment;
 
-	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
-	pipeline.push_stages = vk::ShaderStageFlagBits::eFragment;
-	if (task_module) {
-		pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
-	}
-	for (const auto* stage: stages) {
-		if (stage != nullptr) {
-			const auto native_stage = NativeShaderStage(stage->info.stage);
-			AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
-			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
-			pipeline.push_stages |= native_stage;
-		}
-	}
-	CreateLayouts(graphics, pipeline, descriptor_bindings);
-
 	vk::PipelineDepthStencilStateCreateInfo depth_stencil_info {};
 
 	std::vector<vk::DynamicState> dynamic_states {
@@ -420,26 +423,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
-	const bool track_live = !IsShaderWarmUpActive();
-	std::chrono::steady_clock::time_point compile_start {};
-	if (track_live) {
-		BeginLiveShaderCompile();
-		compile_start = std::chrono::steady_clock::now();
-	}
-	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
-	                                                            nullptr, &pipeline.pipeline);
-	if (track_live) {
-		const auto ms = static_cast<uint32_t>(
-		    std::chrono::duration_cast<std::chrono::milliseconds>(
-		        std::chrono::steady_clock::now() - compile_start)
-		        .count());
-		EndLiveShaderCompile(ms, true);
-	}
+	vk::Pipeline built;
+	const auto   result =
+	    graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr, &built);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
 	graphics.device.destroyShaderModule(task_module, nullptr);
+	pipeline.Publish(built);
 }
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
@@ -456,12 +448,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}
 
-	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
-	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute);
-	pipeline.uses_image_heap = module.info.info.uses_image_heap;
-	pipeline.push_stages     = vk::ShaderStageFlagBits::eCompute;
-	CreateLayouts(graphics, pipeline, descriptor_bindings);
-
 	vk::ComputePipelineCreateInfo info {};
 	if (module.info.info.uses_gds) {
 		info.flags |= vk::PipelineCreateFlagBits::eDispatchBase;
@@ -469,22 +455,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
-	const bool track_live = !IsShaderWarmUpActive();
-	std::chrono::steady_clock::time_point compile_start {};
-	if (track_live) {
-		BeginLiveShaderCompile();
-		compile_start = std::chrono::steady_clock::now();
-	}
-	const auto result =
-	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
-	if (track_live) {
-		const auto ms = static_cast<uint32_t>(
-		    std::chrono::duration_cast<std::chrono::milliseconds>(
-		        std::chrono::steady_clock::now() - compile_start)
-		        .count());
-		EndLiveShaderCompile(ms, true);
-	}
+	vk::Pipeline built;
+	const auto   result = graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &built);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	pipeline.Publish(built);
 }
 
 } // namespace Libs::Graphics

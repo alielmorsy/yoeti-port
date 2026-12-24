@@ -37,6 +37,7 @@ struct Presenter::Frame {
 	vk::ImageView view         = nullptr;
 	uint64_t      present_tick = 0;
 	bool          busy         = false;
+	bool          presented    = false; // Since its last use, so what draws it was submitted.
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
 
@@ -101,7 +102,8 @@ public:
 			*compatible = m_free.back();
 		}
 		m_free.pop_back();
-		frame->busy = true;
+		frame->busy      = true;
+		frame->presented = false;
 		m_mutex.Unlock();
 
 		m_scheduler.Wait(frame->present_tick);
@@ -246,7 +248,7 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
-	uint64_t Submit(CommandScheduler& scheduler);
+	uint64_t Submit(CommandScheduler& scheduler, bool new_picture);
 	[[nodiscard]] Status Present();
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
@@ -929,8 +931,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	}
 }
 
-uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+uint64_t Swapchain::Submit(CommandScheduler& scheduler, bool new_picture) {
 	SubmitInfo submit;
+	// The last picture is shown again while the recording thread waits for a pipeline.
+	submit.after_recorded = new_picture;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
@@ -1127,10 +1131,14 @@ void Presenter::Impl::Present() {
 		}();
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
-		const auto tick = swapchain.Submit(present_scheduler);
+		const auto tick = swapchain.Submit(
+		    present_scheduler, std::ranges::any_of(layers, [](const Layer& layer) {
+			    return layer.frame != nullptr && !layer.frame->presented;
+		    }));
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;
+				layer.frame->presented    = true;
 			}
 		}
 		status = swapchain.Present();

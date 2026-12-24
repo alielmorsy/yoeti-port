@@ -59,6 +59,13 @@ struct PreparedBindings {
 	std::vector<uint32_t>                 shader_data;
 };
 
+// The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the
+// texel of its own number. Not constant for the tests, which name one of their own.
+extern uint64_t g_full_writer;
+// The shader of Ghost of Yotei that moves some depths of the main depth image and keeps the rest.
+// Not constant for the tests, which name one of their own.
+extern uint64_t g_depth_writer;
+
 [[nodiscard]] bool DescriptorStatsEnabled() noexcept;
 [[nodiscard]] bool PushDescriptorsAllowed() noexcept;
 void RecordPipelineDescriptorLayout(uint64_t descriptor_count, uint32_t max_push_descriptors,

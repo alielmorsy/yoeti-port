@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/parallelFor.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -344,6 +345,17 @@ std::array<uint32_t, 3> ResourceCounts(const ShaderRecompiler::IR::ResourcePlan&
 	        static_cast<uint32_t>(plan.info.samplers.size())};
 }
 
+// Set in the image count of a listed module that binds an image as either dimension. Builds that do
+// not know those take it for changed resources and skip the module, which they could not compile.
+constexpr uint32_t ListedEitherDimension = 1u << 31u;
+
+bool BindsEitherDimension(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.images, [](const auto& image) {
+		return image.indirect_search_iterations ==
+		       ShaderRecompiler::IR::ImageResource::EitherDimension;
+	});
+}
+
 } // namespace
 
 class ShaderCompilePool {
@@ -422,7 +434,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
 	        .flushes_f32_denorms    = vendor == 0x10deu,
 	        .native_f16             = graphics.native_f16_enabled,
-	        .ray_query              = graphics.ray_query_enabled};
+	        .ray_query              = graphics.ray_query_enabled,
+	        .vulkan_memory_model    = graphics.vulkan_memory_model_enabled};
 }
 
 std::filesystem::path ShaderStorePath() {
@@ -451,6 +464,20 @@ std::filesystem::path ShaderListPath() {
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
+}
+
+void GraphicsPipelineKey::NameMotionTarget() {
+	constexpr std::array GBuffer {vk::Format::eR8G8B8A8Unorm, vk::Format::eR32Uint,
+	                              vk::Format::eR16G16Unorm, vk::Format::eR8G8B8A8Unorm,
+	                              vk::Format::eR8G8Unorm, vk::Format::eUndefined};
+	auto& formats = rendering.color_formats;
+	if (!std::ranges::equal(std::span(formats).first(GBuffer.size()), GBuffer) ||
+	    formats[7] != vk::Format::eUndefined) {
+		return;
+	}
+	formats[5]                  = vk::Format::eR16G16Sfloat;
+	static_params.color_mask[5] = 7u; // As where it is bound.
+	rendering.color_count       = std::max(rendering.color_count, 6u);
 }
 
 std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
@@ -550,12 +577,12 @@ bool PipelineCache::Program::SharesModules() const {
 	       (stage == ShaderType::Compute || stage == ShaderType::Pixel || stage == ShaderType::Vertex);
 }
 
-void PipelineCache::Program::GeneralizeSpecialization() {
-	if (!SharesModules() || modules.empty()) return;
+void PipelineCache::Program::GeneralizeSpecialization(bool stand_ins) {
+	if (!SharesModules() || (modules.empty() && !stand_ins)) return;
 	const auto wanted = specialization;
 	std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> known;
 	for (const auto& module: modules) known.push_back(&module.specialization);
-	ShaderRecompiler::IR::MergeSpecializations(resource_plan, known, &resources, specialization);
+	ShaderRecompiler::IR::MergeSpecializations(resource_plan, known, &resources, specialization, stand_ins);
 	ShaderRecompiler::IR::FitSnapshot(resource_plan, specialization, wanted, resources);
 }
 
@@ -718,6 +745,9 @@ std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleI
 	}
 	auto translated       = ShaderRecompiler::TranslateProgram(source.decoded, options);
 	rebuilt.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+	if (BindsEitherDimension(inputs.specialization)) {
+		inputs.resource_counts[1] &= ~ListedEitherDimension;
+	}
 	// The specialization fits only the resources it was made for.
 	if (!rebuilt.resource_plan.resource_tracking_complete ||
 	    ResourceCounts(rebuilt.resource_plan) != inputs.resource_counts) {
@@ -763,6 +793,9 @@ void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& inpu
 	inputs.back_code.assign(params.back_code.begin(), params.back_code.end());
 	inputs.resource_counts = ResourceCounts(program.resource_plan);
 	inputs.specialization  = module.specialization;
+	if (BindsEitherDimension(inputs.specialization)) {
+		inputs.resource_counts[1] |= ListedEitherDimension;
+	}
 	inputs.push_data       = push_data;
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 		inputs.vertex = input_info;
@@ -889,7 +922,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
-	entry->second.GeneralizeSpecialization();
+	// Ghost of Yotei samples a 2D texture where a mesh lacks one of its 3D textures, and reads a
+	// buffer of stride 8 where the real one is not there yet.
+	entry->second.GeneralizeSpecialization(PipelineCacheTitleId() == "PPSA26344");
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
 	                          push_data));
 }
@@ -903,6 +938,8 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_shader_list_path(shader_list),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	m_names_motion_target =
+	    graphics.unused_attachments_enabled && PipelineCacheTitleId() == "PPSA26344";
 	InitializeDriverCache();
 	if (run_warmup) {
 		RunWarmUp();
@@ -926,6 +963,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 void PipelineCache::RunWarmUp(std::stop_token stop) {
 	// It drops entries.
+	FinishBuilds();
 	m_last_pixel    = {};
 	m_last_pipeline = nullptr;
 	WarmUp(m_shader_store_path, stop);
@@ -1042,6 +1080,7 @@ void PipelineCache::CheckpointDriverCache() {
 }
 
 void PipelineCache::Save() {
+	FinishBuilds();
 	m_store.Finish();
 	if (m_list != nullptr) {
 		m_list->Finish();
@@ -1592,6 +1631,12 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	if (m_names_motion_target) {
+		key.NameMotionTarget();
+	}
+	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
+		StoreBuilt();
+	}
 	if (m_last_pipeline != nullptr && m_last_pipeline->first == key) {
 		return m_last_pipeline->second;
 	}
@@ -1609,16 +1654,80 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	{
-		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
-		                                         Common::DebugCounters::Counter::PipelineCreateNs,
-		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
-	}
-	StorePipeline(key);
-	CheckpointDriverCache();
-
+	BuildPipeline(pipeline, &iter->first, stages);
 	return pipeline;
+}
+
+void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+                                  const std::array<const ShaderModule*, 4>& stages) {
+	CreatePipelineLayouts(m_graphics, pipeline, stages);
+	if (m_build_pool == nullptr) {
+		// The GPU thread and the recording thread go on meanwhile, and the driver takes much memory
+		// for a large pipeline.
+		constexpr size_t MaxThreads = 8;
+		m_build_pool = std::make_unique<ShaderCompilePool>(static_cast<uint32_t>(
+		    std::clamp<size_t>(Common::ParallelThreads(), 3, MaxThreads + 2) - 2));
+	}
+	// Modules move when their program gets another one.
+	std::array<std::optional<ShaderModule>, 4> copies;
+	for (size_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) copies[i] = *stages[i];
+	}
+	const bool track_live = !IsShaderWarmUpActive();
+	if (track_live) {
+		BeginLiveShaderCompile();
+	}
+	(void)m_build_pool->Submit([this, &pipeline, key, track_live, copies = std::move(copies)] {
+		const auto start = std::chrono::steady_clock::now();
+		{
+			Common::DebugCounters::ScopedTimer timer(
+			    Common::DebugCounters::Counter::PipelinesCreated,
+			    Common::DebugCounters::Counter::PipelineCreateNs,
+			    Common::DebugCounters::Peak::PipelineCreateNs);
+			if (key != nullptr) {
+				std::array<const ShaderModule*, 4> modules {};
+				for (size_t i = 0; i < modules.size(); i++) {
+					modules[i] = copies[i] ? &*copies[i] : nullptr;
+				}
+				CreatePipelineInternal(m_graphics, pipeline, *key, modules, m_driver_cache);
+			} else {
+				CreatePipelineInternal(m_graphics, pipeline, *copies[0], m_driver_cache);
+			}
+		}
+		{
+			std::scoped_lock lock(m_built_mutex);
+			m_built.push_back(key);
+		}
+		m_any_built.store(true, std::memory_order_release);
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		    std::chrono::steady_clock::now() - start);
+		if (track_live) {
+			EndLiveShaderCompile(static_cast<uint32_t>(ms.count()), true);
+		}
+		return ms;
+	});
+}
+
+void PipelineCache::StoreBuilt() {
+	std::vector<const GraphicsPipelineKey*> built;
+	{
+		std::scoped_lock lock(m_built_mutex);
+		built.swap(m_built);
+		m_any_built.store(false, std::memory_order_relaxed);
+	}
+	for (const auto* key: built) {
+		if (key != nullptr) {
+			StorePipeline(*key);
+		}
+	}
+	if (!built.empty()) {
+		CheckpointDriverCache();
+	}
+}
+
+void PipelineCache::FinishBuilds() {
+	m_build_pool.reset(); // Its workers do every job first.
+	StoreBuilt();
 }
 
 void PipelineCache::ReleaseComputeModule(const ShaderModule& module) {
@@ -1632,10 +1741,15 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const auto& module = *input_info.stage.module;
 
+	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
+		StoreBuilt();
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
-	if (!inserted) {
-		ReleaseComputeModule(module);
+	if (!inserted) [[likely]] {
+		if (module.module != nullptr && pipeline.Ready() != nullptr) [[unlikely]] {
+			ReleaseComputeModule(module);
+		}
 		return pipeline;
 	}
 
@@ -1643,15 +1757,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	{
-		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
-		                                         Common::DebugCounters::Counter::PipelineCreateNs,
-		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
-	}
-	ReleaseComputeModule(module);
-	CheckpointDriverCache();
-
+	BuildPipeline(pipeline, nullptr, {&module});
 	return pipeline;
 }
 } // namespace Libs::Graphics

@@ -194,6 +194,11 @@ public:
 
 	// ---- The worker.
 
+	// The packet being replayed waits for a pipeline that is still built.
+	void NoteAwaitsPipeline(bool awaits) noexcept {
+		m_awaits_pipeline.store(awaits, std::memory_order_relaxed);
+	}
+
 	// The packet being replayed is a submission: others may wait for just that, so the read position
 	// is published after it.
 	void NoteSubmitted() noexcept { m_submit_replayed = true; }
@@ -328,6 +333,9 @@ private:
 				}
 				if (const auto now = Clock::now(); now >= next_warning) {
 					next_warning = now + StallWarning;
+					if (m_awaits_pipeline.load(std::memory_order_relaxed)) {
+						continue; // As long as the driver takes.
+					}
 					std::fprintf(stderr,
 					             "RECORD_THREAD warning: still waiting for the recording thread (%s): "
 					             "read=%" PRIu64 " published=%" PRIu64 " sleeping=%d\n",
@@ -369,6 +377,7 @@ private:
 	// 3. what the worker changes as it goes.
 	std::atomic<uint64_t> m_read {0}; // Bytes recorded.
 	bool                  m_submit_replayed = false;
+	std::atomic<bool>     m_awaits_pipeline {false};
 	uint8_t               m_pad2[64] {};
 
 	std::thread m_thread;
@@ -593,6 +602,8 @@ struct RealFunctions {
 #undef KYTY_DECLARE_REAL
 };
 RealFunctions g_real;
+// The hook of vkCmdBindPipeline has its own copy.
+PFN_vkCmdBindPipeline g_real_bind_pipeline = nullptr;
 
 // --- Commands of one call shape.
 
@@ -1229,6 +1240,7 @@ void Install() {
 		KYTY_RECORD_CUSTOM_HOOKS(KYTY_INSTALL_CUSTOM_HOOK)
 #undef KYTY_INSTALL_CUSTOM_HOOK
 
+		g_real_bind_pipeline = d.vkCmdBindPipeline;
 #define KYTY_INSTALL_POD_HOOK(name, ends_batch)                                                    \
 	if (d.name != nullptr) {                                                                       \
 		struct Tag {};                                                                             \
@@ -1294,6 +1306,22 @@ void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t by
 		g_recorder->NoteSubmitted();
 	});
 	g_recorder->PublishSubmit();
+}
+
+void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
+                   VkPipeline (*wait)(const void* pipeline), const void* pipeline) {
+	if (!IsRouted(buffer)) {
+		buffer.bindPipeline(point, vk::Pipeline {wait(pipeline)});
+		return;
+	}
+	Packet packet(0);
+	packet.Commit([native = static_cast<VkCommandBuffer>(buffer),
+	               native_point = static_cast<VkPipelineBindPoint>(point), wait, pipeline] {
+		g_recorder->NoteAwaitsPipeline(true);
+		const auto built = wait(pipeline);
+		g_recorder->NoteAwaitsPipeline(false);
+		g_real_bind_pipeline(native, native_point, built);
+	});
 }
 
 void SyncQueue() {

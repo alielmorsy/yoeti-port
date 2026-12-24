@@ -828,6 +828,7 @@ struct PipelineCacheTestAccess {
   // Replaces each graphics pipeline whose stage ids name compiled modules with one created
   // from only its key and those modules. The GPU must be idle. Returns how many it replaced.
   static uint32_t RecreateGraphicsPipelines(PipelineCache &cache) {
+    cache.FinishBuilds();
     const auto modules = cache.MapModules();
     auto &device = cache.m_graphics.device;
     uint32_t count = 0;
@@ -842,6 +843,25 @@ struct PipelineCacheTestAccess {
       count++;
     }
     return count;
+  }
+
+  // A pipeline like `pipeline`, for a target more than its draws bind.
+  static PipelineCache::Pipeline WithUnusedTarget(PipelineCache &cache,
+                                                  const PipelineCache::Pipeline &pipeline,
+                                                  const std::array<const ShaderModule *, 4> &stages) {
+    cache.FinishBuilds();
+    PipelineCache::Pipeline result;
+    for (const auto &[stored, candidate] : cache.m_graphics_pipelines) {
+      if (candidate.pipeline != pipeline.pipeline) continue;
+      auto key = stored;
+      key.rendering.color_formats[5] = vk::Format::eR16G16Sfloat;
+      key.rendering.color_count = 6;
+      key.static_params.color_mask[5] = 7;
+      CreatePipelineLayouts(cache.m_graphics, result, stages);
+      CreatePipelineInternal(cache.m_graphics, result, key, stages, cache.m_driver_cache);
+      break;
+    }
+    return result;
   }
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
@@ -1641,6 +1661,7 @@ constexpr ShaderProfile Maintenance8Profile{.maintenance8 = true};
 constexpr ShaderProfile SrgbViewProfile{
     .maintenance8 = true, .r8_srgb_views = true, .r8g8_srgb_views = true};
 constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true, .relaxed_float = true};
+constexpr ShaderProfile MemoryModelProfile{.maintenance8 = true, .vulkan_memory_model = true};
 
 struct TestCase {
   const char *name = "";
@@ -1746,6 +1767,7 @@ struct CompiledShader {
 struct SharedModule {
   std::vector<const ShaderRecompiler::IR::ResourceSpecialization *> known;
   std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
+  bool vertex = false; // By the rules of a vertex program.
 };
 
 std::array<u32, 64> MakeNativeUserData(const std::array<u32, 64> *source) {
@@ -2091,6 +2113,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64,
   if (shared != nullptr) {
     using namespace ShaderRecompiler::IR;
     const auto wanted = specialization;
+    if (shared->vertex) resource_plan.stage = ShaderType::Vertex;
     if (!shared->specialization) {
       MergeSpecializations(resource_plan, shared->known, &resources, specialization);
       shared->specialization = specialization;
@@ -3018,6 +3041,40 @@ public:
               CommandRecorder::DrainBeforeDestroy();
             }),
             "destroying what a finished tick released waited for the ring");
+
+    // A pipeline that is still built holds up the recorder's thread, not this one, and nothing
+    // behind it is submitted early.
+    {
+      const std::vector<u32> code{EncodeSopp(0x01)};
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+      HW::ComputeShaderInfo regs{};
+      regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(code.data());
+      regs.cs_regs.num_thread_x = regs.cs_regs.num_thread_y = regs.cs_regs.num_thread_z = 1;
+      regs.cs_regs.wave_size = 32;
+      ShaderComputeInputInfo input{};
+      auto &cache = context.GetPipelineCache();
+      cache.GetComputeProgram(regs, input);
+      auto &pipeline = cache.GetComputePipeline(input);
+      Require(name, "one build", &cache.GetComputePipeline(input) == &pipeline,
+              "a second lookup did not find the pipeline that is being built");
+      const auto built = pipeline.Wait();
+      PipelineCache::Pipeline late;
+      update(700);
+      late.Bind(scheduler.Current().Handle(), vk::PipelineBindPoint::eCompute);
+      update(701);
+      const auto tick = scheduler.CurrentTick();
+      scheduler.Flush();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      auto &semaphore = scheduler.GetMasterSemaphore();
+      semaphore.Refresh();
+      Require(name, "bind before the build", late.Ready() == nullptr && !semaphore.IsFree(tick),
+              "commands were submitted without their pipeline");
+      std::thread([&] { late.Publish(built); }).join();
+      scheduler.Wait(tick);
+      Require(name, "bind after the build", holds(701), "commands behind a late pipeline were lost");
+    }
 
     // An object released right after its last use, with other work behind it.
     for (uint32_t i = 0; i < 64; i++) {
@@ -8471,6 +8528,176 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // g_depth_writer reads a depth image and writes some of its texels. The image must stay a depth
+  // image, and its texels and what the shader read must be those of the usual way.
+  void CheckDepthWriter() {
+    constexpr const char *name = "DepthWriter";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x100000, output = base + 0x80000;
+    constexpr u32 side = 32;
+    // v2 = the texel, stored at output[y * 32 + x]; where x ^ y is odd, half of it is written back.
+    std::vector<u32> code{
+        EncodeMimg0(0x00, 1), EncodeMimg1(2, 0, 0),
+        EncodeVop2(0x1a, 3, InlineU32(5), 1), EncodeVop2(0x25, 3, Vgpr(0), 3),
+        EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeMubuf0(0x1c), EncodeMubuf1(2, 2, 3),
+        EncodeVop2(0x1d, 5, Vgpr(0), 1), EncodeVop2(0x1b, 5, InlineU32(1), 5),
+        EncodeVopc(0xd5, InlineU32(0), 5), EncodeVop2(0x08, 6, 240, 2),
+        EncodeMimg0(0x08, 1), EncodeMimg1(6, 0, 0)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    const auto game_shader = g_depth_writer;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto target_at = [&](uint64_t address, uint64_t stencil_address, u32 width) {
+        auto desc = MakeLinearDesc(address, 0, vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {width, 128, 1}, 1, 4, 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.tile_mode = Prospero::TileMode::kDepth;
+        desc.info.UpdateSize();
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        auto stencil = MakeLinearDesc(stencil_address, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {width, 128, 1}, 1, 1, 1);
+        stencil.info.tile_mode = Prospero::TileMode::kDepth;
+        stencil.info.pitch = 0;
+        stencil.info.UpdateSize();
+        desc.info.stencil = stencil.info.data;
+        return desc;
+      };
+      const auto bind = [&](const TextureCache::ImageDesc &desc) {
+        const u32 last = desc.info.extent.width - 1u;
+        const std::array<u32, 8> texture{
+            static_cast<u32>(desc.info.data.address >> 8u),
+            (static_cast<u32>(Prospero::BufferFormat::k32Float) << 20u) | (last & 3u) << 30u,
+            last >> 2u | 127u << 14u,
+            9u << 28u | static_cast<u32>(Prospero::TileMode::kDepth) << 20u | DstSel(4, 0, 0, 1),
+            0, 0, 0, 0};
+        for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(i, texture[i]);
+      };
+      auto depth = target_at(base, base + 0x40000, 128);
+      bind(depth);
+      ShaderBufferResource target{};
+      target.UpdateAddress48(output);
+      target.fields[2] = side * side * 4u;
+      target.fields[3] = DstSel(4, 5, 6, 7) |
+                         (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(8 + i, target.fields[i]);
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = side, .num_thread_y = side, .num_thread_z = 1,
+                           .wave_size = 32, .user_sgpr = 12, .tidig_comp_cnt = 1});
+      ShaderComputeInputInfo info{};
+      const auto hash = PrepareProgram(shaders.GetCs(), info).hash;
+
+      auto id = cache.FindImage(depth);
+      (void)cache.FindDepthTarget(id, depth);
+      vk::ClearValue clear{};
+      clear.depthStencil.depth = 0.7f;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+      std::vector<float> expected(side * side, 0.7f);
+      enum { Usual, NoDepthImage, Kept };
+      for (const auto way : {Kept, Usual, NoDepthImage, Kept, Kept}) {
+        g_depth_writer = way == Usual ? 0u : hash;
+        // After the usual way the texels are in a color image, until a draw binds the target.
+        if (way != NoDepthImage) {
+          id = cache.FindImage(depth);
+          (void)cache.FindDepthTarget(id, depth);
+        }
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+        Require(name, "depth image kept", TextureCacheTestAccess::Contains(cache, id) == (way == Kept),
+                "the depth image was moved to a color image, or no usual way ran");
+        std::vector<u32> read(side * side);
+        context.GetBufferCache().ReadMemory(output, read.size() * sizeof(u32));
+        LibKernel::Memory::TryReadBacking(output, read.data(), read.size() * sizeof(u32));
+        Require(name, "texels read",
+                std::memcmp(read.data(), expected.data(), read.size() * sizeof(u32)) == 0,
+                "the shader read other depths than those written before");
+        for (u32 i = 0; i < side * side; ++i)
+          if (((i % side) ^ (i / side)) & 1u) expected[i] *= 0.5f;
+        auto color = depth;
+        color.type = BindingType::Texture;
+        color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+        color.info.stencil = {};
+        color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        color.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+        const auto now = way == Kept ? id : cache.FindImage(color);
+        const auto texels = ReadCachedTexel(name, context, now, {}, {side, side, 1});
+        Require(name, "texels written",
+                texels.size() >= expected.size() &&
+                    std::memcmp(texels.data(), expected.data(), expected.size() * sizeof(u32)) == 0,
+                "a written or a kept depth differs");
+        Require(name, "texels outside",
+                ReadCachedTexel(name, context, now, {64, 64, 0}).front() == std::bit_cast<u32>(0.7f),
+                "a depth outside the dispatch changed");
+      }
+      // Another size takes another image for the writes. The read image is bound by then, so the
+      // scheduler must neither submit nor release anything until the dispatch is recorded.
+      auto wide = target_at(base + 0xa0000, base + 0xc0000, 256);
+      std::vector<float> wide_expected(side * side, 0.6f);
+      clear.depthStencil.depth = 0.6f;
+      id = cache.FindImage(wide);
+      (void)cache.FindDepthTarget(id, wide);
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+      for (const auto &[desc, texels] :
+           {std::pair{&wide, &wide_expected}, std::pair{&depth, &expected},
+            std::pair{&wide, &wide_expected}}) {
+        id = cache.FindImage(*desc);
+        (void)cache.FindDepthTarget(id, *desc);
+        bind(*desc);
+        bool released = false;
+        scheduler.DeferOperation([&released] { released = true; });
+        const auto tick = scheduler.CurrentTick();
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+        Require(name, "size change", scheduler.CurrentTick() == tick && !released &&
+                                         TextureCacheTestAccess::Contains(cache, id),
+                "a new size submitted or released work while a dispatch was prepared");
+        for (u32 i = 0; i < side * side; ++i)
+          if (((i % side) ^ (i / side)) & 1u) (*texels)[i] *= 0.5f;
+        const auto now = ReadCachedTexel(name, context, id, {}, {side, side, 1});
+        Require(name, "texels after a size change",
+                now.size() >= texels->size() &&
+                    std::memcmp(now.data(), texels->data(), texels->size() * sizeof(u32)) == 0,
+                "a depth differs after a size change");
+        scheduler.Finish();
+      }
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    g_depth_writer = game_shader;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A flattened SRT word only the shader reads comes from the GPU's own write without a submit,
   // while a pointer the host follows is still read back. Copies of host-known bytes over
   // GPU-written ones need no readback either.
@@ -8874,6 +9101,9 @@ public:
                                   EncodeVop2(0x25, 1, InlineU32(1), 1),
                                   EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)};
     AppendEnd(&address_code);
+    // The same with GLC on the load, which may then hit L1.
+    auto workgroup_code = code;
+    workgroup_code[1] = EncodeMubuf0(0x0c, 0, false, true, true);
     // The same, after each lane counted itself in GDS: ds_append v2 gds.
     std::vector<u32> gds_code;
     AppendSMovLiteral(&gds_code, 124, 4);
@@ -8898,7 +9128,7 @@ public:
       walk.insert(walk.end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)});
       AppendEnd(&walk);
     }
-    std::vector<const std::vector<u32> *> all{&code, &address_code, &gds_code};
+    std::vector<const std::vector<u32> *> all{&code, &address_code, &workgroup_code, &gds_code};
     for (const auto &walk : walks) all.push_back(&walk);
     for (const auto *shader : all) {
       ShaderMapUserData(reinterpret_cast<uint64_t>(shader->data()),
@@ -9040,6 +9270,19 @@ public:
               }) == 1, "a read by address did not wait for a write, or an unordered one waited");
       check(15, 6, "read by address after a write");
       check(11, 2, "unordered read by address");
+      // The first reader may leave the old words in L1. The barrier after the write has to drop them.
+      for (u32 round = 0; round < 16; ++round) {
+        use(workgroup_code);
+        flush();
+        listed(9, 2);
+        use(code);
+        listed(round % 2u ? 12 : 15, 9);
+        flush();
+        use(workgroup_code);
+        listed(9, 3);
+        check(3, round % 2u ? 6 : 8, "read of rewritten words");
+      }
+      use(address_code);
       // Within one window the CPU's later stores wait: the guest cannot tell which dispatches they
       // precede. A page of a buffer made in the window is uploaded all the same.
       constexpr u32 stored = 18, unseen = 26;
@@ -14890,6 +15133,116 @@ public:
     Require(name, "release direct backing",
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "image flip allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Dispatches of g_full_writer to new images overlap: neither the upload of the old texels nor the
+  // first layout barrier parts them. Texels a dispatch does not cover keep the guest's contents.
+  void CheckFullWriter() {
+    constexpr const char *name = "FullWriter";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x100000, block = 0x10000;
+    constexpr u32 width = 64, height = 16, old = 0xabcd1234u;
+    // image[x, y] = x + 64 * y + s8
+    std::vector<u32> code{
+        EncodeVop2(0x1a, 3, InlineU32(6), 1), EncodeVop2(0x25, 3, Vgpr(0), 3),
+        EncodeVop2(0x25, 3, 8, 3), EncodeMimg0(0x08, 1), EncodeMimg1(3, 0, 0)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::ranges::fill(std::span(static_cast<u32 *>(mapped), size / sizeof(u32)), old);
+    LibKernel::Memory::InstallGpuResources(&context);
+    const auto game_shader = g_full_writer;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto shader = [&](u32 rows) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = width, .num_thread_y = rows, .num_thread_z = 1,
+                             .wave_size = 32, .user_sgpr = 9, .tidig_comp_cnt = 1});
+      };
+      const auto dispatch = [&](u32 slot) {
+        const uint64_t address = base + slot * block;
+        const std::array<u32, 9> user{
+            static_cast<u32>(address >> 8u),
+            static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u | ((width - 1u) & 3u) << 30u,
+            (width - 1u) >> 2u | (height - 1u) << 14u, 9u << 28u | DstSel(4, 0, 0, 1),
+            0, 0, 0, 0, slot * 10000u};
+        for (u32 i = 0; i < user.size(); ++i) shaders.SetCsUserSgpr(i, user[i]);
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+      };
+      const auto check = [&](u32 slot, u32 rows) {
+        auto desc = MakeLinearDesc(
+            base + slot * block, 0, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+            Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+        desc.info.UpdateSize();
+        const auto id = cache.FindImage(desc);
+        const auto texels = ReadCachedTexel(name, context, id, {}, {width, height, 1});
+        for (u32 i = 0; i < width * height; ++i)
+          Require(name, "texels", texels.at(i) == (i < width * rows ? i + slot * 10000u : old),
+                  "slot " + std::to_string(slot) + " texel " + std::to_string(i) + " is " +
+                      std::to_string(texels.at(i)));
+      };
+      auto &stats = PerfDiag::GetStats();
+      const auto run = [&](u32 slot) {
+        scheduler.Finish();
+        const auto overlaps = stats.compute_overlaps.load();
+        const auto barriers = stats.compute_image_barriers.load();
+        dispatch(slot);
+        dispatch(slot + 1);
+        return std::pair{stats.compute_overlaps.load() - overlaps,
+                         stats.compute_image_barriers.load() - barriers};
+      };
+      shader(height);
+      ShaderComputeInputInfo info{};
+      const auto hash = PrepareProgram(shaders.GetCs(), info).hash;
+      g_full_writer = 0;
+      const auto usual = run(1);
+      g_full_writer = hash;
+      const auto together = run(3);
+      std::printf("[gpu]     FullWriter overlaps, barriers: usual %llu %llu, new images %llu %llu\n",
+                  static_cast<unsigned long long>(usual.first),
+                  static_cast<unsigned long long>(usual.second),
+                  static_cast<unsigned long long>(together.first),
+                  static_cast<unsigned long long>(together.second));
+      Require(name, "usual", usual.first == 0, "uploads no longer part the dispatches");
+      Require(name, "overlap", together.first == 1 && together.second == 0,
+              "two dispatches to new images were parted");
+      for (u32 slot = 1; slot < 5; ++slot) check(slot, height);
+      shader(height / 2);
+      g_full_writer = PrepareProgram(shaders.GetCs(), info).hash;
+      (void)run(5);
+      check(5, height / 2);
+      check(6, height / 2);
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    g_full_writer = game_shader;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -24397,7 +24750,9 @@ public:
       DrawRenderState state{.topology = topology, .ps_active = true,
                             .vertex_info = {vertex}, .ps_input_info = pixel};
       const DrawTargets targets{.depth = depth, .colors = {color}, .color_count = 1};
-      return context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      auto &built = context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      built.Wait();
+      return built;
     };
     auto &filled = pipeline(true, 2, 2);
     const auto draw = [&](const PipelineCache::Pipeline &selected,
@@ -24536,6 +24891,20 @@ public:
                   pipeline(true, 2, 2).pipeline == filled.pipeline &&
                   pipeline(false, 1, 0).pipeline == filled.pipeline,
               "polygon mode was lost from the cache key or dormant face modes were applied");
+      if (m_runtime_context.unused_attachments_enabled) {
+        const auto unused = PipelineCacheTestAccess::WithUnusedTarget(
+            context.GetPipelineCache(), filled,
+            {vertex.stage.module, nullptr, nullptr, pixel.stage.module});
+        Require(name, "pipeline with an unused target", unused.pipeline != nullptr,
+                "the pipeline was not found again");
+        draw(unused);
+        Require(name, "draw without a target the pipeline names", read_color() == solid_pixels,
+                "a target that is not bound changed the picture");
+        scheduler.Finish();
+        m_device.destroyPipeline(unused.pipeline, nullptr);
+        m_device.destroyPipelineLayout(unused.pipeline_layout, nullptr);
+        m_device.destroyDescriptorSetLayout(unused.descriptor_set_layout, nullptr);
+      }
       draw(wireframe);
       const auto line_pixels = read_color();
       const auto interior = 4 * (16 * extent + 16);
@@ -27752,6 +28121,7 @@ public:
 #include "OptBufferTests.inc"
 
 private:
+  bool m_unused_attachments = false;
   bool m_rasterization_supported = true;
   u32   m_skipped_cases          = 0;
 
@@ -27784,6 +28154,7 @@ private:
     m_runtime_context.sparse_buffers_enabled = m_sparse_buffers;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
+    m_runtime_context.vulkan_memory_model_enabled = true;
     m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
     m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
     m_runtime_context.conditional_rendering_enabled = true;
@@ -27791,6 +28162,7 @@ private:
     m_runtime_context.draw_indirect_count_enabled = true;
     m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
+    m_runtime_context.unused_attachments_enabled = m_unused_attachments;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
@@ -28058,6 +28430,8 @@ private:
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
     device_features12.drawIndirectCount = true;
+    device_features12.vulkanMemoryModel = true;
+    device_features12.vulkanMemoryModelDeviceScope = true;
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
     workgroup_layout.workgroupMemoryExplicitLayout = true;
     device_features12.pNext = &device_features11;
@@ -28102,6 +28476,15 @@ private:
     min_lod.pNext = m_rasterization_supported
                         ? static_cast<void *>(&provoking_vertex)
                         : static_cast<void *>(&derivatives);
+    vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments{};
+    vk::PhysicalDeviceFeatures2 unused_attachments_query{};
+    unused_attachments_query.pNext = &unused_attachments;
+    m_physical_device.getFeatures2(&unused_attachments_query);
+    m_unused_attachments = unused_attachments.dynamicRenderingUnusedAttachments;
+    if (m_unused_attachments) {
+      unused_attachments.pNext = min_lod.pNext;
+      min_lod.pNext = &unused_attachments;
+    }
     vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8{};
     maintenance8.maintenance8 = true;
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock{};
@@ -28170,6 +28553,9 @@ private:
       device_extensions.push_back(
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    if (m_unused_attachments) {
+      device_extensions.push_back(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -41769,6 +42155,70 @@ void CheckMeshWalk(VulkanHarness &vulkan) {
       }
 }
 
+// In each round every lane stores a word and adds a distant lane's word of that round. Loads with
+// GLC alone see the own workgroup and may hit L1; with DLC too they see everyone's stores. A group
+// of one wave has no S_BARRIER.
+TestCase WorkgroupVisibilityCase(bool dlc, u32 threads, u32 wave, u32 groups) {
+  using O = ShaderOpcode;
+  constexpr u32 rounds = 16u;
+  const u32 distance = threads / 2u + 1u;
+  const auto barrier = threads > wave ? EncodeSopp(0x0a) : EncodeSopp(0x00); // Or s_nop.
+  TestCase test;
+  test.name = dlc ? "DeviceVisibility" : "WorkgroupVisibility";
+  test.profile = &MemoryModelProfile;
+  (dlc ? test.forbidden_spirv : test.required_spirv) = {"VulkanMemoryModel", "MakePointerVisible"};
+  (dlc ? test.required_spirv : test.forbidden_spirv) = {"Volatile"};
+  auto &code = test.code;
+  // s20 = group * two words per lane, v1 and v5 = the own word and the distant one, v2 = the value.
+  code.insert(code.end(), {EncodeSop2(0x1e, 20, 16, InlineU32(std::countr_zero(threads * 8u))),
+                           EncodeVop2(0x1a, 1, InlineU32(2), 0),
+                           EncodeVop2(0x25, 5, 255, 0), distance, EncodeVop2(0x1b, 5, 255, 5), threads - 1u,
+                           EncodeVop2(0x1a, 5, InlineU32(2), 5), EncodeVop1(0x01, 2, Vgpr(0)),
+                           EncodeVop2(0x25, 1, 20, 1), EncodeVop2(0x25, 5, 20, 5)});
+  for (u32 round = 0; round < rounds; ++round) {
+    code.insert(code.end(), {EncodeMubuf0(0x1cu, 0, false, true, true), EncodeMubuf1(2, 0, 1),
+                             barrier,
+                             EncodeMubuf0(0x0cu, 0, false, true, true) | (dlc ? 1u << 15u : 0u),
+                             EncodeMubuf1(3, 0, 5), EncodeVop2(0x25, 2, Vgpr(3), 2),
+                             EncodeVop2(0x1d, 2, Vgpr(0), 2), barrier});
+  }
+  code.insert(code.end(), {EncodeMubuf0(0x1cu, threads * 4u), EncodeMubuf1(2, 0, 1)});
+  AppendEnd(&code);
+  test.initial.resize(groups * threads * 2u, 0xdeadbeefu);
+  test.expected = test.initial;
+  std::vector<u32> value(threads);
+  for (u32 lane = 0; lane < threads; ++lane) value[lane] = lane;
+  std::vector<u32> stored;
+  for (u32 round = 0; round < rounds; ++round) {
+    stored = value;
+    for (u32 lane = 0; lane < threads; ++lane)
+      value[lane] = (stored[lane] + stored[(lane + distance) % threads]) ^ lane;
+  }
+  for (u32 group = 0; group < groups; ++group) {
+    std::ranges::copy(stored, test.expected.begin() + group * threads * 2u);
+    std::ranges::copy(value, test.expected.begin() + group * threads * 2u + threads);
+  }
+  test.dispatch_x = groups;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.workgroup_register = 16;
+  test.compute_info.wave_size = wave;
+  test.has_compute_info = true;
+  test.opcodes = {O::S_LSHL_B32, O::V_LSHLREV_B32, O::V_AND_B32, O::V_XOR_B32, O::V_ADD_NC_U32,
+                  threads > wave ? O::S_BARRIER : O::S_NOP, O::BUFFER_LOAD_DWORD,
+                  O::BUFFER_STORE_DWORD};
+  return test;
+}
+
+void CheckWorkgroupVisibility(VulkanHarness &vulkan) {
+  for (const bool dlc : {false, true})
+    for (const u32 wave : {64u, 32u})
+      for (const u32 groups : {1u, 64u}) RunCase(&vulkan, WorkgroupVisibilityCase(dlc, 256u, wave, groups));
+  for (const u32 groups : {1u, 64u}) RunCase(&vulkan, WorkgroupVisibilityCase(false, 32u, 32u, groups));
+}
+
 TestCase BufferStoreDwordx4DropsOnlyOutOfBoundsTail() {
   using O = ShaderOpcode;
 
@@ -50571,6 +51021,82 @@ void CheckSharedImageTables(VulkanHarness &vulkan) {
   }
 }
 
+// A 2D texture where the program samples a 3D one: the module that binds both gives every bit that
+// each dimension's own module does.
+void CheckEitherImageDimension(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  constexpr const char *name = "EitherImageDimension";
+  constexpr u32 lanes = 64u;
+  std::vector<CompiledShader> own;
+  std::vector<std::vector<u32>> results;
+  SharedModule shared{.vertex = true};
+  for (const bool share : {false, true}) {
+    if (share) shared.known.push_back(&own[1].specialization);
+    for (const bool volume : {false, true}) {
+      TestCase test;
+      test.name = name;
+      test.initial.assign(lanes, 0xdeadbeefu);
+      auto image = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      image[3] = DstSel(4, 0, 0, 1) |
+                 (static_cast<u32>(volume ? Prospero::ImageType::kColor3D : Prospero::ImageType::kColor2D) << 28u);
+      std::copy_n(image.begin(), 8, test.user_data.begin() + 8);
+      const auto output = MakeStructuredStorageBufferData(0u, lanes * 4u);
+      std::copy_n(output.begin(), 4, test.user_data.begin() + 48);
+      test.has_user_data = test.has_compute_info = true;
+      test.compute_info.wave_size = 64u;
+      test.compute_info.threads_num[0] = lanes;
+      test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+      test.compute_info.thread_ids_num = 1u;
+      // The coordinates of a lane: its two low bits, the next two and the next two, over 4.
+      auto &code = test.code;
+      AppendVMovLiteral(&code, 2, std::bit_cast<u32>(0.25f));
+      code.insert(code.end(), {EncodeVop2(0x1b, 10, InlineU32(3), 0), EncodeVop2(0x16, 11, InlineU32(2), 0),
+          EncodeVop2(0x1b, 11, InlineU32(3), 11), EncodeVop2(0x16, 12, InlineU32(4), 0)});
+      for (u32 axis = 10; axis < 13u; ++axis)
+        code.insert(code.end(), {EncodeVop1(0x06, axis, Vgpr(axis)), EncodeVop2(0x08, axis, Vgpr(2), axis)});
+      code.insert(code.end(), {EncodeMimg0(0x27, 1, 0, false, 2), EncodeMimg1(5, 10, 2, 13),
+          EncodeVop2(0x1a, 30, InlineU32(2), 0)});
+      AppendBufferStoreDword(&code, 5, 30);
+      AppendEnd(&code);
+      test.opcodes = {O::V_MOV_B32, O::V_AND_B32, O::V_LSHRREV_B32, O::V_CVT_F32_U32, O::V_MUL_F32,
+                      O::IMAGE_SAMPLE, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+      auto compiled = CompileCase(test, vulkan.SubgroupSize(), share ? &shared : nullptr);
+      Require(name, "bound images", compiled.program.info.images.size() == (share ? 2u : 1u),
+              "the module binds the wrong number of images");
+      // Every texel differs, also between the two dimensions. The 3D image has one slice.
+      std::vector<VulkanHarness::Image> images;
+      for (const auto &bound : compiled.program.info.images) {
+        const bool deep = bound.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+        std::vector<u32> texels;
+        for (u32 i = 0; i < 16u; ++i)
+          texels.push_back(std::bit_cast<u32>(static_cast<float>((deep ? 1000u : 100u) + i)));
+        images.push_back(vulkan.CreateImageMips(name, 4, 4, vk::Format::eR32Sfloat,
+            vk::ImageUsageFlagBits::eSampled, {texels}, 1, vk::ImageLayout::eShaderReadOnlyOptimal,
+            deep ? vk::ImageType::e3D : vk::ImageType::e2D,
+            deep ? vk::ImageViewType::e3D : vk::ImageViewType::e2D, 1u));
+      }
+      const auto sampler = vulkan.CreateSampler(name, 1);
+      auto buffer = vulkan.CreateStorageBuffer(name, test.initial, test.initial.size());
+      vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, nullptr, sampler, images);
+      auto actual = vulkan.ReadBuffer(name, buffer, lanes);
+      vulkan.DestroyBuffer(&buffer);
+      vulkan.Device().destroySampler(sampler);
+      for (auto &bound : images) vulkan.DestroyImage(&bound);
+      if (share) {
+        CompareWords(test, "module for both dimensions against its own", results[volume], actual);
+        continue;
+      }
+      std::vector<u32> expected;
+      for (u32 lane = 0; lane < lanes; ++lane)
+        expected.push_back(std::bit_cast<u32>(static_cast<float>((volume ? 1000u : 100u) + lane % 16u)));
+      CompareWords(test, "texels", expected, actual);
+      results.push_back(std::move(actual));
+      own.push_back(std::move(compiled));
+    }
+  }
+  std::printf("[compute] %s ok\n", name);
+}
+
 // The same through the pipeline cache, with a resident image heap before the mixed table, as in
 // Yotei's 0x501705e5884124be.
 void CheckHeapBesideSharedImageTable(VulkanHarness &vulkan) {
@@ -54941,7 +55467,7 @@ void CheckComputeLdsLimit(VulkanHarness &vulkan) {
                 input.lds_storage == (units > limit_units),
             "compute LDS was truncated or chose backing that exceeds the device limit");
     Require(name, "pipeline creation",
-            cache.GetComputePipeline(input).pipeline != nullptr,
+            cache.GetComputePipeline(input).Wait() != nullptr,
             "full-size LDS shader did not create a Vulkan compute pipeline");
     if (previous_id != 0) {
       Require(name, "guest-size cache identity",
@@ -55053,6 +55579,9 @@ void CheckStableProgramIds(VulkanHarness &vulkan) {
   {
     PipelineCache cache(vulkan.RuntimeContext(), nullptr);
     for (size_t i = 0; i < cases.size(); i++) forward[i] = compile(cache, cases[i]);
+    for (size_t i = 0; i < cases.size(); i++)
+      Require(name, "repeated lookup", compile(cache, cases[i]) == forward[i],
+              "a program's module changed when others were compiled");
     // One compute module per case and nothing else.
     auto expected = PipelineCacheTestAccess::Compiled(cache);
     expected.fill(0);
@@ -55064,10 +55593,12 @@ void CheckStableProgramIds(VulkanHarness &vulkan) {
     PipelineCache cache(vulkan.RuntimeContext(), nullptr);
     for (size_t i = cases.size(); i-- > 0;) reverse[i] = compile(cache, cases[i]);
   }
-  Require(name, "order independence", forward == reverse,
+  // The first variant of a program gets its own module, and the second one a module for both. That
+  // one must be the same whichever variant came first, and so must a program with one variant.
+  Require(name, "order independence", forward[1] == reverse[0] && forward[2] == reverse[2],
           "a program's module id depended on the order it was compiled in");
-  const std::set<uint64_t> ids(forward.begin(), forward.end());
-  Require(name, "distinct modules", ids.size() == forward.size(),
+  const std::set<uint64_t> ids{forward[0], reverse[1], forward[1], forward[2]};
+  Require(name, "distinct modules", ids.size() == 4u,
           "different code or specialization shared a module id");
   std::printf("[gpu]     %-32s ok\n", name);
 }
@@ -55112,26 +55643,48 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
                             EncodeMubuf1(1, 0, 0), EncodeExp0(target, 0xf), EncodeExp1(1, 1, 1, 1),
                             EncodeSopp(0x01)};
   };
-  const auto pixel = program(0x00), vertex = program(0x0c);
-  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
-  const auto lookup = [&](const std::vector<u32> &code, auto input, u32 hash, u32 stride) {
+  const auto pixel = program(0x00);
+  auto vertex = program(0x0c);
+  vertex[2] = EncodeMubuf1(1, 2, 0); // Its user data starts at s8.
+  const auto lookup = [](PipelineCache &cache, const std::vector<u32> &code, auto input, u32 hash, u32 stride) {
     ShaderParams params{.code = code, .user_data_count = 4, .hash = hash};
     const ShaderBufferResource buffer{{0x10000u, stride << 16u, 64,
         DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
     std::copy_n(buffer.fields, 4, params.user_data.begin());
-    return PipelineCacheTestAccess::GetProgram(cache, params, input);
+    return PipelineCacheTestAccess::GetProgram(cache, params, input)->id;
   };
-  const auto check = [&](const std::vector<u32> &code, auto input, u32 hash) {
-    const auto first = lookup(code, input, hash, 4)->id, second = lookup(code, input, hash, 8)->id;
-    Require(name, "shared module",
-            first != second && lookup(code, input, hash, 16)->id == second &&
-                lookup(code, input, hash, 4)->id == first && lookup(code, input, hash, 8)->id == second,
-            "a graphics variant that another module serves was compiled");
+  // The ids of strides 4, 8 and 16 of both programs, looked up in the given order.
+  const auto run = [&](PipelineCache &cache, std::array<u32, 3> order) {
+    std::array<std::array<uint64_t, 3>, 2> ids{};
+    for (const auto i : order) {
+      ids[0][i] = lookup(cache, pixel, ShaderPixelInputInfo{}, 11, 4u << i);
+      ids[1][i] = lookup(cache, vertex, ShaderVertexInputInfo{}, 12, 4u << i);
+    }
+    return ids;
   };
-  check(pixel, ShaderPixelInputInfo{}, 11);
-  auto from_s8 = vertex; // Where a vertex program's user data starts.
-  from_s8[2] = EncodeMubuf1(1, 2, 0);
-  check(from_s8, ShaderVertexInputInfo{}, 12);
+  const auto store = std::filesystem::temp_directory_path() /
+                     fmt::format("kyty_shared_modules_{}",
+                                 std::chrono::steady_clock::now().time_since_epoch().count()) /
+                     "TEST00000.shaders";
+  std::array<std::array<uint64_t, 3>, 2> ids{};
+  {
+    PipelineCache cache(vulkan.RuntimeContext(), nullptr, store);
+    ids = run(cache, {0, 1, 2});
+    for (const auto &program : ids)
+      Require(name, "shared module", program[0] != program[1] && program[2] == program[1],
+              "a graphics variant that another module serves was compiled");
+    Require(name, "repeated lookup", run(cache, {2, 1, 0}) == ids,
+            "a variant's module changed when others were compiled");
+  }
+  // Stored pipelines name modules by id, so a restart must choose the same ones in any order.
+  for (const auto order : {std::array<u32, 3>{0, 1, 2}, std::array<u32, 3>{2, 1, 0}}) {
+    PipelineCache cache(vulkan.RuntimeContext(), nullptr, store);
+    Require(name, "restart",
+            run(cache, order) == ids &&
+                std::ranges::all_of(PipelineCacheTestAccess::Compiled(cache), [](u32 count) { return count == 0u; }),
+            "a restart chose other modules or compiled one");
+  }
+  std::filesystem::remove_all(store.parent_path());
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
@@ -55166,7 +55719,7 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).pipeline};
+    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).Wait()};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);
@@ -62250,6 +62803,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--program-id-only") == 0) {
     VulkanHarness vulkan;
     CheckStableProgramIds(vulkan);
+    CheckSharedGraphicsModules(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
@@ -62595,6 +63149,8 @@ int main(int argc, char **argv) {
     vulkan.CheckPackedTextureComponents();
     CheckSigned16ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
+    vulkan.CheckFullWriter();
+    vulkan.CheckDepthWriter();
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, true>());
@@ -62695,6 +63251,11 @@ int main(int argc, char **argv) {
     for (const u32 words : {1u, 3u, 4u, 5u, 65u, 4096u, 4097u}) {
       RunCase(&vulkan, ScalarLoadsFromTable(words));
     }
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--workgroup-visibility-only") == 0) {
+    VulkanHarness vulkan;
+    CheckWorkgroupVisibility(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--mesh-walk-only") == 0) {
@@ -63301,6 +63862,8 @@ int main(int argc, char **argv) {
     vulkan.CheckImageFlips();
     vulkan.CheckSkippedTextureLevels();
     vulkan.CheckBgra16Readback();
+    vulkan.CheckFullWriter();
+    vulkan.CheckDepthWriter();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {
@@ -63448,6 +64011,7 @@ int main(int argc, char **argv) {
     CheckWaterfallFloorImageTable(vulkan);
     CheckMixedDimensionImageTable(vulkan);
     CheckSharedImageTables(vulkan);
+    CheckEitherImageDimension(vulkan);
     CheckHeapBesideSharedImageTable(vulkan);
     CheckClampedSiblingImageTable(vulkan);
     CheckLaneCountedImageTable(vulkan);
@@ -63643,6 +64207,7 @@ int main(int argc, char **argv) {
   CheckSharedIndirectBufferLoads(vulkan);
   CheckTwoLaneHelperCarry(vulkan);
   CheckMeshWalk(vulkan);
+  CheckWorkgroupVisibility(vulkan);
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
   if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
   if (vulkan.IsNvidia()) CheckNativeFloat16(vulkan);
@@ -63653,6 +64218,7 @@ int main(int argc, char **argv) {
   CheckWaterfallFloorImageTable(vulkan);
   CheckMixedDimensionImageTable(vulkan);
   CheckSharedImageTables(vulkan);
+  CheckEitherImageDimension(vulkan);
   CheckHeapBesideSharedImageTable(vulkan);
   CheckClampedSiblingImageTable(vulkan);
   CheckLaneCountedImageTable(vulkan);
@@ -63725,6 +64291,8 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckBgra16Readback();
+    vulkan.CheckFullWriter();
+    vulkan.CheckDepthWriter();
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);

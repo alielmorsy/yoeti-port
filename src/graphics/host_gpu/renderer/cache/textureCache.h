@@ -63,6 +63,8 @@ public:
 		bool          heap = false; // PS5: resolved for a resident image heap.
 		// A storage access consumed as an attachment clear, which needs no storage view.
 		bool          stencil_clear = false;
+		// A storage access that writes every texel of the image, so its old contents are not loaded.
+		bool          overwritten = false;
 		// PS5: set by FindImage.
 		ResolveStamp stamp;
 	};
@@ -312,6 +314,10 @@ private:
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
+	// Where a shader that reads this depth image can write some of its texels, instead of moving the
+	// image to an R32F one and back. Null unless it is a plain single-layer 32-bit depth image.
+	[[nodiscard]] vk::ImageView BeginDepthWrites(ImageId id);
+	void                        ApplyDepthWrites(ImageId id);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);

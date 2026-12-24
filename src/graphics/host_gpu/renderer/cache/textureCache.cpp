@@ -1848,7 +1848,11 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
 	const bool stale_alias = image.block_alias && (image.IsBufferModified() || image.IsCpuDirty());
-	RefreshImage(id);
+	if (desc.overwritten) {
+		TrackImage(id); // CommitGpuWrite ends the refresh.
+	} else {
+		RefreshImage(id);
+	}
 	if (!image.binding.is_target) { // This draw's own depth bind loads the clear.
 		ApplyMetaClears(id, desc.view_info.base_layer, desc.view_info.layer_count);
 	}
@@ -2004,6 +2008,30 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 		TrackImage(stencil_id);
 		CommitGpuWrite(m_slot_images[stencil_id]);
 	}
+}
+
+vk::ImageView TextureCache::BeginDepthWrites(ImageId id) {
+	std::scoped_lock lock {m_lock};
+	const auto&      image  = m_slot_images[id];
+	const auto       format = image.backing.format;
+	if (m_readback_storage_images || !image.registered || image.depth_id || !image.info.IsDepth() ||
+	    (format != vk::Format::eD32Sfloat && format != vk::Format::eD32SfloatS8Uint) ||
+	    image.backing.image_type != vk::ImageType::e2D || image.backing.samples != 1 ||
+	    image.backing.layers != 1 || image.backing.mip_levels != 1) {
+		return nullptr;
+	}
+	return m_blit_helper.BeginDepthWrites(image.backing.extent.width, image.backing.extent.height);
+}
+
+void TextureCache::ApplyDepthWrites(ImageId id) {
+	std::scoped_lock lock {m_lock};
+	auto&            image = m_slot_images[id];
+	EXIT_IF(!image.registered || image.depth_id);
+	TouchImage(image);
+	RefreshImage(id);
+	CommitGpuWrite(image);
+	TrackImageDownload(id, image);
+	m_blit_helper.ApplyDepthWrites(image);
 }
 
 void TextureCache::CommitGpuWrite(Image& image) {

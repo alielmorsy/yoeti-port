@@ -331,6 +331,29 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	bindings.shared_memory = {storage.Handle(), 0, size};
 }
 
+uint64_t g_full_writer = 0x1392aec03918cff7ull;
+
+// Marks the images g_full_writer's dispatch covers.
+static void FindOverwrittenImages(TextureCache& cache, const ShaderComputeInputInfo& input,
+                                  PreparedBindings& bindings) {
+	const auto& program = input.stage.module->info;
+	if (program.shader_hash != g_full_writer) [[likely]] return;
+	const auto threads = [&](uint32_t axis) {
+		return input.dispatch_thread_dimensions
+		           ? input.dispatch_threads_num[axis]
+		           : input.workgroup_counts[axis] * input.threads_num[axis];
+	};
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		auto& binding = bindings.images[i];
+		if (!program.info.images[i].written || !binding.image_id) continue;
+		const auto& info         = cache.GetImage(binding.image_id).info;
+		binding.desc.overwritten = info.resources == ImageSubresources {1, 1} && !info.IsVolume() &&
+		                           !info.HasMetadata() && !info.IsDepth() &&
+		                           info.extent == binding.desc.info.extent &&
+		                           threads(0) >= info.extent.width && threads(1) >= info.extent.height;
+	}
+}
+
 static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
                              const PreparedBindings&       bindings) {
 	const auto& images = input_info.stage.module->info.info.images;
@@ -543,6 +566,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
+	FindOverwrittenImages(m_context.GetTextureCache(), input_info, bindings);
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
@@ -620,7 +644,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
 	                                   std::max(input_info.threads_num[2], 1u);
@@ -654,6 +678,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                        [](const auto& r) { return r.written || r.atomic; });
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, writes_memory, false);
+	FinishDepthWrites();
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
 		const bool keeps_stencil = *masked == HtileFill::ClearDepth;
@@ -723,11 +748,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto vk_buffer = buffer.Native();
 	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
+	FinishDepthWrites();
 	ResetBindings();
 }
 

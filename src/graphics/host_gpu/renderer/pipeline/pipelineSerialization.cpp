@@ -45,7 +45,7 @@ struct Frame {
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
 // Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
 // same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 10;
+constexpr uint64_t kShaderStoreVersion = 11;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
@@ -270,6 +270,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			jobs.emplace_back([this, module, &log_slow,
 			                   &pipeline = m_compute_pipelines[module->id]] {
 				const auto job_start = std::chrono::steady_clock::now();
+				CreatePipelineLayouts(m_graphics, pipeline, {&module, 1});
 				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
 				log_slow(job_start, "compute", module->info.shader_hash, module->id);
 			});
@@ -373,6 +374,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 					break;
 				}
 				m_listed.insert(GraphicsPipelineKeyHash {}(key));
+				if (m_names_motion_target) key.NameMotionTarget();
 				const auto [entry, inserted] = m_graphics_pipelines.try_emplace(key);
 				if (inserted) {
 					pipelines.push_back(&entry->first);
@@ -490,6 +492,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (!complete()) {
 				return false;
 			}
+			if (m_names_motion_target) key.NameMotionTarget();
 			// WarmUp creates the pipeline once every record is loaded.
 			m_graphics_pipelines.try_emplace(key);
 			break;
@@ -669,6 +672,7 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		}
 		stages[i] = found->second;
 	}
+	CreatePipelineLayouts(m_graphics, pipeline, stages);
 	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	return true;
 }

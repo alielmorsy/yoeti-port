@@ -1010,6 +1010,17 @@ private:
 	uint32_t                                    count = 0;
 };
 
+// Whether no access of an image has an operand whose place follows from the dimension.
+static bool OnlyCoordinates(const ResourcePlan& program, uint32_t resource) {
+	return std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
+		return memory.kind == ResourceKind::Image && memory.resource == resource &&
+		       (memory.image_has_mip ||
+		        (memory.image_sample_flags &
+		         (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
+		          Decoder::ImageSampleFlagLodClamp)) != 0u);
+	});
+}
+
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
@@ -1204,12 +1215,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const bool leading_coordinates = (base.dimension == Decoder::ImageDimension::Dim2D ||
 		                                  base.dimension == Decoder::ImageDimension::Dim3D) &&
 		    leading(image_class.dimension, snapshot.images[exemplar]) &&
-		    std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
-			    return memory.kind == ResourceKind::Image && memory.resource == root_index &&
-			           (memory.image_has_mip || (memory.image_sample_flags &
-			               (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
-			                Decoder::ImageSampleFlagLodClamp)) != 0u);
-		    });
+		    OnlyCoordinates(program, root_index);
 		for (uint32_t candidate = 0; candidate < specialization.images.size(); candidate++) {
 			auto& image = specialization.images[candidate];
 			if (image.indirect_root != root_index) {
@@ -2015,13 +2021,36 @@ template <typename T> bool ServesShape(T compiled, const T& wanted) {
 	return compiled == wanted;
 }
 
+// The stride of the buffer that Ghost of Yotei binds in place of a missing one.
+constexpr uint32_t StandInStride = 8u;
+
+bool EitherDimension(const ResourceSpecialization::Image& image) {
+	return image.indirect_search_iterations == ImageResource::EitherDimension;
+}
+
+// Whether a vertex program's image can be bound as both 2D and 3D: a direct one that the program
+// samples as 3D, whose first two coordinates a 2D image reads.
+bool TakesEitherDimension(const ResourcePlan& program, uint32_t resource,
+                          const ResourceSpecialization::Image& image) {
+	using Dimension  = Decoder::ImageDimension;
+	const auto& base = program.info.images[resource];
+	const auto* source = Source(program, base.source);
+	return program.stage == ShaderType::Vertex && source != nullptr && !source->indirect_descriptor &&
+	       image.indirect_root == NoRoot && base.dimension == Dimension::Dim3D &&
+	       base.resource_class == ImageResourceClass::Sampled && base.mip_mode != ImageMipMode::Dynamic &&
+	       (image.dimension == Dimension::Dim2D || image.dimension == Dimension::Dim3D) && !image.cube &&
+	       !image.fmask && OnlyCoordinates(program, resource);
+}
+
 // Whether a module that selects from an image table serves a descriptor that needs none: without
-// keys, every selection takes the root.
+// keys, every selection takes the root. An image bound as either dimension serves both.
 bool ServesDirectImage(const ResourceSpecialization::Image& compiled,
                        const ResourceSpecialization::Image& wanted, uint32_t root,
                        const ResourceSnapshot* snapshot) {
 	if (compiled.indirect_root != root || compiled.heap || wanted.indirect_root != NoRoot) return false;
 	auto shape = compiled;
+	if (EitherDimension(compiled) && wanted.dimension == Decoder::ImageDimension::Dim3D)
+		shape.dimension = wanted.dimension;
 	shape.indirect_root = NoRoot;
 	shape.indirect_mapping_offset = shape.indirect_search_iterations = 0u;
 	// A direct image omits a swizzle that only fills the channels its format lacks.
@@ -2045,9 +2074,9 @@ std::vector<std::vector<uint32_t>> TableChildren(const std::vector<T>& resources
 bool CanPad(const ResourceSpecialization::Buffer&) {
 	return true;
 }
-// A heap's entries are its kinds.
+// A heap's entries are its kinds, and either dimension has one.
 bool CanPad(const ResourceSpecialization::Image& root) {
-	return !root.heap;
+	return !root.heap && !EitherDimension(root);
 }
 
 // The entries of a table that one access of the shader serves alike.
@@ -2111,9 +2140,10 @@ std::vector<TableKeys> Tables(const ResourcePlan& program, const ResourceSpecial
 			if (!tables.empty()) tables.back().length = root.indirect_mapping_offset - tables.back().offset;
 			tables.push_back({kind, i, root.indirect_mapping_offset, NoRoot});
 			const auto steps = root.indirect_search_iterations;
-			last_bound       = steps == 0u ? NoRoot : (2u << steps) - 1u;
+			last_bound       = steps == 0u || steps >= 31u ? NoRoot : (2u << steps) - 1u;
 			if constexpr (requires { root.heap; }) {
 				if (root.heap) last_bound = 3u;
+				if (EitherDimension(root)) last_bound = 1u;
 			}
 		}
 	};
@@ -2255,11 +2285,22 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 			if (ordinal != 0u) ordinal = places[table.kind][table.root][ordinal - 1u];
 		}
 	}
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (!EitherDimension(compiled.images[i]) || EitherDimension(wanted.images[i])) continue;
+		// The dimension that is not read stays null.
+		const bool volume = wanted.images[i].dimension == Decoder::ImageDimension::Dim3D;
+		flat[compiled.images[i].indirect_mapping_offset] = volume ? 1u : 0u;
+		if (volume) {
+			const auto child = TableChildren(compiled.images, program.info.images.size())[i].front();
+			std::swap(snapshot.images[i], snapshot.images[child]);
+		}
+	}
 }
 
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
-                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization) {
+                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,
+                          bool stand_ins) {
 	const auto& info   = program.info;
 	auto        merged = specialization;
 	auto        keys   = Tables(program, specialization, FlatSize(snapshot));
@@ -2318,9 +2359,38 @@ void MergeSpecializations(const ResourcePlan& program,
 			else if (table.length != NoRoot) found->length = std::max(found->length, table.length);
 		}
 	}
+	if (stand_ins) {
+		for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+			auto& buffer = merged.buffers[i];
+			if (buffer.packed_stride == StandInStride && PlainStride(program, i, buffer))
+				buffer.packed_stride = BufferResource::RuntimeStride;
+		}
+	}
+	for (uint32_t i = 0; i < info.images.size(); ++i) {
+		auto& image = merged.images[i];
+		if (!TakesEitherDimension(program, i, image)) continue;
+		auto other      = image;
+		other.dimension = image.dimension == Decoder::ImageDimension::Dim2D ? Decoder::ImageDimension::Dim3D
+		                                                                    : Decoder::ImageDimension::Dim2D;
+		if (!stand_ins && std::ranges::none_of(known, [&](const auto* variant) { return variant->images[i] == other; }))
+			continue;
+		image.dimension                  = Decoder::ImageDimension::Dim2D;
+		image.indirect_root              = i;
+		image.indirect_search_iterations = ImageResource::EitherDimension;
+	}
+	if (known.empty() && merged == specialization) return;
 	const auto pad = [](auto& ours, const auto& kinds) {
 		ours.resize(kinds.size());
-		for (size_t root = 0; root < kinds.size(); ++root) {
+		for (uint32_t root = 0; root < kinds.size(); ++root) {
+			if constexpr (requires { ours[root].heap; }) {
+				if (EitherDimension(ours[root])) {
+					auto volume      = ours[root];
+					volume.dimension = Decoder::ImageDimension::Dim3D;
+					volume.indirect_mapping_offset = volume.indirect_search_iterations = 0u;
+					ours.push_back(volume);
+					continue;
+				}
+			}
 			for (const auto& kind: kinds[root])
 				ours.insert(ours.end(), CanPad(ours[root]) ? TableCapacity(kind.count) : kind.count, *kind.shape);
 		}
@@ -2328,7 +2398,8 @@ void MergeSpecializations(const ResourcePlan& program,
 	pad(merged.buffers, buffer_kinds);
 	if (std::ranges::none_of(merged.images, &ResourceSpecialization::Image::fmask)) pad(merged.images, image_kinds);
 	// The keys need the same room, and a search enough steps for it.
-	uint32_t next = NoRoot;
+	// Tables follow the words that the program reads itself.
+	uint32_t next = keys.empty() ? static_cast<uint32_t>(program.srt_reads.size()) : NoRoot;
 	for (const auto& table: keys) next = std::min(next, table.offset);
 	const auto place = [&](uint32_t kind, auto& resources, size_t roots) {
 		for (uint32_t i = 0; i < roots; ++i) {

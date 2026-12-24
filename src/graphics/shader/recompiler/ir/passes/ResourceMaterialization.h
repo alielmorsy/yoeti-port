@@ -92,10 +92,15 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 
 // Changes a specialization that needs a new module so that the module also serves the known ones as
 // far as it can: an empty buffer takes the shape they have for it, strides that differ are taken at
-// runtime, and indirect tables get room to grow. The module serves the original either way.
+// runtime, and indirect tables get room to grow. A vertex program's image that is 2D here and 3D there
+// is bound as both. The module serves the original either way.
+// With stand_ins, the game is known to bind something else in place of what a draw lacks, so images
+// that the program samples as 3D are bound as both before a second variant asks, and the stride of a
+// stand-in buffer is taken at runtime.
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
-                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization);
+                          const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,
+                          bool stand_ins = false);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

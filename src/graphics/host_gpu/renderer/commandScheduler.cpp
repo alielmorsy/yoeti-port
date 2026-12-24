@@ -34,16 +34,16 @@ namespace {
 }
 
 struct QueuedSubmit {
-	GraphicContext*   graphics;
-	vk::CommandBuffer buffer;
-	SubmitInfo        submit;
-	uint64_t          tick;
+	GraphicContext*                  graphics;
+	std::array<vk::CommandBuffer, 2> buffers; // The first may be null.
+	SubmitInfo                       submit;
+	uint64_t                         tick;
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
 // Also called by the CommandRecorder's thread.
 void QueueSubmit(const void* data) {
-	const auto& [graphics, buffer, submit, tick] = *static_cast<const QueuedSubmit*>(data);
+	const auto& [graphics, buffers, submit, tick] = *static_cast<const QueuedSubmit*>(data);
 
 	vk::TimelineSemaphoreSubmitInfo timeline_info {};
 	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
@@ -56,8 +56,8 @@ void QueueSubmit(const void* data) {
 	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
 	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
 	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-	submit_info.commandBufferCount   = 1;
-	submit_info.pCommandBuffers      = &buffer;
+	submit_info.commandBufferCount   = buffers[0] ? 2 : 1;
+	submit_info.pCommandBuffers      = buffers[0] ? &buffers[0] : &buffers[1];
 	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
@@ -765,17 +765,20 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 
 	m_gpu_timer.EndBuffer();
 	m_command.End();
+	const auto first = RecordFirst();
 	EXIT_IF(m_graphics.queue == nullptr);
 
 	// Only one thread at a time submits a scheduler's work, so ticks follow the order of submission.
 	const auto tick = m_master.NextTick();
 	submit.AddSignal(m_master.Handle(), tick);
-	const QueuedSubmit work {&m_graphics, m_command.m_buffer, submit, tick};
+	const QueuedSubmit work {&m_graphics, {first, m_command.m_buffer}, submit, tick};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit, &work, sizeof(work));
 	} else {
 		// A presented frame was drawn by the submissions before it.
-		CommandRecorder::SyncQueue();
+		if (submit.after_recorded) {
+			CommandRecorder::SyncQueue();
+		}
 		QueueSubmit(&work);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
@@ -784,11 +787,34 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	return tick;
 }
 
+vk::CommandBuffer CommandScheduler::RecordFirst() {
+	if (m_first_barriers.empty()) {
+		return nullptr;
+	}
+	const auto buffer = m_command_pool.Commit();
+	// The recorder's thread records the main buffer, of the same pool. It gets this one after that.
+	if (m_recorded) {
+		CommandRecorder::Route(buffer);
+	}
+	const vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+	RequireVulkanSuccess(buffer.begin(&begin), "begin first commands");
+	vk::DependencyInfo dependency {};
+	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_first_barriers.size());
+	dependency.pImageMemoryBarriers    = m_first_barriers.data();
+	buffer.pipelineBarrier2(dependency);
+	RequireVulkanSuccess(buffer.end(), "end first commands");
+	m_first_barriers.clear();
+	return buffer;
+}
+
 uint64_t CommandScheduler::SubmitBatched2(SubmitInfo submit) {
 	if (!m_command.IsInvalid()) {
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;
+	}
+	if (const auto first = RecordFirst(); first) {
+		m_pending_buffers.insert(m_pending_buffers.begin(), first);
 	}
 	EXIT_IF(m_pending_buffers.empty() && submit.num_wait_semaphores == 0 &&
 	        submit.num_signal_semaphores == 0);

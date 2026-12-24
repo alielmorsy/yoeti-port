@@ -75,6 +75,12 @@ private:
 	bool m_outer;
 };
 
+// Binds the pipeline that `wait(pipeline)` returns. Where commands are recorded by the worker, it is
+// the worker that waits, so the caller goes on while the pipeline is built. `pipeline` must live until
+// the worker has passed the bind.
+void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
+                   VkPipeline (*wait)(const void* pipeline), const void* pipeline);
+
 // The counters since the last call. On the recording thread.
 void Print(FILE* out, double seconds, uint64_t frames);
 
