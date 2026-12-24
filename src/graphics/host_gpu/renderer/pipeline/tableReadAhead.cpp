@@ -98,6 +98,7 @@ struct TableReadAhead::Shader {
 	std::atomic<uint32_t>            user_data_count {0};
 	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
 	std::atomic<uint32_t>            misses {0};
+	uint32_t                         skips = 0; // Helper only.
 };
 
 struct TableReadAhead::Result {
@@ -327,6 +328,18 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		return false;
 	}
 	auto* const result = &m_results[slot];
+	const auto  compare = [&] {
+		const std::span words {result->words};
+		size_t          first = 0;
+		for (const auto& [address, count]: result->ranges) {
+			const auto now = m_memory.compare(address, words.subspan(first, count));
+			if (now != Words::Same) {
+				return now;
+			}
+			first += count;
+		}
+		return Words::Same;
+	};
 	const bool  timed  = m_tick_taken++ % TimedInterval == 0;
 	const auto  start  = timed ? Clock::now() : Clock::time_point {};
 	const bool taken = [&] {
@@ -344,18 +357,12 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 			m_counts.other_inputs++;
 			return false;
 		}
-		const std::span words {result->words};
-		m_counts.words += words.size();
-		size_t first = 0;
-		for (const auto& [address, count]: result->ranges) {
-			const auto now = m_memory.compare(address, words.subspan(first, count));
-			if (now != Words::Same) {
-				(now == Words::Changed ? m_counts.changed : m_counts.gpu_written)++;
-				return false;
-			}
-			first += count;
+		m_counts.words += result->words.size();
+		const auto now = compare();
+		if (now != Words::Same) {
+			(now == Words::Changed ? m_counts.changed : m_counts.gpu_written)++;
 		}
-		return true;
+		return now == Words::Same;
 	}();
 	if (timed) {
 		m_counts.compare_ns += ElapsedNs(start) * TimedInterval;
@@ -370,7 +377,10 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		       a.gpu_srt_words == b.gpu_srt_words && a.user_data == b.user_data &&
 		       a.specialization_reads == b.specialization_reads && a.uniform_fill == b.uniform_fill &&
 		       result->specialization == m_check_specialization;
-		if (!good && m_counts.wrong++ == 0) {
+		// The guest may have changed a word since the comparison; then the two may differ.
+		if (!good && compare() != Words::Same) {
+			m_counts.changed++;
+		} else if (!good && m_counts.wrong++ == 0) {
 			std::fprintf(stderr, "TableReadAhead: wrong result, shader 0x%016llx\n",
 			             static_cast<unsigned long long>(plan.shader_hash));
 		}
@@ -673,7 +683,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoProgram);
 		return;
 	}
-	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++m_tick % RetryInterval != 0) {
+	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) {
 		Count(Skipped);
 		return;
 	}

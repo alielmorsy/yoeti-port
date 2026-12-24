@@ -128,7 +128,6 @@ private:
 
 	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue.
 	std::unique_ptr<Log>         m_log;       // Helper only.
-	uint32_t                     m_tick = 0;  // Helper only.
 
 	std::mutex                        m_mutex;
 	std::condition_variable_any       m_ready;

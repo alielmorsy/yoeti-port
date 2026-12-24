@@ -40,12 +40,14 @@ struct Guest {
 	static inline std::shared_mutex     mutex;
 	static inline uint64_t              gpu_written = 0;
 	static inline bool                  blind       = false; // Compare finds no difference.
+	static inline uint64_t              racing      = 0;     // Changes right after it compared equal.
 	static inline std::atomic<uint32_t> slow_reads {0};
 
 	static void Reset() {
 		words.assign(GuestSize / 4u, 0u);
 		gpu_written = 0;
 		blind       = false;
+		racing      = 0;
 		slow_reads  = 0;
 	}
 	static void Write(uint64_t address, std::span<const uint32_t> data) {
@@ -72,10 +74,13 @@ struct Guest {
 			return Words::GpuWritten;
 		}
 		std::vector<uint32_t> now(expected.size());
-		return blind || (Read(address, now.data(), expected.size_bytes()) &&
-		                 std::ranges::equal(now, expected))
-		           ? Words::Same
-		           : Words::Changed;
+		const bool same = blind || (Read(address, now.data(), expected.size_bytes()) &&
+		                            std::ranges::equal(now, expected));
+		if (same && racing == address) {
+			racing = 0;
+			Write(address + 8u, std::array {0x55u});
+		}
+		return same ? Words::Same : Words::Changed;
 	}
 	static uint64_t KYTY_SYSV_ABI Serve(uint64_t, uint64_t address) {
 		uint32_t word = 0;
@@ -314,6 +319,84 @@ void TestOtherInputs() {
 	Check(counts.other_inputs == 2u && counts.other_program == 2u && counts.wrong == 1u,
 	      "wrong inputs were not counted");
 	ahead.End(true);
+}
+
+// The group counts of a dispatch, or where the GPU finds them, belong to the inputs. In check mode a
+// word that changes after the comparison is a change, not a wrong result.
+void TestDispatchInputs() {
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, true);
+	Learn(ahead, plan, ShaderA);
+	auto commands = Dispatches(8);
+	for (uint32_t i = 8; i < 10u; ++i) {
+		commands.Compute(ShaderA, Table(i));
+		commands.work.push_back(reinterpret_cast<const uint32_t*>(commands.base) + commands.words.size());
+		commands.Packet(Pm4::IT_DISPATCH_INDIRECT, {static_cast<uint32_t>(OtherAt),
+		                                            static_cast<uint32_t>(OtherAt >> 32u), 1u});
+	}
+	const auto list = ahead.Submit(0, commands.Store());
+	Check(Await(ahead).read == 6u, "a dispatch was not read");
+	ahead.Begin(list.get());
+	const auto take = [&](uint32_t index, std::array<uint32_t, 3> groups, uint64_t args) {
+		const std::array user_data {static_cast<uint32_t>(Table(index)),
+		                            static_cast<uint32_t>(Table(index) >> 32u)};
+		auto runtime = DirectRuntime(user_data, ShaderA);
+		runtime.workgroup_counts      = groups;
+		runtime.indirect_args_address = args;
+		Taken taken;
+		ahead.NextPacket(commands.work[index], args != 0 ? Pm4::IT_DISPATCH_INDIRECT : Pm4::IT_DISPATCH_DIRECT);
+		return ahead.Take(plan, runtime, taken.resources, taken.specialization);
+	};
+	Check(take(4, {1u, 1u, 1u}, 0), "equal group counts were rejected");
+	Check(!take(5, {1u, 2u, 1u}, 0), "other group counts were accepted");
+	Check(take(8, {}, OtherAt), "an indirect dispatch was rejected");
+	Check(!take(9, {}, OtherAt + 0x10u), "other indirect arguments were accepted");
+	Guest::racing = Table(6);
+	Check(!take(6, {1u, 1u, 1u}, 0), "a table that changed meanwhile was used in check mode");
+	Check(take(7, {1u, 1u, 1u}, 0), "a table was rejected without a reason");
+	const auto counts = ahead.TakeCounts();
+	Check(counts.other_inputs == 2u && counts.used == 3u, "the inputs of dispatches were not counted");
+	Check(counts.wrong == 0u && counts.changed == 1u, "a change during the check counted as a wrong result");
+	ahead.End(true);
+}
+
+// Sixteen shaders fail at first, and one of them always. The others must come back.
+void TestRetryReachesEveryShader() {
+	Guest::Reset();
+	StoreTables();
+	constexpr uint32_t shaders = 16;
+	const auto         plan    = TablePlan(ShaderType::Compute);
+	TableReadAhead     ahead(TestMemory, false);
+	Commands           commands {ListAt};
+	for (uint32_t i = 0; i < Leads; ++i) {
+		commands.Compute(ShaderA + 0x10000u, Table(0));
+		commands.Dispatch();
+	}
+	const auto table = [](uint32_t i) { return i == shaders - 1u ? uint64_t {0xdead00000000ull} : Table(i); };
+	for (uint32_t i = 0; i < shaders; ++i) {
+		Learn(ahead, plan, ShaderA + i * 0x100u);
+		commands.Compute(ShaderA + i * 0x100u, table(i));
+		commands.Dispatch();
+	}
+	const auto                    stored = commands.Store();
+	std::array<uint32_t, shaders> used {};
+	for (uint32_t round = 0; round < 64u; ++round) {
+		const auto list = ahead.Submit(0, stored);
+		Await(ahead);
+		ahead.Begin(list.get());
+		for (uint32_t i = 0; i < shaders; ++i) {
+			if (round < 4u) Guest::Write(Table(i) + 8u, std::array {1000u + round * shaders + i});
+			Taken taken;
+			ahead.NextPacket(commands.work[Leads + i], Pm4::IT_DISPATCH_DIRECT);
+			used[i] += Take(ahead, plan, ShaderA + i * 0x100u, table(i), taken) ? 1u : 0u;
+		}
+		ahead.End(true);
+	}
+	const auto back = std::ranges::count_if(used, [](uint32_t count) { return count >= 40u; });
+	std::printf("TableReadAheadTests: %d of %u shaders came back\n", static_cast<int>(back), shaders - 1u);
+	Check(back == shaders - 1u, "a shader that is useful again was never tried");
 }
 
 // Tables and buffers nothing maps, a check that fails in the helper, and lists of garbage: only the
@@ -561,6 +644,8 @@ void TestMissesAndLoad() {
 int main() {
 	for (const bool check: {false, true}) TestUsedAndRejected(check);
 	TestOtherInputs();
+	TestDispatchInputs();
+	TestRetryReachesEveryShader();
 	TestBadMemory();
 	TestPackets();
 	TestStopAndOvertaking();
