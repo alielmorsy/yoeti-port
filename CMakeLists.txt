@@ -189,6 +189,10 @@ endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
+option(KYTY_ENABLE_LTO "Optimize the emulator across source files (ThinLTO, clang-cl only)" OFF)
+option(KYTY_PGO_GENERATE "Build an emulator that writes a profile when its window is closed (clang-cl only)" OFF)
+set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata to optimize the emulator with (clang-cl only)")
+
 config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
@@ -240,6 +244,43 @@ if(TARGET OpenAL AND CLANG)
 	endif()
 endif()
 add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common")
+
+# Only the emulator's own code; third-party libraries keep their flags.
+set(kyty_optimize_options "")
+if(KYTY_ENABLE_LTO)
+	list(APPEND kyty_optimize_options -flto=thin)
+	# Every link job keeps several modules in memory.
+	target_link_options(common INTERFACE /opt:lldltojobs=4)
+endif()
+if(KYTY_PGO_GENERATE)
+	# Value profiling would call the runtime in the fault path. Promoted counters are only stored when
+	# a loop ends, which the emulator's threads never do.
+	list(APPEND kyty_optimize_options -fprofile-generate
+		"SHELL:-mllvm -disable-vp=true" "SHELL:-mllvm -do-counter-promotion=false")
+	execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+		OUTPUT_VARIABLE kyty_clang_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+	file(TO_CMAKE_PATH "${kyty_clang_resource_dir}" kyty_clang_resource_dir)
+	target_link_options(common INTERFACE "/libpath:${kyty_clang_resource_dir}/lib/windows")
+elseif(KYTY_PGO_PROFILE)
+	list(APPEND kyty_optimize_options "-fprofile-use=${KYTY_PGO_PROFILE}" "SHELL:-mllvm -disable-vp=true")
+endif()
+if(kyty_optimize_options AND NOT KYTY_CLANG_CL)
+	message(FATAL_ERROR "KYTY_ENABLE_LTO, KYTY_PGO_GENERATE and KYTY_PGO_PROFILE need clang-cl")
+endif()
+target_compile_options(common PRIVATE ${kyty_optimize_options})
+if(kyty_optimize_options)
+	# Guest entry and exit, fibers, signal contexts and the start of the fault path: always the plain build.
+	set_source_files_properties(
+		"${KYTY_SOURCE_DIR}/common/hostException.cpp"
+		"${KYTY_SOURCE_DIR}/kernel/pthread.cpp"
+		"${KYTY_SOURCE_DIR}/libs/libC.cpp"
+		"${KYTY_SOURCE_DIR}/libs/libKernel.cpp"
+		"${KYTY_SOURCE_DIR}/loader/guestInstructionPatcher.cpp"
+		"${KYTY_SOURCE_DIR}/loader/runtimeLinker.cpp"
+		"${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
+		DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" "${KYTY_SOURCE_DIR}/common"
+		PROPERTIES COMPILE_OPTIONS "-fno-lto;-fno-profile-generate;-fno-profile-use")
+endif()
 
 file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/libs/*.cpp"
@@ -461,6 +502,7 @@ endfunction()
 add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
 target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
+target_compile_options(kyty_emulator_core PRIVATE ${kyty_optimize_options})
 configure_macos_guest_address_space(kyty_emulator_core)
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
@@ -1056,6 +1098,7 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp")
+target_compile_options(kyty_emulator PRIVATE ${kyty_optimize_options})
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

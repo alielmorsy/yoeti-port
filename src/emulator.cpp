@@ -27,9 +27,17 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
+#include <system_error>
 #include <thread>
+
+#if defined(__LLVM_INSTR_PROFILE_GENERATE)
+extern "C" void __llvm_profile_set_filename(const char* name);
+extern "C" int  __llvm_profile_write_file(void);
+#endif
 
 namespace Emulator {
 
@@ -134,6 +142,22 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 	}
 }
 
+#if defined(__LLVM_INSTR_PROFILE_GENERATE)
+// The counters only grow, so the newest file has everything. Each write gets a name of its own: the
+// runtime appends to a file it knows, and a process that dies here leaves the older files whole.
+static void WriteProfile() {
+	static std::mutex mutex;
+	static int        number = 0;
+	std::lock_guard   lock(mutex);
+	std::error_code   error;
+	std::filesystem::create_directories("_Profile", error);
+	__llvm_profile_set_filename(fmt::format("_Profile/%p-{:03}.profraw", number++).c_str());
+	if (__llvm_profile_write_file() != 0) {
+		Log::WriteToConsoleAndLog("Could not write the profile to _Profile\n");
+	}
+}
+#endif
+
 static void Execute(const std::filesystem::path& game_patch) {
 	std::thread([game_patch] {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
@@ -175,6 +199,18 @@ void Run(const RunOptions& options) {
 	// Guest threads are still running, so skip KytyClose() and only flush emergency state.
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
+
+#if defined(__LLVM_INSTR_PROFILE_GENERATE)
+	// The profile runtime only writes at a normal exit, which quick_exit skips.
+	ok = at_quick_exit(WriteProfile);
+	EXIT_NOT_IMPLEMENTED(ok != 0);
+	std::thread([] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(30));
+			WriteProfile();
+		}
+	}).detach();
+#endif
 
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
