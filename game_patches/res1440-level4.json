@@ -1,0 +1,39 @@
+{
+  "name": "Ghost of Yotei",
+  "id": "PPSA26344",
+  "version": "01.512.000",
+  "process": "eboot.bin",
+  "credits": "Based on github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou), commit aa70b0edd6bdc3ec0ccba5de708760ce2ddd10b2, src/launcher/mods/PPSA26344.json: render1080 (index changed), ladder4 values in row 0, sun3",
+  "mods": [
+    {
+      "name": "Lock render size at 2560x1440",
+      "memory": [
+        {
+          "offset": "D5E33C",
+          "off": "8B8B48783200",
+          "on": "B90A00000090"
+        }
+      ]
+    },
+    {
+      "name": "LOD scale 0.7",
+      "memory": [
+        {
+          "offset": "1F9BFC4",
+          "off": "0000803F",
+          "on": "3333333F"
+        }
+      ]
+    },
+    {
+      "name": "Sun shadows: 3 views instead of 4",
+      "memory": [
+        {
+          "offset": "1F9BFC8",
+          "off": "00000000",
+          "on": "FFFFFFFF"
+        }
+      ]
+    }
+  ]
+}

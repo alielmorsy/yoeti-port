@@ -1,0 +1,79 @@
+{
+  "name": "Ghost of Yotei",
+  "id": "PPSA26344",
+  "version": "01.512.000",
+  "process": "eboot.bin",
+  "credits": "Resolution lock from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou), commit f2e5a0034c4c11c52f6ec583e5775a19eaddbea9, src/launcher/mods/PPSA26344.json, mod render1080; 30 FPS cap of the Quality mode removed (own work)",
+  "mods": [
+    {
+      "name": "Size table: at most 2560x1440, last entry 1792x1008",
+      "memory": [
+        {
+          "offset": "1A785E0",
+          "off": "000F000070080000800E000028080000000E0000E0070000800D000098070000000D000050070000800C000008070000000C0000C0060000800B000078060000000B000030060000800A0000E8050000000A0000A00500008009000058050000000900001005000080080000C804000000080000800400008007000038040000",
+          "on": "000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A0050000000A0000A00500008009000058050000000900001005000080080000C8040000000800008004000000070000F0030000"
+        }
+      ]
+    },
+    {
+      "name": "Output 2560x1440",
+      "memory": [
+        {
+          "offset": "D5C5D2",
+          "off": "48B9000F000070080000",
+          "on": "48B9000A0000A0050000"
+        },
+        {
+          "offset": "D5CA0A",
+          "off": "C705DC625A0470080000",
+          "on": "C705DC625A04A0050000"
+        },
+        {
+          "offset": "D5CA14",
+          "off": "C70572EA2704000F0000",
+          "on": "C70572EA2704000A0000"
+        },
+        {
+          "offset": "D5E3C4",
+          "off": "817B24000F0000",
+          "on": "817B24000A0000"
+        },
+        {
+          "offset": "D5E3CD",
+          "off": "817B2870080000",
+          "on": "817B28A0050000"
+        },
+        {
+          "offset": "D5E445",
+          "off": "48BA000F000070080000",
+          "on": "48BA000A0000A0050000"
+        }
+      ]
+    },
+    {
+      "name": "Lock render size at 1792x1008",
+      "memory": [
+        {
+          "offset": "D5E33C",
+          "off": "8B8B48783200",
+          "on": "B90F00000090"
+        }
+      ]
+    },
+    {
+      "name": "Unlock 30 FPS flip rate in Quality mode (60 FPS)",
+      "memory": [
+        {
+          "offset": "D5E86E",
+          "off": "0FB683077532008D740001",
+          "on": "0FB6830775320089C69090"
+        },
+        {
+          "offset": "D5E821",
+          "off": "0FB6B307753200FFC6",
+          "on": "0FB6B3077532009090"
+        }
+      ]
+    }
+  ]
+}
