@@ -42,6 +42,7 @@ struct Guest {
 	static inline bool                  blind       = false; // Compare finds no difference.
 	static inline uint64_t              racing      = 0;     // Changes right after it compared equal.
 	static inline std::atomic<uint32_t> slow_reads {0};
+	static inline std::atomic_bool      hold {false}; // A read of Slow lasts until this ends.
 
 	static void Reset() {
 		words.assign(GuestSize / 4u, 0u);
@@ -58,7 +59,8 @@ struct Guest {
 		EXIT_IF(address == Trap);
 		if (address == Slow) {
 			slow_reads++;
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			do std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			while (hold);
 			std::memset(data, 0, size);
 			return true;
 		}
@@ -176,7 +178,7 @@ constexpr uint64_t OtherAt = GuestBase + 0x8000;
 constexpr uint64_t TableAt = GuestBase + 0x40000;
 constexpr uint64_t ShaderA = 0x2000000100ull;
 constexpr uint64_t ShaderB = 0x2000000200ull;
-constexpr uint32_t Leads   = 4; // The first dispatches the helper leaves alone.
+constexpr uint32_t Leads   = 0; // Nothing is left alone in a list that has not begun.
 constexpr uint32_t Total   = 12;
 
 uint64_t Table(uint32_t index) { return TableAt + uint64_t {index} * 0x100u; }
@@ -337,7 +339,7 @@ void TestDispatchInputs() {
 		                                            static_cast<uint32_t>(OtherAt >> 32u), 1u});
 	}
 	const auto list = ahead.Submit(0, commands.Store());
-	Check(Await(ahead).read == 6u, "a dispatch was not read");
+	Check(Await(ahead).read == 10u, "a dispatch was not read");
 	ahead.Begin(list.get());
 	const auto take = [&](uint32_t index, std::array<uint32_t, 3> groups, uint64_t args) {
 		const std::array user_data {static_cast<uint32_t>(Table(index)),
@@ -424,7 +426,7 @@ void TestBadMemory() {
 	Taken taken;
 	for (uint32_t i = 0; i < commands.work.size(); ++i) {
 		ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
-		Check(Take(ahead, plan, ShaderA, i == 7u ? Table(9) : Table(i), taken) == (i == 7u),
+		Check(Take(ahead, plan, ShaderA, i == Leads + 3u ? Table(9) : Table(i), taken) == (i == Leads + 3u),
 		      "a result came out of unmapped memory");
 	}
 	ahead.End(true);
@@ -531,7 +533,7 @@ void TestPackets() {
 	const auto user = [](uint32_t table) {
 		return std::array {static_cast<uint32_t>(Table(table)), static_cast<uint32_t>(Table(table) >> 32u)};
 	};
-	expect(called.work[4], Pm4::IT_DISPATCH_DIRECT, compute, ShaderA, user(10), true);
+	expect(called.work[Leads], Pm4::IT_DISPATCH_DIRECT, compute, ShaderA, user(10), true);
 	expect(last.work[0], Pm4::IT_DISPATCH_DIRECT, compute, ShaderA, user(10), true);
 	expect(last.work[1], Pm4::IT_DRAW_INDEX_AUTO, pixel, ShaderB, user(21), true);
 	expect(last.work[1], Pm4::IT_DRAW_INDEX_AUTO, vertex, ShaderC, merged, true);
@@ -584,6 +586,138 @@ void TestStopAndOvertaking() {
 	Check(Await(second).cut_lists == 1u && Guest::slow_reads < 1000u, "a finished list was read on");
 }
 
+// In a list the GPU thread is already working on, the next few dispatches are left to it.
+void TestLead() {
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	Commands first {OtherAt};
+	first.Compute(ShaderA, Slow);
+	first.Dispatch();
+	Guest::hold = true;
+	(void)ahead.Submit(1, first.Store());
+	while (Guest::slow_reads == 0) std::this_thread::yield();
+	const auto commands = Dispatches();
+	const auto list     = ahead.Submit(0, commands.Store());
+	ahead.Begin(list.get());
+	ahead.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+	Guest::hold = false;
+	const auto counts = Await(ahead, 2);
+	Check(counts.passed == 5u && counts.read == Total - 5u, "the helper did not keep its distance");
+	Taken taken;
+	Check(!Take(ahead, plan, ShaderA, Table(0), taken), "a dispatch the helper left alone had a result");
+	ahead.NextPacket(commands.work[5], Pm4::IT_DISPATCH_DIRECT);
+	Check(Take(ahead, plan, ShaderA, Table(5), taken), "the first dispatch after the lead had no result");
+	ahead.End(true);
+}
+
+// Shaders with an image heap: the helper expects the view the GPU thread got last, and the GPU thread
+// acquires the heap itself. Another view, or none, rejects the result; a table that only grew does not.
+void TestImageHeaps(bool check) {
+	constexpr uint64_t HeapsAt = GuestBase + 0x60000;
+	constexpr uint32_t count   = 12;
+	struct Heaps final: IR::ImageHeapSource {
+		std::array<uint64_t, count>                         slots {};
+		std::array<std::vector<IR::DescriptorValue>, count> kinds;
+		uint32_t                                            declined = UINT32_MAX;
+		uint32_t                                            acquired = 0;
+		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
+			const auto index = static_cast<uint32_t>((request.base - HeapsAt) / 0x400u);
+			++acquired;
+			if (index >= count || index == declined) return false;
+			view = {.slots      = slots[index],
+			        .slot_count = static_cast<uint32_t>(request.size / 4u),
+			        .kinds      = kinds[index]};
+			return true;
+		}
+	} heaps;
+	Guest::Reset();
+	const auto store = [&](uint32_t index, uint32_t entries) {
+		Guest::Write(Table(index), std::array {static_cast<uint32_t>(HeapsAt + index * 0x400u),
+		                                       static_cast<uint32_t>(HeapsAt >> 32u) | 32u << 16u, entries, 0x31016facu});
+	};
+	for (uint32_t i = 0; i < count; ++i) {
+		heaps.slots[i] = 0x7000000000ull + i * 0x10000u;
+		heaps.kinds[i] = {{ImageTableEntry(0x100u), 8u}};
+		store(i, 4u + i);
+	}
+	const auto     plan = IR::ExtractResourcePlan(ImageTableProgram());
+	TableReadAhead ahead(TestMemory, check);
+	Learn(ahead, plan, ShaderA);
+	const auto commands = Dispatches(count);
+	const auto stored   = commands.Store();
+	// Returns which dispatches used a result; a used one equals what the GPU thread finds.
+	const auto run = [&](auto&& change, uint64_t read) {
+		const auto list   = ahead.Submit(0, stored);
+		const auto counts = Await(ahead);
+		Check(counts.read == read && counts.read + counts.gave_up == count, "stages with a heap were not read");
+		change();
+		ahead.Begin(list.get());
+		uint32_t used = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			const std::array user_data {static_cast<uint32_t>(Table(i)), static_cast<uint32_t>(Table(i) >> 32u)};
+			constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+			auto runtime             = DirectRuntime(user_data, ShaderA);
+			runtime.workgroup_counts = groups;
+			runtime.image_heap       = ahead.Observe(&heaps);
+			Taken taken, direct;
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			heaps.acquired  = 0;
+			const bool good = ahead.Take(plan, runtime, taken.resources, taken.specialization);
+			Check(!good || heaps.acquired == (check ? 2u : 1u), "a result was used without acquiring its heap");
+			// What the GPU thread does without a result, and compares with here.
+			if (i != heaps.declined) {
+				Check(IR::MaterializeResources(plan, runtime, direct.resources, direct.specialization), "no heap");
+			}
+			used |= good ? 1u << i : 0u;
+			Check(!good || (direct.resources.images == taken.resources.images &&
+			                direct.resources.flattened_srt == taken.resources.flattened_srt &&
+			                direct.resources.specialization_reads == taken.resources.specialization_reads &&
+			                direct.specialization == taken.specialization && direct.specialization.images[0].heap),
+			      "a stage with a heap was read wrong");
+		}
+		ahead.End(true);
+		return used;
+	};
+	constexpr uint32_t all = (1u << count) - 1u;
+	Check(run([] {}, 0) == 0u, "a heap was used that the helper cannot know");
+	// Twelve misses in a row: the shader is only tried now and then until it works again.
+	uint32_t used = 0;
+	for (uint32_t round = 0; round < 40u && used != all; ++round) {
+		const auto list   = ahead.Submit(0, stored);
+		const auto counts = Await(ahead);
+		ahead.Begin(list.get());
+		used = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			const std::array user_data {static_cast<uint32_t>(Table(i)), static_cast<uint32_t>(Table(i) >> 32u)};
+			constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+			auto runtime             = DirectRuntime(user_data, ShaderA);
+			runtime.workgroup_counts = groups;
+			runtime.image_heap       = ahead.Observe(&heaps);
+			Taken taken;
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			used |= ahead.Take(plan, runtime, taken.resources, taken.specialization) ? 1u << i : 0u;
+		}
+		ahead.End(true);
+	}
+	Check(used == all, "stages with heaps never got results");
+	ahead.TakeCounts();
+	store(6, 20); // The table grew before the helper read it.
+	const auto changed = run([&] {
+		heaps.slots[3] += 0x100000u;
+		heaps.kinds[5].push_back({ImageTableEntry(0x200u), 8u});
+		heaps.declined = 8;
+	}, count);
+	Check(changed == (all & ~(1u << 3u | 1u << 5u | 1u << 8u)), "a changed heap was accepted, or an unchanged one not");
+	const auto counts = ahead.TakeCounts();
+	Check(counts.other_heap == 3u && counts.used_heaps == count - 3u && counts.wrong == 0u,
+	      "changed heaps were not counted");
+	heaps.declined = UINT32_MAX;
+	Check(run([] {}, count) == all, "the helper did not learn the changed heaps");
+}
+
 // A shader whose results never hold is tried only now and then; a thousand lists at once keep both
 // threads busy on the same results.
 void TestMissesAndLoad() {
@@ -607,10 +741,10 @@ void TestMissesAndLoad() {
 		ahead.End(true);
 		return read;
 	};
-	Check(run(true) == 60u && run(true) <= 4u, "a useless shader was read again");
+	Check(run(true) == 64u && run(true) <= 4u, "a useless shader was read again");
 	uint64_t read = 0;
-	for (uint32_t i = 0; i < 8u && read != 60u; ++i) read = run(false);
-	Check(read == 60u, "a shader that is useful again was not read");
+	for (uint32_t i = 0; i < 8u && read != 64u; ++i) read = run(false);
+	Check(read == 64u, "a shader that is useful again was not read");
 
 	std::atomic_bool stop {false};
 	std::thread      writer([&] {
@@ -649,6 +783,8 @@ int main() {
 	TestBadMemory();
 	TestPackets();
 	TestStopAndOvertaking();
+	TestLead();
+	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestMissesAndLoad();
 	std::puts("TableReadAheadTests: all cases passed");
 	return 0;

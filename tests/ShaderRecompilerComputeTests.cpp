@@ -8613,7 +8613,7 @@ public:
     constexpr uint64_t base = 0x0000000207b00000ull, size = 0x100000, step = 0x200;
     constexpr uint64_t lists = base + 0x10000, tables = base + 0x40000, nested = base + 0x60000,
                        outputs = base + 0x80000;
-    constexpr u32 count = 32, lead = 4;
+    constexpr u32 count = 32, lead = 0; // The list has not begun when the helper reads it.
 #if defined(_WIN32)
     _putenv_s("KYTY_READ_AHEAD", mode);
 #else

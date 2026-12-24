@@ -43,7 +43,8 @@ public:
 	struct Counts {
 		// GPU thread, by stage.
 		uint64_t used = 0, overtaken = 0, unread = 0, other_program = 0, other_inputs = 0,
-		         changed = 0, gpu_written = 0, wrong = 0;
+		         changed = 0, gpu_written = 0, other_heap = 0, wrong = 0;
+		uint64_t used_heaps = 0; // Of the used ones.
 		uint64_t words = 0, compare_ns = 0;
 		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
 		// Helper, by stage: read, and why not.
@@ -72,8 +73,15 @@ public:
 	void NextPacket(const uint32_t* packet, uint32_t opcode);
 	void NextBuffer(bool beside_gpu_written, bool gpu_written);
 	// Fills resources and specialization as MaterializeResources would, or returns false.
+	// Acquires the image heaps of the stage from runtime.image_heap, as the materialization does.
 	bool Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
 	          Specialization& specialization);
+	// The source to put between a materialization and the resident heaps, so that the helper learns
+	// what they are.
+	ShaderRecompiler::IR::ImageHeapSource* Observe(ShaderRecompiler::IR::ImageHeapSource* heaps) {
+		m_observer.source = heaps;
+		return heaps != nullptr ? &m_observer : nullptr;
+	}
 	// Tells the helper which plan the shader at runtime.shader_base has. The plan must outlive it.
 	void Learn(const ResourcePlan& plan, const SrtRuntime& runtime);
 
@@ -83,6 +91,24 @@ public:
 	void   DumpDiagStats(FILE* out, double seconds);
 
 private:
+	// A view of a resident image heap. The helper expects the last one the GPU thread got.
+	struct HeapView {
+		HeapView(const ShaderRecompiler::IR::ImageHeapRequest& request);
+		[[nodiscard]] bool SameView(const HeapView& other) const;
+
+		const ShaderRecompiler::IR::ImageResource* root = nullptr;
+		uint64_t base = 0, step = 0, first = 0, limit = 0;
+		uint64_t slots = 0;
+		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
+	};
+	struct Observer final: ShaderRecompiler::IR::ImageHeapSource {
+		explicit Observer(TableReadAhead& read_ahead): owner(read_ahead) {}
+		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
+		             ShaderRecompiler::IR::ImageHeapView&          view) override;
+
+		TableReadAhead&                        owner;
+		ShaderRecompiler::IR::ImageHeapSource* source = nullptr;
+	};
 	struct Shader;
 	struct Result;
 	struct Registers;
@@ -100,6 +126,7 @@ private:
 	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
 	                  const SrtRuntime& dispatch);
 	bool    Materialize(Result& result, const SrtRuntime& dispatch);
+	bool    AcquireHeaps(const Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
 	Shader* FindShader(uint64_t base, bool insert);
 	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
 	uint32_t Claim(uint64_t key);
@@ -115,6 +142,11 @@ private:
 	// a free slot. The keys lie apart so that a search touches few cache lines.
 	std::unique_ptr<std::atomic<uint64_t>[]> m_keys;
 	std::unique_ptr<Result[]>                m_results;
+
+	// Written by the GPU thread, under the lock and only if it is free; read by the helper.
+	std::mutex            m_heap_mutex;
+	std::vector<HeapView> m_heaps;
+	Observer              m_observer {*this};
 
 	List*          m_list = nullptr;
 	Counts         m_counts;

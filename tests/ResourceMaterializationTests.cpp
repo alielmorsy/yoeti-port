@@ -2109,6 +2109,58 @@ void TestHeapBesideMixedTable() {
   }
 }
 
+// A table of thousands of descriptors, most of them there several times: each entry selects the first
+// one equal to it, and only different ones become resources.
+void TestLargeTableSharesEqualDescriptors() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  constexpr uint32_t entries = 3000, different = 1100;
+  constexpr uint64_t table = 0x100000, pointer = 0x1000;
+  struct Memory {
+    std::vector<uint32_t> words = std::vector<uint32_t>(entries * 8u);
+    std::array<uint32_t, 4> buffer{static_cast<uint32_t>(table), 32u << 16u, entries, 0x31016facu};
+    static bool Read(void *self, uint64_t address, std::span<uint32_t> values) {
+      auto &memory = *static_cast<Memory *>(self);
+      const bool in_table = address >= table;
+      const auto from = in_table ? std::span<const uint32_t>(memory.words) : std::span<const uint32_t>(memory.buffer);
+      const auto first = (address - (in_table ? table : pointer)) / 4u;
+      if (first > from.size() || values.size() > from.size() - first) return false;
+      std::ranges::copy(from.subspan(first, values.size()), values.begin());
+      return true;
+    }
+  } memory;
+  // Entry 5 is null; it takes no resource.
+  const auto value = [](uint32_t entry) { return entry * 7u % different; };
+  for (uint32_t entry = 0; entry < entries; ++entry) {
+    if (entry != 5u)
+      std::ranges::copy(ImageTableEntry(0x100u + value(entry)), memory.words.begin() + entry * 8u);
+  }
+  const auto plan = Extract(ImageTableProgram());
+  FakeGuestMemory fake(Memory::Read, &memory);
+  const std::array user_data{static_cast<uint32_t>(pointer), 0u};
+  const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                           .read_specialization_memory = Memory::Read, .page_watchers = SrtServeAll,
+                           .serve_load = FakeGuestMemory::Serve};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization), "a large image table was refused");
+  Check(snapshot.images.size() == different + 1u && specialization.images.size() == snapshot.images.size(),
+        "equal descriptors of a large table took more than one resource");
+  std::vector<uint32_t> ordinals(different, 0u);
+  uint32_t next = 1;
+  const auto mapping = specialization.images[0].indirect_mapping_offset;
+  for (uint32_t entry = 0; entry < entries; ++entry) {
+    const auto ordinal = snapshot.flattened_srt[mapping + 1u + entry * 8u];
+    if (entry == 5u) {
+      Check(ordinal == 0u, "a null entry of a large table selected a resource");
+      continue;
+    }
+    auto &expected = ordinals[value(entry)];
+    if (expected == 0u) expected = next++;
+    Check(ordinal == expected && snapshot.images[ordinal].dwords == ImageTableEntry(0x100u + value(entry)),
+          "an entry of a large table selected another resource than before");
+  }
+}
+
 void TestShaderCacheRecords() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   // Equivalent selector domains share one key group, which a load rebuilds.
@@ -2216,6 +2268,7 @@ int main() {
   TestSearchedImageTablesShareModule();
   TestMixedTablesShareModule();
   TestHeapBesideMixedTable();
+  TestLargeTableSharesEqualDescriptors();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;

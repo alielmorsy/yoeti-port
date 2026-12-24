@@ -585,6 +585,48 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+// Finds an equal descriptor among those from `begin` on. A table can hold thousands of different
+// ones, too many to compare each with all.
+class DescriptorIndex {
+public:
+	DescriptorIndex(const std::vector<DescriptorValue>& descriptors, size_t begin)
+	    : m_descriptors(descriptors), m_begin(begin) {}
+
+	// Its position from `begin` on, or the number of descriptors there, to which the caller then
+	// appends it.
+	uint32_t Find(const DescriptorValue& value) {
+		constexpr uint32_t Few = 16;
+		const auto count = static_cast<uint32_t>(m_descriptors.size() - m_begin);
+		if (count < Few) {
+			return static_cast<uint32_t>(
+			    std::find(m_descriptors.begin() + m_begin, m_descriptors.end(), value) -
+			    m_descriptors.begin() - m_begin);
+		}
+		if (size_t {count} * 2u >= m_slots.size()) {
+			m_slots.assign(std::bit_ceil(size_t {count} * 4u), UINT32_MAX);
+			m_known = 0;
+		}
+		for (; m_known < count; ++m_known) Slot(m_descriptors[m_begin + m_known]) = m_known;
+		const auto found = Slot(value);
+		return found != UINT32_MAX ? found : count;
+	}
+
+private:
+	uint32_t& Slot(const DescriptorValue& value) {
+		uint64_t hash = value.dword_count;
+		for (const auto word: value.dwords) hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
+		auto slot = (hash ^ (hash >> 32u)) & (m_slots.size() - 1u);
+		while (m_slots[slot] != UINT32_MAX && m_descriptors[m_begin + m_slots[slot]] != value)
+			slot = (slot + 1u) & (m_slots.size() - 1u);
+		return m_slots[slot];
+	}
+
+	const std::vector<DescriptorValue>& m_descriptors;
+	const size_t                        m_begin;
+	std::vector<uint32_t>               m_slots; // Positions; a power of two, at most half full.
+	uint32_t                            m_known = 0;
+};
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -606,11 +648,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = PlanScratch(program).material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
+	DescriptorIndex children {descriptors, children_begin};
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
-		const auto found = std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
-		const auto ordinal = static_cast<uint32_t>(found - descriptors.begin() - children_begin + 1u);
-		if (found == descriptors.end()) {
+		const auto ordinal = children.Find(candidate) + 1u;
+		if (ordinal > descriptors.size() - children_begin) {
 			descriptors.push_back(candidate);
 			auto child = root_resource;
 			child.indirect_root = resource_index;

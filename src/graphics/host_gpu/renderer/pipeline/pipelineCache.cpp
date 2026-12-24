@@ -764,7 +764,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
 	    .read_specialization_memory = ReadShaderGuestMemory,
-	    .image_heap                 = m_image_heap,
+	    .image_heap                 = m_read_ahead != nullptr ? m_read_ahead->Observe(m_image_heap)
+	                                                          : m_image_heap,
 	    .can_bind_unreached         = Libs::LibKernel::Memory::CanBindUnreachedBuffer,
 	    .page_watchers              = Libs::LibKernel::Memory::PageWatchers(),
 	    .serve_load                 = Libs::LibKernel::Memory::ServeSrtWalkerLoad,

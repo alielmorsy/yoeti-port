@@ -24,8 +24,11 @@ constexpr size_t   MaxStageWords  = size_t {1} << 16u;
 constexpr uint64_t MaxListDwords  = uint64_t {1} << 22u;
 constexpr uint32_t MaxListBuffers = 4096;
 constexpr uint32_t MaxCallDepth   = 8;
-// The helper leaves the next few draws alone: the GPU thread would reach them first.
+// In a list the GPU thread is working on, the helper leaves the next few draws alone: the GPU
+// thread would reach them first.
 constexpr uint32_t Lead = 4;
+// Enough for every image of every shader with a heap; past it the list starts over.
+constexpr size_t MaxHeaps = 1024;
 // A shader whose results were useless this often in a row is only tried now and then.
 constexpr uint32_t MaxMisses     = 4;
 constexpr uint32_t RetryInterval = 16;
@@ -111,6 +114,13 @@ struct TableReadAhead::Result {
 	uint64_t                 shader_base     = 0;
 	std::array<uint32_t, 3>  workgroup_counts {};
 	uint64_t                 indirect_args_address = 0;
+
+	struct Heap {
+		IR::ImageHeapRequest request;
+		uint32_t             image = 0; // request.root in the plan.
+		HeapView             view;      // As expected.
+	};
+	std::vector<Heap> heaps;
 
 	std::vector<std::pair<uint64_t, uint32_t>> ranges; // Address and words, in the order read.
 	std::vector<uint32_t>                      words;
@@ -244,6 +254,59 @@ std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t           
 
 // ---- GPU thread
 
+// As ImageHeap::Acquire: views are shared by all requests that probe the same places, however large
+// the table is.
+TableReadAhead::HeapView::HeapView(const IR::ImageHeapRequest& request)
+    : root(request.root), base(request.base), step(request.step) {
+	const auto size   = request.size & ~uint64_t {3};
+	const auto probes = step != 0 && size >= request.first + 4u ? (size - request.first - 4u) / step + 1u : 0u;
+	limit             = request.count < probes ? request.count : UINT64_MAX;
+	first             = limit == UINT64_MAX && step != 0 ? request.first % step : request.first;
+}
+
+bool TableReadAhead::HeapView::SameView(const HeapView& other) const {
+	return root == other.root && base == other.base && step == other.step && first == other.first &&
+	       limit == other.limit;
+}
+
+bool TableReadAhead::Observer::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) {
+	if (!source->Acquire(request, view)) {
+		return false;
+	}
+	HeapView now {request};
+	auto&    heaps = owner.m_heaps;
+	// Only this thread changes the list, so it may look without the lock.
+	const auto known = std::ranges::find_if(heaps, [&](const auto& heap) { return heap.SameView(now); });
+	if (known != heaps.end() && known->slots == view.slots && std::ranges::equal(known->kinds, view.kinds)) {
+		return true;
+	}
+	if (const std::unique_lock lock {owner.m_heap_mutex, std::try_to_lock}; lock) {
+		now.slots = view.slots;
+		now.kinds.assign(view.kinds.begin(), view.kinds.end());
+		if (known != heaps.end()) {
+			*known = std::move(now);
+		} else {
+			if (heaps.size() == MaxHeaps) heaps.clear();
+			heaps.push_back(std::move(now));
+		}
+	}
+	return true;
+}
+
+// The heaps themselves stay the GPU thread's work: they follow GPU writes and keep what the draw
+// needs. A result only holds if every view is the one the helper expected.
+bool TableReadAhead::AcquireHeaps(const Result& result, const ResourcePlan& plan,
+                                  const SrtRuntime& runtime) {
+	return std::ranges::all_of(result.heaps, [&](const Result::Heap& heap) {
+		auto request = heap.request;
+		request.root = &plan.info.images[heap.image];
+		IR::ImageHeapView view;
+		return runtime.image_heap != nullptr && runtime.image_heap->Acquire(request, view) &&
+		       view.slots == heap.view.slots && view.slot_count == (request.size & ~uint64_t {3}) / 4u &&
+		       std::ranges::equal(view.kinds, heap.view.kinds);
+	});
+}
+
 void TableReadAhead::End(bool complete) {
 	if (m_list != nullptr && complete) {
 		m_list->done.store(true, std::memory_order_release);
@@ -368,7 +431,11 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		m_counts.compare_ns += ElapsedNs(start) * TimedInterval;
 	}
 	bool good = taken;
-	if (taken && m_check) {
+	if (taken && !AcquireHeaps(*result, plan, runtime)) {
+		m_counts.other_heap++;
+		good = false;
+	}
+	if (good && m_check) {
 		const auto& a = result->resources;
 		const auto& b = m_check_resources;
 		good = IR::MaterializeResources(plan, runtime, m_check_resources, m_check_specialization) &&
@@ -390,6 +457,7 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		std::swap(specialization, result->specialization);
 		IR::SetLastWalk(plan);
 		m_counts.used++;
+		m_counts.used_heaps += result->heaps.empty() ? 0u : 1u;
 		result->shader->misses.store(0, std::memory_order_relaxed);
 	} else {
 		result->shader->misses.fetch_add(1, std::memory_order_relaxed);
@@ -420,18 +488,19 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	const auto c     = TakeCounts();
 	const auto asked = c.used + c.overtaken + c.unread + c.other_program + c.other_inputs +
-	                   c.changed + c.gpu_written + c.wrong;
+	                   c.changed + c.gpu_written + c.other_heap + c.wrong;
 	const auto share = [&](uint64_t part) {
 		return 100.0 * static_cast<double>(part) / static_cast<double>(std::max<uint64_t>(asked, 1));
 	};
 	const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
 	std::fprintf(out,
-	             "  READ_AHEAD: %.0f stages/s, used %.1f%% | overtaken %.1f%% not read %.1f%% other "
-	             "program %.1f%% other inputs %.1f%% changed %.1f%% GPU-written %.1f%% wrong %llu%s | "
+	             "  READ_AHEAD: %.0f stages/s, used %.1f%% (with image heaps %.1f%%) | overtaken %.1f%% "
+	             "not read %.1f%% other program %.1f%% other inputs %.1f%% changed %.1f%% GPU-written "
+	             "%.1f%% other heap %.1f%% wrong %llu%s | "
 	             "%llu words compared, %.1f ms/s\n",
-	             static_cast<double>(asked) / seconds, share(c.used), share(c.overtaken),
+	             static_cast<double>(asked) / seconds, share(c.used), share(c.used_heaps), share(c.overtaken),
 	             share(c.unread), share(c.other_program), share(c.other_inputs), share(c.changed),
-	             share(c.gpu_written), n(c.wrong), m_check ? "" : " (not checked)", n(c.words),
+	             share(c.gpu_written), share(c.other_heap), n(c.wrong), m_check ? "" : " (not checked)", n(c.words),
 	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
 	std::fprintf(out,
 	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
@@ -607,7 +676,8 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					// The results' key needs the packet's place in guest memory.
 					const auto* guest = reinterpret_cast<const uint32_t*>(address) + offset;
 					const auto  seen  = list.seen.load(std::memory_order_relaxed) + 1u;
-					if (seen <= list.current.load(std::memory_order_relaxed) + Lead) {
+					const auto current = list.current.load(std::memory_order_relaxed);
+					if (current != 0 && seen <= current + Lead) {
 						Count(Passed);
 					} else if (IsDraw(opcode)) {
 						ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_ES,
@@ -732,12 +802,31 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 }
 
 bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
-	// The GPU thread owns the resident heaps.
-	struct NoHeap final: IR::ImageHeapSource {
-		bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override { throw GiveUp {}; }
-	} heap;
+	// The GPU thread owns the resident heaps; it checks what is assumed here.
+	struct ExpectedHeaps final: IR::ImageHeapSource {
+		ExpectedHeaps(TableReadAhead& read_ahead, Result& stage): owner(read_ahead), result(stage) {}
+		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
+			auto&       heap = result.heaps.emplace_back(Result::Heap {request, 0u, HeapView {request}});
+			const auto& images = result.plan->info.images;
+			heap.image = static_cast<uint32_t>(request.root - images.data());
+			{
+				std::scoped_lock lock {owner.m_heap_mutex};
+				const auto known = std::ranges::find_if(
+				    owner.m_heaps, [&](const auto& other) { return other.SameView(heap.view); });
+				if (known == owner.m_heaps.end()) throw GiveUp {};
+				heap.view = *known;
+			}
+			view = {.slots      = heap.view.slots,
+			        .slot_count = static_cast<uint32_t>((request.size & ~uint64_t {3}) / 4u),
+			        .kinds      = heap.view.kinds};
+			return true;
+		}
+		TableReadAhead& owner;
+		Result&         result;
+	} heap {*this, result};
 	result.words.clear();
 	result.ranges.clear();
+	result.heaps.clear();
 	m_log->result = &result;
 	m_log->failed = m_log->check_failed = false;
 	m_log->missing.clear();

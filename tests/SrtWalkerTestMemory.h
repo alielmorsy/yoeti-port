@@ -161,6 +161,53 @@ inline Libs::Graphics::ShaderRecompiler::IR::Program SrtProgram(uint64_t address
   return program;
 }
 
+// A compute program with one sampled image out of a table of 32-byte descriptors; the table's buffer
+// descriptor lies where user data dwords 0 and 1 point.
+inline Libs::Graphics::ShaderRecompiler::IR::Program ImageTableProgram() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  program.user_data_count = 2;
+  auto &block = AddValueBlock(program);
+  const auto user = [&](uint32_t index) {
+    return Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(index))}));
+  };
+  const Value handle(&block.AppendNewInst(ValueOpcode::GetAddressResource, {user(0), user(1)}));
+  DescriptorSource table;
+  table.dword_count = 4;
+  for (uint32_t i = 0; i < 4u; ++i) {
+    auto &word = block.AppendNewInst(ValueOpcode::LoadAddressU32,
+                                     {handle, Value(i * 4u), Value(0u), Value(true)});
+    word.SetFlags(MemoryFlags{.index = i});
+    program.memory_info.push_back({.kind = ResourceKind::ScalarAddress, .planning_only = true});
+    program.srt_reads.push_back({Value(&word), i});
+    table.dwords[i] = Value(&word);
+  }
+  DescriptorSource image;
+  image.dword_count = 8;
+  image.dwords.fill(Value(0u));
+  image.indirect_descriptor.emplace();
+  image.indirect_descriptor->table_source = 0;
+  image.indirect_descriptor->table_stride = 32;
+  program.descriptor_sources = {table, image};
+  ImageResource resource;
+  resource.source = 1;
+  resource.resource_class = ImageResourceClass::Sampled;
+  resource.dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  program.info.images.push_back(resource);
+  return program;
+}
+
+// A 2D RGBA32F image at the address, as such a table holds it.
+inline std::array<uint32_t, 8> ImageTableEntry(uint32_t address) {
+  using namespace Libs::Graphics;
+  return {address, static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) << 20u,
+          3u | (3u << 14u),
+          DstSel(4, 5, 6, 7) | (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u),
+          0u, 0u, 0u, 0u};
+}
+
 // Evaluates one value through a walker compiled for it, keeping the plan's resource walker.
 inline bool EvaluateSrtValue(Libs::Graphics::ShaderRecompiler::IR::ResourcePlan &plan,
                              const Libs::Graphics::ShaderRecompiler::IR::SrtRuntime &runtime,
