@@ -34,6 +34,10 @@ struct Profile {
 
 inline constexpr Profile DefaultProfile {};
 
+// Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
+// keeps both halves in one thread; the shader store has a file for each setting.
+bool SplitsWaves();
+
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},

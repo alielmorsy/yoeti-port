@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <type_traits>
@@ -228,14 +229,41 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 	}(std::index_sequence_for<Args...> {});
 }
 
-void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
+bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
-	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
-	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
-	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
-		// Whole-wave results, clocks and SMEM loads (SGPR operands, no EXEC) match in both halves.
+	if (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
+	    op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
+	    (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress)) {
+		return true;
+	}
+	const auto* env = std::getenv("KYTY_SHARE_UNIFORM_HALF");
+	if (env != nullptr && std::strcmp(env, "0") == 0) {
+		return false;
+	}
+	switch (op) {
+		case Op::ReadConst:
+			return ctx.state.flattened_srt_uniform_variable != 0 ||
+			       inst.Arg(1).Resolve().IsImmediate();
+		case Op::GetUserData:
+		case Op::GetDispatchThreadExtent:
+		case Op::GetShaderBase:
+		case Op::MeshDrawParameter: return true;
+		case Op::GetBuiltin: {
+			if (!inst.Arg(0).Resolve().IsImmediate()) return false;
+			const auto kind = static_cast<IR::StageInputKind>(inst.Arg(0).Resolve().U32());
+			return kind == IR::StageInputKind::WorkgroupId ||
+			       kind == IR::StageInputKind::NumWorkgroups;
+		}
+		default: return false;
+	}
+}
+
+void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto op = inst.GetOpcode();
+	if (ctx.half != 0 && ShouldShareUniformHalf(ctx, inst)) {
+		// Whole-wave results, clocks, uniform SRT/user-data/workgroup built-ins, and SMEM loads
+		// (SGPR operands, no EXEC) match in both halves.
 		ctx.Define(inst, ctx.other_half->Result(inst));
 		return;
 	}

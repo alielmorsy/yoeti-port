@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -267,6 +269,43 @@ bool LoadsPrecedeSynchronization(const IR::Program& program) {
 	return true;
 }
 
+bool EnvEnabledByDefault(const char* name) {
+	const auto* value = std::getenv(name);
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool HasBufferOrGlobalWrites(const IR::Program& program) {
+	if (program.has_address_writes) {
+		return true;
+	}
+	if (std::ranges::any_of(program.info.buffers,
+	                        [](const auto& buffer) { return buffer.written || buffer.atomic; })) {
+		return true;
+	}
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			const auto buffer_access = IR::BufferAccessOf(op);
+			if (buffer_access == IR::BufferAccess::Write ||
+			    buffer_access == IR::BufferAccess::Atomic) {
+				return true;
+			}
+			if (IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Write) {
+				const auto index = inst.Flags<IR::MemoryFlags>().index;
+				if (index >= program.memory_info.size()) {
+					return true;
+				}
+				const auto kind = program.memory_info[index].kind;
+				if (kind == IR::ResourceKind::Flat || kind == IR::ResourceKind::Global ||
+				    kind == IR::ResourceKind::FlatLocal) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 void DefineDescriptors(EmitterState& state) {
 	using Kind = IR::DescriptorBindingKind;
 	auto& info = state.program.info;
@@ -367,6 +406,9 @@ void DefineDescriptors(EmitterState& state) {
 				const bool plain_loads = info.coherent_buffers && LoadsPrecedeSynchronization(state.program);
 				const bool aliased = info.buffer_u8 || info.buffer_u16 ||
 				                     info.buffer_int64_atomics || plain_loads;
+				const bool non_writable_enabled = EnvEnabledByDefault("KYTY_RO_NONWRITABLE");
+				const bool buffers_read_only = non_writable_enabled && !info.coherent_buffers &&
+				                               !HasBufferOrGlobalWrites(state.program);
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
@@ -374,6 +416,10 @@ void DefineDescriptors(EmitterState& state) {
 					buffer.variable = Define(ArrayType(type), names[alias]);
 					if (aliased) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
+					}
+					if (buffers_read_only) {
+						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable,
+						                            spv::DecorationNonWritable);
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
 					// must participate in visibility for cache-bypassing polling loads.
@@ -383,6 +429,10 @@ void DefineDescriptors(EmitterState& state) {
 					if (plain_loads && alias < 3u) {
 						buffer.plain_variable = Define(ArrayType(type), "buffers_plain");
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.plain_variable, spv::DecorationAliased);
+						if (buffers_read_only) {
+							state.builder.AddAnnotation(spv::OpDecorate, buffer.plain_variable,
+							                            spv::DecorationNonWritable);
+						}
 					}
 				}
 				break;
@@ -390,6 +440,10 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::BdaPagetable:
 				state.bda_pagetable_variable =
 				    Define(StorageBufferType(state, state.storage_buffers[3], 64), "bda_pagetable");
+				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
+					state.builder.AddAnnotation(spv::OpDecorate, state.bda_pagetable_variable,
+					                            spv::DecorationNonWritable);
+				}
 				break;
 			case IR::DescriptorBindingKind::FaultBuffer:
 				state.fault_buffer_variable =
@@ -398,10 +452,18 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::ShaderData:
 				state.shader_data_storage_variable =
 				    Define(StorageBufferType(state, state.storage_buffers[2]), "shader_data");
+				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
+					state.builder.AddAnnotation(spv::OpDecorate, state.shader_data_storage_variable,
+					                            spv::DecorationNonWritable);
+				}
 				break;
 			case IR::DescriptorBindingKind::FlattenedSrt:
 				state.flattened_srt_variable =
 				    Define(StorageBufferType(state, state.storage_buffers[2]), "flattened_srt");
+				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
+					state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
+					                            spv::DecorationNonWritable);
+				}
 				break;
 			case IR::DescriptorBindingKind::FlattenedSrtUniform: {
 				const auto words = static_cast<uint32_t>(state.program.srt_reads.size());

@@ -13912,6 +13912,12 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
 int main() {
   using namespace Libs::Graphics;
 
+  // These tests count what two halves in one thread emit.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s("KYTY_WAVE32_CS", "0");
+#else
+  setenv("KYTY_WAVE32_CS", "0", 1);
+#endif
   EnsureConfigInitialized();
   TestVop3FloatConversionDecode();
   TestRayTracingInstructions();

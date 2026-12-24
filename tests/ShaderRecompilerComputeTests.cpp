@@ -28947,6 +28947,38 @@ void CompareGraphicsWords(const GraphicsCase &test,
   Fail(test.name, "graphics readback", out.str());
 }
 
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> previous;
+
+  ScopedEnv(const char *key, const char *value) : name(key) {
+    if (const char *old = std::getenv(key); old != nullptr) {
+      previous = old;
+    }
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s(key, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+      setenv(key, value, 1);
+    } else {
+      unsetenv(key);
+    }
+#endif
+  }
+
+  ~ScopedEnv() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s(name.c_str(), previous.has_value() ? previous->c_str() : "");
+#else
+    if (previous.has_value()) {
+      setenv(name.c_str(), previous->c_str(), 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+#endif
+  }
+};
+
 void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   auto compiled = CompileCase(test, vulkan != nullptr ? vulkan->SubgroupSize() : 64u);
   if (test.image_descriptor_swizzle != DstSel(4, 5, 6, 7) &&
@@ -46424,6 +46456,173 @@ void CheckWave64WholeWaveResults() {
           "emulated halves repeated the first-active-lane broadcast");
 }
 
+void CheckIrOptPasses(VulkanHarness &vulkan) {
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+  const auto disasm = [&](const TestCase &test, u32 host_subgroup_size) {
+    const auto compiled = CompileCase(test, host_subgroup_size);
+    std::string text;
+    Require(test.name, "ir-opt disassembly",
+            tools.Disassemble(compiled.spirv, &text),
+            "failed to disassemble SPIR-V");
+    return text;
+  };
+
+  // Pass 1: NonWritable on read-only storage buffers, never on writable buffers.
+  {
+    TestCase ro;
+    ro.name = "IrOptReadOnlyNonWritable";
+    AppendVMovU32(&ro.code, 1, 0);
+    AppendBufferLoadDword(&ro.code, 2, 1);
+    AppendVMovU32(&ro.code, 3, 0);
+    ro.code.push_back(EncodeDs0(0x0d)); // Keep the buffer load live without writing any buffer.
+    ro.code.push_back(EncodeDs1(0, 2, 3));
+    AppendEnd(&ro.code);
+    ro.initial = {1u};
+    ro.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::BUFFER_LOAD_DWORD,
+                  ShaderOpcode::DS_WRITE_B32, ShaderOpcode::S_ENDPGM};
+    ScopedEnv on("KYTY_RO_NONWRITABLE", "1");
+    const auto on_text = disasm(ro, 32u);
+    std::string off_text;
+    {
+      ScopedEnv env("KYTY_RO_NONWRITABLE", "0");
+      off_text = disasm(ro, 32u);
+    }
+    Require(ro.name, "NonWritable enabled",
+            CountText(on_text, "NonWritable") > 0,
+            "expected NonWritable decoration on read-only storage buffer");
+    Require(ro.name, "NonWritable disabled by env",
+            CountText(off_text, "NonWritable") == 0,
+            "expected no NonWritable decoration when KYTY_RO_NONWRITABLE=0");
+
+    const auto rw_text = disasm(VectorMadF32RoundsProduct(), 32u);
+    Require("IrOptWritableBuffer", "no NonWritable on written buffers",
+            CountText(rw_text, "OpDecorate %buffers NonWritable") == 0,
+            "writable storage buffer must not be decorated NonWritable");
+  }
+
+  // Pass 2: FusesMad keeps every MAD strict by default; KYTY_FUSE_MAD=all relaxes compute MAD.
+  {
+    ScopedEnv off("KYTY_FUSE_MAD", nullptr);
+    const auto mad_test = VectorMadF32RoundsProduct();
+    const auto default_text = disasm(mad_test, 32u);
+    std::string fused_text;
+    {
+      ScopedEnv env("KYTY_FUSE_MAD", "all");
+      fused_text = disasm(mad_test, 32u);
+    }
+    Require("IrOptFusesMadCompute", "NoContraction relaxed on KYTY_FUSE_MAD=all",
+            CountText(fused_text, "NoContraction") <
+                CountText(default_text, "NoContraction"),
+            "expected KYTY_FUSE_MAD=all compute MAD to drop NoContraction");
+  }
+
+  // Pass 3: Wave-uniform half-0->half-1 sharing (WorkgroupId under lane_count == 2).
+  {
+    TestCase uniform_half;
+    uniform_half.name = "IrOptShareUniformHalf";
+    uniform_half.code.push_back(EncodeVop1(0x01, 20, 16)); // V_MOV_B32 v20, s16 (tgid.x)
+    AppendVMovU32(&uniform_half.code, 2, 0);
+    uniform_half.code.push_back(EncodeDs0(0x0d)); // DS_WRITE_B32 forces uses_lds -> lane_count=2
+    uniform_half.code.push_back(EncodeDs1(0, 20, 2));
+    AppendStoreVgprAtLaneDwordOffset(&uniform_half.code, 20, 0, 0);
+    AppendEnd(&uniform_half.code);
+    uniform_half.initial.resize(128, 0u);
+    uniform_half.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::DS_WRITE_B32,
+                            ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+    uniform_half.compute_info.threads_num[0] = 128;
+    uniform_half.compute_info.threads_num[1] = 1;
+    uniform_half.compute_info.threads_num[2] = 1;
+    uniform_half.compute_info.thread_ids_num = 1;
+    uniform_half.compute_info.workgroup_register = 16;
+    uniform_half.compute_info.group_id[0] = true;
+    uniform_half.has_compute_info = true;
+    ScopedEnv on("KYTY_SHARE_UNIFORM_HALF", "1");
+    const auto shared_text = disasm(uniform_half, 32u);
+    std::string dup_text;
+    {
+      ScopedEnv env("KYTY_SHARE_UNIFORM_HALF", "0");
+      dup_text = disasm(uniform_half, 32u);
+    }
+    Require(uniform_half.name, "WorkgroupId shared across halves",
+            CountText(shared_text, "%gl_WorkGroupID") <
+                CountText(dup_text, "%gl_WorkGroupID"),
+            "expected half 1 to reuse half 0 WorkgroupId load");
+  }
+
+  // Pass 4: D16 float16 raw-bits passthrough (0 UnpackHalf2x16 / PackHalf2x16) + GPU parity.
+  {
+    TestCase d16;
+    d16.name = "IrOptD16Float16Passthrough";
+    AppendVMovU32(&d16.code, 12, 0);
+    d16.code.push_back(EncodeMubuf0(0x81u, 0, true, false)); // BUFFER_LOAD_FORMAT_D16_XY
+    d16.code.push_back(EncodeMubuf1(16, 1, 12));
+    d16.code.push_back(EncodeMubuf0(0x85u, 0, true, false)); // BUFFER_STORE_FORMAT_D16_XY
+    d16.code.push_back(EncodeMubuf1(16, 3, 12));
+    AppendEnd(&d16.code);
+    d16.initial = {0xbc003c00u, 0x00000001u, 0u, 0u, 0u, 0u, 0u, 0u};
+    d16.expected = d16.initial;
+    const auto src_desc = MakeStructuredStorageBufferData(
+        4, 2, false, BufferFormat(Prospero::BufferFormat::k16_16Float));
+    std::copy_n(src_desc.begin(), 4, d16.user_data.begin() + 4);
+    std::copy_n(src_desc.begin(), 4, d16.user_data.begin() + 12);
+    d16.has_user_data = true;
+    d16.storage_buffer_ranges = {{0, 8}, {0, 8}};
+    d16.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::BUFFER_LOAD_FORMAT_D16_XY,
+                   ShaderOpcode::BUFFER_STORE_FORMAT_D16_XY, ShaderOpcode::S_ENDPGM};
+    ScopedEnv on("KYTY_D16_PASSTHROUGH", "1");
+    const auto fast_text = disasm(d16, vulkan.SubgroupSize());
+    std::string slow_text;
+    {
+      ScopedEnv env("KYTY_D16_PASSTHROUGH", "0");
+      slow_text = disasm(d16, vulkan.SubgroupSize());
+    }
+    Require(d16.name, "D16 f16 skips UnpackHalf2x16/PackHalf2x16",
+            CountText(fast_text, "UnpackHalf2x16") == 0 &&
+                CountText(fast_text, "PackHalf2x16") == 0 &&
+                CountText(slow_text, "UnpackHalf2x16") > 0 &&
+                CountText(slow_text, "PackHalf2x16") > 0,
+            "expected D16 f16 passthrough to eliminate Unpack/PackHalf2x16");
+    RunCase(&vulkan, d16);
+  }
+
+  // Pass 5: Native Wave32 (lane_count=1) on eligible 64-thread CS; LDS keeps lane_count=2.
+  {
+    TestCase w32;
+    w32.name = "IrOptNativeWave32Cs";
+    AppendStoreVgprAtLaneDwordOffset(&w32.code, 0, 0, 0);
+    AppendEnd(&w32.code);
+    w32.initial.assign(64, 0xdeadbeefu);
+    w32.expected.resize(64);
+    std::iota(w32.expected.begin(), w32.expected.end(), 0u);
+    w32.opcodes = {ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+    w32.compute_info.wave_size = 64;
+    w32.compute_info.threads_num[0] = 64;
+    w32.compute_info.threads_num[1] = 1;
+    w32.compute_info.threads_num[2] = 1;
+    w32.compute_info.thread_ids_num = 1;
+    w32.has_compute_info = true;
+    ScopedEnv on("KYTY_WAVE32_CS", "1");
+    const auto w32_text = disasm(w32, 32u);
+    std::string w64_emu_text;
+    {
+      ScopedEnv env("KYTY_WAVE32_CS", "0");
+      w64_emu_text = disasm(w32, 32u);
+    }
+    Require(w32.name, "native Wave32 LocalSize 64",
+            CountText(w32_text, "LocalSize 64 1 1") == 1,
+            "expected eligible 64-thread CS to emit LocalSize 64 1 1");
+    Require(w32.name, "env fallback LocalSize 32",
+            CountText(w64_emu_text, "LocalSize 32 1 1") == 1,
+            "expected KYTY_WAVE32_CS=0 to emit LocalSize 32 1 1");
+    RunCase(&vulkan, w32);
+
+    const auto lds_text = disasm(Wave64CrossHalfLaneAndLds(), 32u);
+    Require("IrOptWave32SkipsLds", "LDS shader stays on lane_count=2",
+            CountText(lds_text, "LocalSize 64 1 1") == 1,
+            "expected 128-thread LDS CS to keep lane_count=2 (LocalSize 64 1 1)");
+  }
+}
+
 TestCase Wave64RawMasksAndScalarBranch() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -48639,7 +48838,10 @@ void CheckDynamicSampleOffsets(VulkanHarness &vulkan, u32 wave_size) {
   auto compiled = CompileCase(test, vulkan.SubgroupSize());
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
   std::string text;
-  const auto halves = wave_size > vulkan.SubgroupSize() ? 2u : 1u;
+  const auto *wave32_env = std::getenv("KYTY_WAVE32_CS");
+  const bool wave32_native = wave_size == 64u && vulkan.SubgroupSize() == 32u &&
+                             (wave32_env == nullptr || std::strcmp(wave32_env, "0") != 0);
+  const auto halves = (wave_size > vulkan.SubgroupSize() && !wave32_native) ? 2u : 1u;
   Require(test.name, "direct dynamic offset", tools.Disassemble(compiled.spirv, &text) &&
               CountText(text, "OpImageSampleExplicitLod") == halves &&
               CountText(text, "OpBitFieldSExtract %int") == 2u * halves,
@@ -51600,6 +51802,7 @@ void CheckInclusiveGuardImageTable(VulkanHarness &vulkan) {
 }
 
 void CheckNestedPointerImageTable(VulkanHarness &vulkan) {
+  ScopedEnv whole_waves("KYTY_WAVE32_CS", "0"); // Counts what two halves in one thread emit.
   using O = ShaderOpcode;
   constexpr u32 list_address = 160;
   constexpr std::array small_keys{5u, 0u, 3u, 1u, 4u, 2u};
@@ -52112,6 +52315,7 @@ void CheckGuardedRecordImageTable(VulkanHarness &vulkan) {
 }
 
 void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
+  ScopedEnv whole_waves("KYTY_WAVE32_CS", "0"); // Counts what two halves in one thread emit.
   constexpr const char *name = "IndirectImageKeySwitch";
   constexpr uint32_t mapping_capacity = 1793u;
   using namespace ShaderRecompiler::IR;
@@ -55906,6 +56110,16 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   flip(0);
   Require(name, "stale store", run(store) == cold && std::filesystem::file_size(store) == size,
           "a store with another header was reused instead of started over");
+  // Modules of one KYTY_WAVE32_CS setting never serve the other, not even from the same file.
+  ScopedEnv split("KYTY_WAVE32_CS", "1");
+  (void)run(store);
+  {
+    ScopedEnv whole("KYTY_WAVE32_CS", "0");
+    Require(name, "store of split waves", run(store) == cold && run(store) == warm,
+            "whole waves took modules from a store of split waves");
+  }
+  Require(name, "store of whole waves", run(store) == cold && run(store) == warm,
+          "split waves took modules from a store of whole waves");
   // The shader list alone rebuilds the same modules and pipelines before the first lookup, and
   // takes in what came from the store. The runs compare equal only if each rebuilt module is the
   // one its lookup finds, since a miss compiles.
@@ -63253,6 +63467,11 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--spirv-passes-only") == 0) {
+    VulkanHarness vulkan;
+    CheckIrOptPasses(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--workgroup-visibility-only") == 0) {
     VulkanHarness vulkan;
     CheckWorkgroupVisibility(vulkan);
@@ -64235,6 +64454,7 @@ int main(int argc, char **argv) {
   CheckFiniteInlineSamplerPhi(vulkan);
   CheckSamplerCandidateTables(vulkan);
   CheckWave64WholeWaveResults();
+  CheckIrOptPasses(vulkan);
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
   vulkan.CheckCommandRecorder();

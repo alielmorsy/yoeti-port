@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <thread>
@@ -418,6 +419,8 @@ private:
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Compute shaders whose waves run as two subgroups, to find the one behind a wrong picture.
+	std::set<uint64_t> m_split_waves;
 	// Null unless a shader list is open.
 	std::unique_ptr<ShaderStoreWriter> m_list;
 	// What the list holds: module ids, graphics pipeline key hashes and tessellation layout keys.
@@ -482,6 +485,7 @@ private:
 	void ListLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
 	void StoreModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv);
+	void NoteSplitWaves(const ShaderModule& module, std::span<const uint32_t> spirv);
 	// These two also add to the shader list.
 	void StorePipeline(const GraphicsPipelineKey& key);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);

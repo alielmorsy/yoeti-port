@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -508,17 +510,37 @@ FormattedSource ResolveFormattedSource(ValueEmitContext& ctx, const IR::MemoryIn
 	return source;
 }
 
+bool D16PassthroughEnabled() {
+	const auto* value = std::getenv("KYTY_D16_PASSTHROUGH");
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool IsRawD16FloatFormat(const Format::BufferFormatInfo& info) {
+	if (info.type != Format::ComponentType::Float || info.component_count == 0u) {
+		return false;
+	}
+	for (uint32_t component = 0; component < info.component_count; ++component) {
+		if (info.component_bits[component] != 16u) {
+			return false;
+		}
+	}
+	return true;
+}
+
 uint32_t FormattedConstant(ValueEmitContext& ctx, const Format::BufferFormatInfo& info,
-                           FormattedSourceKind kind) {
+                           FormattedSourceKind kind, bool raw_f16 = false) {
+	if (raw_f16) {
+		return ConstantU32(ctx.state, kind == FormattedSourceKind::One ? 0x3c00u : 0u);
+	}
 	return ConstantU32(ctx.state, Format::FormattedConstantBits(info, kind));
 }
 
 template <typename LoadWordFn, typename LoadSubwordFn>
 uint32_t LoadFormattedComponent(ValueEmitContext& ctx, const Format::BufferFormatInfo& info,
                                 FormattedSource source, LoadWordFn&& load_word,
-                                LoadSubwordFn&& load_subword) {
+                                LoadSubwordFn&& load_subword, bool raw_f16 = false) {
 	if (source.kind != FormattedSourceKind::Memory) {
-		return FormattedConstant(ctx, info, source.kind);
+		return FormattedConstant(ctx, info, source.kind, raw_f16);
 	}
 	const auto component = source.component;
 	const auto bits      = info.component_bits[component];
@@ -541,7 +563,7 @@ uint32_t LoadFormattedComponent(ValueEmitContext& ctx, const Format::BufferForma
 		          ? Unary(ctx.state, spv::OpBitcast, TypeU32(ctx.state), extracted)
 		          : extracted;
 	}
-	return NormalizeFormatComponent(ctx.state, info, component, raw);
+	return raw_f16 ? raw : NormalizeFormatComponent(ctx.state, info, component, raw);
 }
 
 void StoreSubwordInBounds(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
@@ -773,21 +795,24 @@ uint32_t ConstructU32Composite(EmitterState& state, uint32_t components,
 
 uint32_t LoadFormattedComponents(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
                                  const Format::BufferFormatInfo& info, uint32_t components,
-                                 const auto& load_word, const auto& load_subword) {
+                                 const auto& load_word, const auto& load_subword,
+                                 bool raw_f16 = false) {
 	std::array<uint32_t, 4> values {};
 	for (uint32_t output = 0; output < components; ++output) {
 		const auto source = ResolveFormattedSource(ctx, mem, info, output);
-		values[output] = LoadFormattedComponent(ctx, info, source, load_word, load_subword);
+		values[output] =
+		    LoadFormattedComponent(ctx, info, source, load_word, load_subword, raw_f16);
 	}
 	return ConstructU32Composite(ctx.state, components, values);
 }
 
 uint32_t FormattedOutOfBoundsValue(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
-                                   const PreparedFormattedMemory& plan, uint32_t components) {
+                                   const PreparedFormattedMemory& plan, uint32_t components,
+                                   bool raw_f16 = false) {
 	std::array<uint32_t, 4> values {};
 	for (uint32_t component = 0; component < components; component++) {
 		const auto source = ResolveFormattedSource(ctx, mem, plan.info, component);
-		values[component] = FormattedConstant(ctx, plan.info, source.kind);
+		values[component] = FormattedConstant(ctx, plan.info, source.kind, raw_f16);
 	}
 	return ConstructU32Composite(ctx.state, components, values);
 }
@@ -797,9 +822,11 @@ uint32_t LoadFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
                                const Format::BufferFormatInfo& info, uint32_t components) {
 	auto&      state = ctx.state;
 	const auto count = mem.data_bits == 16u ? mem.component_count : components;
+	const bool raw_f16 =
+	    mem.data_bits == 16u && IsRawD16FloatFormat(info) && D16PassthroughEnabled();
 	const auto plan = resource.object_pointer == 0u ? PreparedFormattedMemory{.info = info}
 	                                              : PrepareFormattedMemory(ctx, inst, mem, resource, info);
-	const auto out_of_bounds = FormattedOutOfBoundsValue(ctx, mem, plan, count);
+	const auto out_of_bounds = FormattedOutOfBoundsValue(ctx, mem, plan, count, raw_f16);
 	const auto value = resource.object_pointer == 0u ? out_of_bounds : EmitValueOrDefaultIfCondition(
 	    state, plan.in_bounds, TypeU32Composite(state, count), out_of_bounds, [&]() {
 		    return LoadFormattedComponents(ctx, mem, info, count, [&](uint32_t component) {
@@ -807,10 +834,10 @@ uint32_t LoadFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
 		    }, [&](uint32_t component, uint32_t bits) {
 			    const auto [address, index] = FormattedComponentAddress(state, plan, component);
 			    return LoadSubwordInBounds(ctx, resource, address, index, bits);
-		    });
+		    }, raw_f16);
 	    });
 	if (mem.data_bits != 16u) return value;
-	const bool integer = info.type == Format::ComponentType::Uint ||
+	const bool integer = raw_f16 || info.type == Format::ComponentType::Uint ||
 	                     info.type == Format::ComponentType::Sint;
 	const auto scalar = [&](uint32_t component) {
 		if (component >= count) return integer ? ConstantU32(state, 0u) : ConstantF32(state, 0);
@@ -819,6 +846,9 @@ uint32_t LoadFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
 			result = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), result, value,
 			                          component);
+		}
+		if (raw_f16) {
+			return result;
 		}
 		if (info.type == Format::ComponentType::Uint) {
 			return EmitUMin32(state, result, ConstantU32(state, 0xffffu));
@@ -1106,8 +1136,10 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 }
 
 uint32_t PackFormattedD16Static(EmitterState& state, uint32_t value, uint32_t count,
-                                  uint32_t components, Format::ComponentType type) {
-	const bool integer = type == Format::ComponentType::Uint || type == Format::ComponentType::Sint;
+                                  uint32_t components, Format::ComponentType type,
+                                  bool raw_f16 = false) {
+	const bool integer = raw_f16 || type == Format::ComponentType::Uint ||
+	                     type == Format::ComponentType::Sint;
 	const auto scalar  = [&](uint32_t component) {
 		if (component >= count) return integer ? ConstantU32(state, 0u) : ConstantF32(state, 0);
 		auto result = value;
@@ -1115,6 +1147,9 @@ uint32_t PackFormattedD16Static(EmitterState& state, uint32_t value, uint32_t co
 			result = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), result, value,
 			                          component);
+		}
+		if (raw_f16) {
+			return result;
 		}
 		if (type == Format::ComponentType::Uint) {
 			return EmitUMin32(state, result, ConstantU32(state, 0xffffu));
@@ -1151,6 +1186,8 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 	const auto zero = ConstantU32CompositeZero(state, components);
 	if (info.byte_size == 0u) return zero;
 	const auto count = mem.data_bits == 16u ? mem.component_count : components;
+	const bool raw_f16 =
+	    mem.data_bits == 16u && IsRawD16FloatFormat(info) && D16PassthroughEnabled();
 	// MTBUF overrides the format and selects channels in order. An invalid V# is still unbound.
 	const auto valid = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
 	                          ConstantU32(state, 0u));
@@ -1182,10 +1219,10 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 			return EmitBitFieldUExtract(state, load_word(component), ConstantU32(state, byte * 8u),
 			                            ConstantU32(state, bits));
 		};
-		return LoadFormattedComponents(ctx, mem, info, count, load_word, load_subword);
+		return LoadFormattedComponents(ctx, mem, info, count, load_word, load_subword, raw_f16);
 	});
 	if (mem.data_bits != 16u) return loaded;
-	return PackFormattedD16Static(state, loaded, count, components, info.type);
+	return PackFormattedD16Static(state, loaded, count, components, info.type, raw_f16);
 }
 
 uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,

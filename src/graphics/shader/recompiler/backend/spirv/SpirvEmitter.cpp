@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -90,7 +91,78 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 	return result;
 }
 
+// Whether the halves of each wave can run as subgroups of their own with the same result: no lane may
+// depend on another. Any vote of a branch refuses, because code behind a branch on EXEC can restore EXEC
+// or set scalar values for all lanes, and then a half without a live lane would miss it.
+bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
+	if (!SplitsWaves() || program.stage != ShaderType::Compute || program.wave_size != 64u ||
+	    workgroup == nullptr || workgroup->host_subgroup_size != 32u ||
+	    program.dispatcher_fallback) {
+		return false;
+	}
+	const uint64_t x     = std::max(workgroup->threads_num[0], 1u);
+	const uint64_t y     = std::max(workgroup->threads_num[1], 1u);
+	const uint64_t z     = std::max(workgroup->threads_num[2], 1u);
+	const uint64_t total = x * y * z;
+	if (total < 64u || total > 1024u || x > 1024u || y > 1024u || z > 64u) {
+		return false;
+	}
+	const auto& info = program.info;
+	if (info.uses_lds || info.uses_gds || info.uses_swizzle || info.subgroup_ballot ||
+	    info.subgroup_shuffle || info.subgroup_arithmetic || info.subgroup_local_invocation_id ||
+	    info.subgroup_barrier || info.compute_derivatives || info.ray_query || info.function_lds) {
+		return false;
+	}
+	using Op = IR::ValueOpcode;
+	// Without votes the blocks run in order. A wave sees its own stores, other subgroups need not.
+	bool stored = false;
+	for (const auto* block: program.blocks) {
+		if (block->terminator.kind == CFG::TerminatorKind::IndirectBranch) return false;
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			switch (op) {
+				case Op::ConditionRef:
+				case Op::Barrier:
+				case Op::Ballot:
+				case Op::LiveMask:
+				case Op::ReadFirstLane:
+				case Op::ReadLane:
+				case Op::WriteLane:
+				case Op::SubgroupReduceU32:
+				case Op::LaneId:
+				case Op::DppMoveU32:
+				case Op::DppUpdateU32:
+				case Op::SwizzleU32:
+				case Op::Permlane16U32:
+				case Op::PermuteU32:
+				case Op::BpermuteU32:
+				case Op::DataAppend:
+				case Op::DataConsume:
+				case Op::MeshAllocate: return false;
+				default: break;
+			}
+			const auto buffer  = IR::BufferAccessOf(op);
+			const auto address = IR::AddressOpcodeInfoOf(op).access;
+			const auto image   = IR::ImageOpcodeInfoOf(op).access;
+			const bool atomic =
+			    buffer == IR::BufferAccess::Atomic || image == IR::ImageAccess::Atomic;
+			if (stored && (atomic || buffer == IR::BufferAccess::Read ||
+			               address == IR::AddressAccess::Read || image == IR::ImageAccess::Read)) {
+				return false;
+			}
+			stored |= atomic || buffer == IR::BufferAccess::Write ||
+			          address == IR::AddressAccess::Write || image == IR::ImageAccess::Write;
+		}
+	}
+	return true;
+}
+
 } // namespace
+
+bool SplitsWaves() {
+	const auto* value = std::getenv("KYTY_WAVE32_CS");
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data, const Profile& profile,
@@ -121,7 +193,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup->threads_num[2] <= 1u;
 	state.lane_count =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
-	    !low_half_only
+	    !low_half_only && !RunsHalvesAlone(program, workgroup)
 	        ? 2u
 	        : 1u;
 	state.workgroup_visibility = SeesOnlyOwnWorkgroup(program, profile, input_info);

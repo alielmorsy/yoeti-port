@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cstring>
 #include <fmt/format.h>
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <spirv/unified1/spirv.hpp>
 #include <unordered_set>
 #include <utility>
 #include <xxhash.h>
@@ -45,13 +47,14 @@ struct Frame {
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
 // Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
 // same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 11;
+constexpr uint64_t kShaderStoreVersion = 12;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	Writer header;
 	IoAll(header, kShaderStoreVersion, SpirvProfile(graphics),
-	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize,
+	      ShaderRecompiler::Spirv::SplitsWaves());
 	return std::move(header.bytes);
 }
 
@@ -304,6 +307,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
 		CheckpointDriverCache();
 	}
+	std::string split_waves;
+	for (const auto hash: m_split_waves) split_waves += fmt::format(" 0x{:016x}", hash);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Compute waves as two subgroups (KYTY_WAVE32_CS): {}, shader cache {}, {} shaders:{}\n",
+	    ShaderRecompiler::Spirv::SplitsWaves() ? "on" : "off", Common::PathToString(path),
+	    m_split_waves.size(), split_waves));
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: {} {} programs, {} modules, {} pipelines in {} ms\n",
 	    stop.stop_requested() ? "cancelled after" : "loaded",
@@ -483,6 +492,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			NoteSplitWaves(module, spirv);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
@@ -513,9 +523,26 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 	return true;
 }
 
+// Two halves in one thread always declare the ballot capability, a half of its own never does.
+void PipelineCache::NoteSplitWaves(const ShaderModule& module, std::span<const uint32_t> spirv) {
+	if (module.info.stage != ShaderType::Compute || module.info.wave_size != 64u ||
+	    m_graphics.subgroup_size != 32u) {
+		return;
+	}
+	for (size_t at = 5; at + 1 < spirv.size() && (spirv[at] & spv::OpCodeMask) == spv::OpCapability;
+	     at += spirv[at] >> spv::WordCountShift) {
+		if (spirv[at + 1] == spv::CapabilityGroupNonUniformBallot) return;
+	}
+	if (m_split_waves.insert(module.info.shader_hash).second && !IsShaderWarmUpActive()) {
+		LOGF("Compute waves as two subgroups: also shader 0x%016" PRIx64 "\n",
+		     module.info.shader_hash);
+	}
+}
+
 // Records are encoded here, since programs and modules change later.
 void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
                                 const ShaderModule& module, const std::vector<uint32_t>& spirv) {
+	NoteSplitWaves(module, spirv);
 	if (!m_store) {
 		return;
 	}

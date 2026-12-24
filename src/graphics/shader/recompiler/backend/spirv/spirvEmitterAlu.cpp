@@ -1,6 +1,9 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -176,8 +179,32 @@ uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 
 // PPSA26344 forward pixel shaders with over a thousand V_MAD/V_MAC each: letting the driver round
 // once saves an instruction per MAD and moves a color by one unit in the last place.
-static bool FusesMad(uint64_t shader_hash) {
-	return shader_hash == 0x204adac3bdbeb616ull;
+static bool FusesMad(const EmitterState& state) {
+	if (state.program.shader_hash == 0x204adac3bdbeb616ull) {
+		return true;
+	}
+	const auto* env = std::getenv("KYTY_FUSE_MAD");
+	// Off by default: one unit in the last place already moved a floor() to another table row.
+	if (env == nullptr || std::strcmp(env, "0") == 0) {
+		return false;
+	}
+	const bool fuse_compute = std::strcmp(env, "all") == 0 || std::strcmp(env, "2") == 0;
+	const auto& info = state.program.info;
+	if (info.bvh || info.bvh8 || info.ray_query) {
+		return false;
+	}
+	if (state.program.stage == ShaderType::Compute) {
+		return fuse_compute;
+	}
+	if (state.program.stage == ShaderType::Pixel) {
+		const bool exports_depth =
+		    state.depth_variable != 0 ||
+		    std::ranges::any_of(info.outputs, [](const auto& output) {
+			    return output.kind == IR::StageOutputKind::Depth;
+		    });
+		return !exports_depth;
+	}
+	return false;
 }
 
 uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
@@ -187,7 +214,7 @@ uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	// b = EmitFlushF32DenormToSignedZero(state, b);
 	// c = EmitFlushF32DenormToSignedZero(state, c);
 	const auto product = EmitFPMul32(state, a, b);
-	const bool fused   = FusesMad(state.program.shader_hash);
+	const bool fused   = FusesMad(state);
 	if (!fused) {
 		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
 	}

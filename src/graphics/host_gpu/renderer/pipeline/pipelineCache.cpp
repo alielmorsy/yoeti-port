@@ -447,7 +447,8 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	return std::filesystem::path("_PipelineCache") /
+	       (title_id + (ShaderRecompiler::Spirv::SplitsWaves() ? ".shaders" : ".wave64.shaders"));
 }
 
 std::filesystem::path ShaderListPath() {

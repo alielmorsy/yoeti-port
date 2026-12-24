@@ -1,5 +1,8 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index) {
@@ -530,6 +533,12 @@ uint32_t EncodeFormattedStoreComponent(EmitterState& state, const Format::Buffer
 			data = EmitBitFieldUExtract(state, data, ConstantU32(state, 0), ConstantU32(state, 16));
 		} else if (info.type == Format::ComponentType::Sint) {
 			data = EmitBitFieldSExtract(state, data, ConstantU32(state, 0), ConstantU32(state, 16));
+		} else if (bits == 16u && info.type == Format::ComponentType::Float) {
+			const auto* env = std::getenv("KYTY_D16_PASSTHROUGH");
+			if (env == nullptr || std::strcmp(env, "0") != 0) {
+				return EmitAndConstant(state, data, 0xffffu);
+			}
+			data = EmitBitCastU32F32(state, EmitF16BitsToF32(state, data));
 		} else {
 			data = EmitBitCastU32F32(state, EmitF16BitsToF32(state, data));
 		}
