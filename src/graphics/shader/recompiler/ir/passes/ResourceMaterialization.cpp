@@ -37,6 +37,11 @@ bool SpecializationFail(std::string_view message) {
 	return false;
 }
 
+// A probe can take a size from words that are not valid yet; it must not allocate for them.
+bool ProbeTooLarge(uint64_t words) {
+	return t_srt_readbacks.missing != nullptr && words > (uint64_t {1} << 20u);
+}
+
 Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
                                             Decoder::ImageDimension requested) {
 	const bool is_array = requested == Decoder::ImageDimension::Dim1DArray ||
@@ -343,6 +348,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	};
 	const auto read_keys = [&](uint64_t base, uint64_t size, uint64_t first,
 	                           uint64_t step, uint64_t count) {
+		if (ProbeTooLarge(count)) return false;
 		keys.resize(count);
 		if (count == 0u) return true;
 		if (step == 4u) {
@@ -595,9 +601,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
 	auto* selector_keys = selector != nullptr
-	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
-	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
-	auto& byte_offsets = program.material_keys;
+	    ? &PlanScratch(program).selector_keys[program.selector_groups[source_index]] : nullptr;
+	auto& keys = selector_keys != nullptr ? selector_keys->values : PlanScratch(program).material_keys;
+	auto& byte_offsets = PlanScratch(program).material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
@@ -762,8 +768,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
-			auto& heap_words = program.material_keys;
+			auto& heap_words = PlanScratch(program).material_keys;
 			if (image_heap) {
+				if (ProbeTooLarge(table_size / 4u)) return false;
 				heap_words.resize(table_size / 4u);
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
 					return read_failed("image heap read", 0u, 0u, table_base, 0u, heap_words.size() * sizeof(uint32_t));
@@ -1662,7 +1669,7 @@ void ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	for (auto& keys: program.selector_keys) keys.resolved = false;
+	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;

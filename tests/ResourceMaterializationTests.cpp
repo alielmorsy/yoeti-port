@@ -1147,6 +1147,14 @@ void TestWalkerAsksBeforeLoading() {
         "a walk after a probe kept its zero, or its wait went unnoticed");
   FakeGuestMemory::gpu_written = 0;
 
+  // With SrtServeAll no load is made, not even past the table.
+  const SrtRuntime all{.user_data = user_data, .page_watchers = SrtServeAll,
+                       .serve_load = FakeGuestMemory::Serve};
+  const auto served = walk(all);
+  Check(served.flat == walk(asking).flat && served.traps == 0u &&
+            served.served == offsets.size() + 2u,
+        "a load was made that had to be served");
+
   // The page closes and opens while the walk runs: a load asks, reads or traps, all the same.
   const auto expected = walk(asking).flat;
   std::atomic_bool stop{false};

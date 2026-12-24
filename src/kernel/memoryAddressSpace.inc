@@ -183,6 +183,20 @@ public:
 		return true;
 	}
 
+	// Whether the backing holds these bytes; false for a span with unbacked pages. Locks as little as
+	// TryReadBacking.
+	bool EqualsBacking(uint64_t vaddr, const void* data, uint64_t size) const {
+		bool equal = true;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t start, uint64_t bytes) {
+			    equal = equal && std::memcmp(static_cast<const uint8_t*>(data) + (start - vaddr),
+			                                 m_backing_base + offset, bytes) == 0;
+		    },
+		    [&](uint64_t, uint64_t) { equal = false; });
+		return equal;
+	}
+
 	template <typename Gap>
 	void ReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, Gap&& gap) const {
 		auto* destination = static_cast<uint8_t*>(data);
@@ -627,6 +641,10 @@ public:
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
+	}
+
+	[[nodiscard]] bool EqualsBacking(uint64_t vaddr, const void* data, uint64_t size) const {
+		return m_backing->EqualsBacking(vaddr, data, size);
 	}
 
 	template <bool copy_private>

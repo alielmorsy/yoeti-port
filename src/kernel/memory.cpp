@@ -839,6 +839,30 @@ const void* PageWatchers() {
 	return g_gpu_resources != nullptr ? GetGpuResources().GetPageManager().Watchers() : nullptr;
 }
 
+TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words) {
+	using enum TableWords;
+	const auto  size     = words.size_bytes();
+	const auto* watchers = static_cast<const std::atomic<const uint8_t*>*>(PageWatchers());
+	// As a walker does: a page that traps reads may hold GPU-written bytes, no other page does.
+	for (auto page = vaddr / Graphics::TRACKER_PAGE_SIZE;
+	     watchers != nullptr && page <= (vaddr + size - 1u) / Graphics::TRACKER_PAGE_SIZE; ++page) {
+		const auto region = page / Graphics::TRACKER_REGION_PAGES;
+		if (region >= Graphics::TRACKER_ADDRESS_SIZE / Graphics::TRACKER_REGION_SIZE) {
+			return Changed;
+		}
+		const auto* pages = watchers[region].load(std::memory_order_acquire);
+		if (pages != nullptr &&
+		    pages[page % Graphics::TRACKER_REGION_PAGES * Graphics::TRACKER_PAGE_STATE_SIZE +
+		          Graphics::TRACKER_PAGE_ACCESS_OFFSET] != 0) {
+			if (NeedsGpuReadback(vaddr, size)) {
+				return GpuWritten;
+			}
+			break;
+		}
+	}
+	return g_guest_address_space->EqualsBacking(vaddr, words.data(), size) ? Same : Changed;
+}
+
 uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr) {
 	namespace IR = Graphics::ShaderRecompiler::IR;
 	auto& stats  = Graphics::PerfDiag::GetStats();

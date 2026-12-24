@@ -5,6 +5,8 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <span>
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -150,6 +152,10 @@ const void*            PageWatchers();
 // An SrtLoadServer. The backing serves the load, so false sharing with GPU-written bytes needs no
 // readback; GPU-written bytes are left to the GPU where the walker allows it, else read back.
 uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr);
+enum class TableWords { Same, Changed, GpuWritten };
+// GPU thread: how the words an SRT walker would load at the address now compare with those another
+// thread read there with TryReadBacking.
+TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words);
 // Whether binding the range to a shader that may not touch it changes nothing the guest can see:
 // it is mapped, and a written range holds no image or metadata.
 bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);

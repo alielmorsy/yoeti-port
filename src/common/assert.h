@@ -8,6 +8,11 @@
 
 namespace Common {
 
+// Set on a thread whose work can be given up: a check that fails there throws CheckFailed instead of
+// ending the emulator.
+struct CheckFailed {};
+extern thread_local bool t_checks_throw;
+
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text);
 [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);
 [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);

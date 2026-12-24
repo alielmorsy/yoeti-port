@@ -764,11 +764,18 @@ struct ResourcePlan {
 	std::vector<std::pair<uint32_t, std::vector<uint32_t>>> srt_flat_loads;
 	// What the host uses loads for: code offset, SrtLoadUse bits.
 	std::vector<std::pair<uint32_t, uint32_t>> srt_host_loads;
-	// GPU-thread scratch for walker results and material keys.
+	// GPU-thread scratch for walker results and material keys; see PlanScratch.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
 };
+
+// Another thread that materializes shared plans sets a plan of its own, of which only the scratch
+// is used.
+inline thread_local const ResourcePlan* t_scratch_plan = nullptr;
+[[nodiscard]] inline const ResourcePlan& PlanScratch(const ResourcePlan& plan) {
+	return t_scratch_plan != nullptr ? *t_scratch_plan : plan;
+}
 
 struct Program: ResourcePlan {
 	Program() = default;

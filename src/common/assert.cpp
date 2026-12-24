@@ -9,8 +9,13 @@
 
 namespace Common {
 
+thread_local bool t_checks_throw = false;
+
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
                                    int line) {
+	if (t_checks_throw) {
+		throw CheckFailed {};
+	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, file, line));
 	Subsystems::EmergencyShutdownActive();

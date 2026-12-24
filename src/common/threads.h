@@ -25,6 +25,9 @@ int GetThreadIdUnique();
 // take its core. Returns false when the host refuses.
 bool SetCurrentPriorityHighest();
 #endif
+// For work the emulator can do without: guest threads get the core first. Does nothing elsewhere
+// than on Windows.
+void SetCurrentPriorityBelowNormal();
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 int ReserveCoreForCurrentThread();

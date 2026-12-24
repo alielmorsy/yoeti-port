@@ -45,6 +45,9 @@ inline constexpr uint64_t SrtLoadUnserved = UINT64_MAX;
 // Neither the guest nor the host maps anything below this address: loads there read zero.
 inline constexpr uint64_t SrtNullPageEnd = 0x10000;
 
+// As page_watchers, sends every load to serve_load, which must then serve it.
+inline const void* const SrtServeAll = reinterpret_cast<const void*>(uintptr_t {1});
+
 struct SrtRuntime {
 	std::span<const uint32_t> user_data;
 	uint64_t                  shader_base                = 0;
@@ -117,6 +120,9 @@ bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address);
 // Whether this thread's last walk left such a zero-tested value to the GPU, so the shader may do
 // nothing at all.
 bool LastWalkAssumedNonzero();
+// Makes the results of a walk another thread did count as this thread's last walk, one that left
+// nothing to the GPU.
+void SetLastWalk(const ResourcePlan& plan);
 // Diagnostics: the shader of this thread's last walk, and why the host needs its load at rip.
 enum SrtLoadUse : uint32_t {
 	SrtLoadPointer    = 1u << 0u,

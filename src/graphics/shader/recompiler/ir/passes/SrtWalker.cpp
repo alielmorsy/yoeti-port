@@ -167,7 +167,7 @@ uint32_t OutputOffset(const ResourcePlan& plan) {
 }
 
 const uint8_t* Scratch(const ResourcePlan& plan) {
-	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
+	return reinterpret_cast<const uint8_t*>(PlanScratch(plan).srt_scratch.data());
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
@@ -418,7 +418,7 @@ private:
 	};
 	// The out-of-line part of a guest load whose page may trap.
 	struct Ask {
-		Xbyak::Label entry, load, back;
+		Xbyak::Label entry, load, back, outside;
 	};
 
 	static constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
@@ -1078,7 +1078,7 @@ void WalkerCompiler::CheckPage(Ask& ask) {
 	c.mov(c.rcx, c.r10);
 	c.shr(c.rcx, std::countr_zero(TRACKER_REGION_SIZE));
 	c.cmp(c.rcx, c.qword[At(m_regions)]);
-	c.jae(ask.load);
+	c.jae(ask.outside, Near);
 	c.cmp(c.r10, static_cast<uint32_t>(SrtNullPageEnd));
 	c.jb(ask.entry, Near);
 	c.mov(c.rax, c.qword[At(m_watchers)]);
@@ -1098,6 +1098,10 @@ void WalkerCompiler::EmitAsks() {
 	if (m_asks.empty()) return;
 	Xbyak::Label serve;
 	for (auto& ask: m_asks) {
+		// Without a table every load is made or, for SrtServeAll, asks.
+		c.L(ask.outside);
+		c.cmp(c.qword[At(m_watchers)], 1);
+		c.jne(ask.load, Near);
 		c.L(ask.entry);
 		c.lea(c.rax, c.ptr[c.rip + ask.load]);
 		c.call(serve);
@@ -1439,8 +1443,8 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	// Without a table no region is in it.
 	c.xor_(c.eax, c.eax);
 	c.mov(c.ecx, static_cast<uint32_t>(TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE));
-	c.test(c.r8, c.r8);
-	c.cmovnz(c.eax, c.ecx);
+	c.cmp(c.r8, 1);
+	c.cmova(c.eax, c.ecx);
 	c.mov(c.qword[At(m_regions)], c.rax);
 	for (const auto& [pair, slot]: m_bases) {
 		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
@@ -1642,7 +1646,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		flat.assign(plan.srt_reads.size(), 0u);
 		t_assumed_nonzero = false;
 		end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-		                                       plan.srt_scratch.data(), runtime.shader_base,
+		                                       PlanScratch(plan).srt_scratch.data(), runtime.shader_base,
 		                                       runtime.page_watchers, runtime.serve_load);
 		if (!t_assumed_nonzero || (end != nullptr && CanBindUnreached(plan, runtime))) break;
 		t_assume_nonzero = false;
@@ -1653,7 +1657,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
-		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const std::span captured {PlanScratch(plan).srt_scratch.data() + plan.srt_captures / 8u, end};
 		const auto      first = reads->size();
 		reads->resize(first + captured.size());
 		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {
@@ -1755,6 +1759,11 @@ bool MissSrtRead(uint64_t address, uint64_t size) {
 
 bool LastWalkAssumedNonzero() {
 	return t_assumed_nonzero;
+}
+
+void SetLastWalk(const ResourcePlan& plan) {
+	t_last_shader     = plan.shader_hash;
+	t_assumed_nonzero = false;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
