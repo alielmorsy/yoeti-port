@@ -234,7 +234,7 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 		const auto base = low | uint64_t {high} << 32u;
 		for (uint64_t index = 0; index <= 2; ++index) {
 			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
-			if (context.IsMapped(page, 1)) (void)context.GetBufferCache().FindBuffer(page, 1);
+			if (context.IsMapped(page, 1)) context.GetBufferCache().KeepForAddressReads(page, 1);
 		}
 	};
 	const auto& info = stage.module->info.info;

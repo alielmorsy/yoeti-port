@@ -145,6 +145,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
+		m_address_read_bytes -= buffer.read_by_address ? buffer.Size() : 0;
 		m_lru_cache.Free(buffer.lru_id);
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
@@ -1153,11 +1154,22 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 	return {first, last, begin, end, has_stream_leap};
 }
 
+void BufferCache::KeepForAddressReads(uint64_t vaddr, uint64_t size) {
+	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+	m_address_read_bytes += buffer.read_by_address ? 0 : buffer.Size();
+	buffer.read_by_address = true;
+	TouchBuffer(buffer);
+}
+
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
+	}
+	if (overlap.read_by_address && !new_buffer.read_by_address) {
+		new_buffer.read_by_address = true;
+		m_address_read_bytes += new_buffer.Size();
 	}
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
@@ -1581,6 +1593,13 @@ void BufferCache::RunGarbageCollector() {
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
+		if (buffer.read_by_address && m_address_read_bytes <= m_max_address_read_bytes) {
+			// Its age says nothing: a buffer read in every frame would go, and be read as zero until
+			// the fault handler has brought it back.
+			// shortcut: past the limit the oldest go, used or not; if a game reaches it, note uses in
+			// the shaders as AnyKyty does (7fd679c816).
+			return false;
+		}
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());

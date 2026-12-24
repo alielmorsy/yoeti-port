@@ -195,6 +195,10 @@ struct BufferCacheTestAccess {
     cache.m_critical_gc_memory = critical;
   }
 
+  static void SetAddressReadLimit(BufferCache &cache, uint64_t bytes) {
+    cache.m_max_address_read_bytes = bytes;
+  }
+
   static StreamBuffer &DownloadBuffer(BufferCache &cache) {
     return cache.m_download_buffer;
   }
@@ -7544,14 +7548,15 @@ public:
     constexpr const char *name = "FaultRecordsOverflow";
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
     constexpr u32 pages = 1216;
+    constexpr u32 mapped_pages = pages + 1; // The last one never faults.
     EnsureRuntimeContext();
     int64_t direct = -1;
     void *mapped = nullptr;
     Require(name, "allocation",
             LibKernel::Memory::KernelAllocateDirectMemory(
-                0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), mapped_pages * page, page, 0,
                 &direct) == 0 &&
-                LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, mapped_pages * page, 0x3, 0, direct,
                                                          32 * page) == 0,
             "guest allocation failed");
     const auto base = reinterpret_cast<uint64_t>(mapped);
@@ -7563,7 +7568,7 @@ public:
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
     context.InitializeGpu(nullptr);
-    context.MapMemory(base, pages * page);
+    context.MapMemory(base, mapped_pages * page);
     // Faults the first `count` pages, a multiple of 32, then scans and processes the records.
     const auto scan = [&](u32 count) {
       const auto command = scheduler.Current().Handle();
@@ -7593,11 +7598,30 @@ public:
       reported &= static_cast<bool>(BufferCacheTestAccess::PageOwner(cache, base + i * page));
     }
     Require(name, "pages left", reported, "the pages past the records were not reported later");
-    context.UnmapMemory(base, pages * page);
+    // Nothing touches what shaders read by address, so its age must not evict it.
+    const auto [unread, unread_offset] = cache.ObtainBuffer(base + pages * page, page, true);
+    BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+    for (u32 tick = 0; tick < 400; tick++) cache.RunGarbageCollector();
+    bool kept = unread != nullptr && unread_offset % page == 0;
+    for (u32 i = 0; i < pages; i++) {
+      kept &= static_cast<bool>(BufferCacheTestAccess::PageOwner(cache, base + i * page));
+    }
+    const bool other =
+        static_cast<bool>(BufferCacheTestAccess::PageOwner(cache, base + pages * page));
+    Require(name, "collector", kept && !other,
+            "the collector evicted memory that shaders read by address, or kept other memory");
+    BufferCacheTestAccess::SetAddressReadLimit(cache, pages / 2 * page);
+    for (u32 tick = 0; tick < 400; tick++) cache.RunGarbageCollector();
+    u32 left = 0;
+    for (u32 i = 0; i < pages; i++) {
+      left += BufferCacheTestAccess::PageOwner(cache, base + i * page) ? 1 : 0;
+    }
+    Require(name, "limit", left <= pages / 2, "memory read by address grew without a limit");
+    context.UnmapMemory(base, mapped_pages * page);
     scheduler.Finish();
     Require(name, "release",
-            LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
-                LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+            LibKernel::Memory::KernelMunmap(base, mapped_pages * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, mapped_pages * page) == 0,
             "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
