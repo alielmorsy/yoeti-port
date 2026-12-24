@@ -222,6 +222,51 @@ void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR
 	definition.pointer_type = TypePointer(state, spv::StorageClassUniformConstant, definition.type);
 }
 
+// Two buffers can share memory, and dispatches overlap: once an invocation can learn that another
+// has stored, its later plain loads need Coherent. Whether there is no such load.
+bool LoadsPrecedeSynchronization(const IR::Program& program) {
+	const auto coherent_load = [&](const IR::Inst& inst) {
+		const auto op = inst.GetOpcode();
+		return (IR::BufferAccessOf(op) == IR::BufferAccess::Read ||
+		        IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Read) &&
+		       program.memory_info[inst.Flags<IR::MemoryFlags>().index].coherent;
+	};
+	std::vector<const IR::Block*> work;
+	std::vector<const IR::Block*> after; // Blocks a synchronizing instruction can precede.
+	const auto                    scan = [&](const IR::Block& block, bool synchronized) {
+		for (const auto& inst: block) {
+			const auto op     = inst.GetOpcode();
+			const auto access = IR::BufferAccessOf(op);
+			if (op == IR::ValueOpcode::DataCacheInvalidate || op == IR::ValueOpcode::Barrier ||
+			    access == IR::BufferAccess::Atomic || coherent_load(inst)) {
+				synchronized = true;
+			} else if (synchronized && access == IR::BufferAccess::Read) {
+				return false;
+			}
+		}
+		if (synchronized) {
+			work.push_back(&block);
+		}
+		return true;
+	};
+	if (!std::ranges::all_of(program.blocks, [&](const auto* block) { return scan(*block, false); })) {
+		return false;
+	}
+	while (!work.empty()) {
+		const auto* block = work.back();
+		work.pop_back();
+		for (const auto* next: block->ImmSuccessors()) {
+			if (std::ranges::find(after, next) == after.end()) {
+				after.push_back(next);
+				if (!scan(*next, true)) {
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 void DefineDescriptors(EmitterState& state) {
 	using Kind = IR::DescriptorBindingKind;
 	auto& info = state.program.info;
@@ -308,22 +353,8 @@ void DefineDescriptors(EmitterState& state) {
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
 				// A guest load without GLC may hit L0, so it may hit the host's L1 as well: a second
 				// view of the binding leaves Coherent out, which would send each load to L2 or to
-				// system memory. Two buffers can share memory, and dispatches overlap: once a shader
-				// can learn that another invocation has stored, its plain loads need Coherent too.
-				bool plain_loads = info.coherent_buffers;
-				for (const auto* block: state.program.blocks) {
-					for (const auto& inst: *block) {
-						const auto op     = inst.GetOpcode();
-						const auto access = IR::BufferAccessOf(op);
-						const bool load   = access == IR::BufferAccess::Read ||
-						                  IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Read;
-						plain_loads &=
-						    op != IR::ValueOpcode::DataCacheInvalidate && op != IR::ValueOpcode::Barrier &&
-						    access != IR::BufferAccess::Atomic &&
-						    !(load &&
-						      state.program.memory_info[inst.Flags<IR::MemoryFlags>().index].coherent);
-					}
-				}
+				// system memory.
+				const bool plain_loads = info.coherent_buffers && LoadsPrecedeSynchronization(state.program);
 				const bool aliased = info.buffer_u8 || info.buffer_u16 ||
 				                     info.buffer_int64_atomics || plain_loads;
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {

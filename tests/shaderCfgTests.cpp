@@ -2095,6 +2095,13 @@ void TestNativeDataCacheInvalidation() {
     Check(DisassembleSpirvBinary(synchronized.spirv).find("buffers_plain") == std::string::npos,
           "a shader that synchronizes with others must keep its plain loads coherent");
   }
+  // An append at the end tells the loads before it nothing.
+  std::vector<uint32_t> append(mixed.begin(), mixed.end() - 1);
+  append.insert(append.end(), {EncodeMubuf0(0x32, 8, false), EncodeMubuf1(1, 0, 0), EncodeSopp(0x01)});
+  const auto appended = RecompileForTest(append, options);
+  CheckSpirvBinaryValidates(appended.spirv);
+  Check(DisassembleSpirvBinary(appended.spirv).find("buffers_plain") != std::string::npos,
+        "an atomic after the last load must not make the loads coherent");
 }
 
 void TestNativeStoreCompletion() {
