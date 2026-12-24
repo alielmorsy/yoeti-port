@@ -223,6 +223,21 @@ struct BufferCacheTestAccess {
     return owner == nullptr ? BufferId{} : *owner;
   }
 
+  // The copies in flight, in slot order.
+  static std::vector<BufferCache::GuestTransfer *> BusyTransfers(BufferCache &cache) {
+    std::vector<BufferCache::GuestTransfer *> busy;
+    for (auto &transfer : cache.m_guest_transfers)
+      if (transfer.busy) busy.push_back(&transfer);
+    return busy;
+  }
+
+  // What a thread that joined the copy does.
+  static void FinishTransfer(BufferCache &cache, BufferCache::GuestTransfer &transfer) {
+    if (cache.m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX) != vk::Result::eSuccess)
+      std::abort();
+    cache.FinishGuestTransfer(transfer);
+  }
+
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
   }
@@ -9316,6 +9331,98 @@ public:
       }
       Require(name, "reused slot, polled list", forgotten,
               "the polled list kept another transfer's slot");
+    }
+
+    // Copies started together share one submission. They are finished in any order, and each slot is
+    // reused without disturbing the rest.
+    {
+      constexpr std::array<uint64_t, 4> pages{0x14000, 0x24000, 0x34000, 0x5c000};
+      for (u32 frame = 0; frame < 3; ++frame) {
+        for (const auto page : pages) {
+          on_gpu([&] {
+            write(page, frame);
+            cache.StampGpuWrites();
+            scheduler.Finish();
+          });
+          (void)*reinterpret_cast<const volatile u32 *>(base + page);
+        }
+        on_gpu([&] { cache.RunGarbageCollector(); });
+      }
+      auto &stats = PerfDiag::GetStats();
+      u32 covered = 0;
+      for (u32 round = 0; round < 200 && covered != 0xf; ++round) {
+        on_gpu([&] {
+          cache.RunGarbageCollector();
+          cache.PublishHotCopies();
+          for (u32 page = 0; page < pages.size(); ++page) write(pages[page], 4000 + round * 4 + page);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          const auto submits = stats.finished_copies.load() + stats.unfinished_copies.load();
+          const auto before = BufferCacheTestAccess::BusyTransfers(cache).size();
+          cache.CopyHotPages();
+          const auto batch = BufferCacheTestAccess::BusyTransfers(cache);
+          Require(name, "copies started together",
+                  before == 0 && batch.size() == pages.size() &&
+                      stats.finished_copies.load() + stats.unfinished_copies.load() == submits + 1,
+                  "copies started in one pass were not one submission");
+          const u32 first = round % pages.size();
+          BufferCacheTestAccess::FinishTransfer(cache, *batch[first]);
+          // The next copy takes a free slot and waits for a running write.
+          auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
+          for (u32 fill = 0; fill < 2000; ++fill)
+            buffer.Fill(buffer.Offset(base + 0x80000), 0x60000, fill);
+          write(0xf0000, 5000 + round);
+          cache.StampGpuWrites();
+          const auto running = scheduler.CurrentTick();
+          scheduler.Flush();
+          const bool polled = !cache.PollReadback(base + 0xf0000, 4);
+          cache.PublishHotCopies();
+          bool published = true;
+          for (u32 page = 0; page < pages.size(); ++page)
+            published &= !cache.HasGpuDirtyBytes(base + pages[page], 4) &&
+                         read(pages[page]) == 4000 + round * 4 + page;
+          if (polled && !scheduler.IsFree(running)) {
+            Require(name, "batch after a slot's reuse", published,
+                    "a reused slot held up the other copies of its batch");
+            covered |= 1u << first;
+          }
+          cache.ReadMemory(base + 0xf0000, 4);
+          Require(name, "copy in a batch's slot", read(0xf0000) == 5000 + round, "a copy was stale");
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while (cache.HasPolledReadback() && std::chrono::steady_clock::now() < deadline)
+            (void)cache.FinishPolledReadbacks();
+          Require(name, "batch, polled copy", !cache.HasPolledReadback(), "a polled copy never landed");
+        });
+      }
+      Require(name, "batch orders", covered == 0xf, "a write never ran long enough to test every order");
+
+      std::atomic<bool> done{false}, back{false};
+      std::vector<std::jthread> readers;
+      for (const auto page : pages) {
+        readers.emplace_back([&, page] {
+          for (u32 last = 0; !done.load();) {
+            const auto value = *reinterpret_cast<const volatile u32 *>(base + page);
+            if (value < last) back = true;
+            last = value;
+          }
+        });
+      }
+      for (u32 value = 10000; value < 10600; ++value) {
+        on_gpu([&] {
+          for (const auto page : pages) write(page, value);
+          cache.StampGpuWrites();
+          if (value % 3 == 0) scheduler.Flush();
+          cache.CopyHotPages();
+          cache.PublishHotCopies();
+          if (value % 5 == 0) cache.RunGarbageCollector();
+        });
+      }
+      done = true;
+      readers.clear();
+      for (const auto page : pages)
+        Require(name, "batches against readers",
+                !back.load() && *reinterpret_cast<const volatile u32 *>(base + page) == 10599,
+                "a batched copy lost or replaced newer bytes");
     }
 
     // Another thread, through the fault route, for submitted and recorded writes.

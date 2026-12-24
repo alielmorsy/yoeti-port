@@ -282,22 +282,22 @@ uint64_t BufferCache::HotCopyLimit(bool refresh) {
 void BufferCache::StartHotCopies(uint64_t limit) {
 	constexpr size_t   MaxTransfers = 16; // The others stay free for threads that wait.
 	constexpr uint64_t MaxGap       = 32 * 1024;
-	m_hot_tick      = limit;
-	uint64_t begin  = 0;
-	uint64_t end    = 0;
-	uint64_t tick   = 0;
-	const auto submit = [&] {
+	m_hot_tick           = limit;
+	uint64_t       begin = 0;
+	uint64_t       end   = 0;
+	GuestTransfer* batch = nullptr;
+	const auto record = [&] {
 		if (begin == end) {
 			return;
 		}
 		auto& buffer = m_slot_buffers[*m_page_table.Find(begin >> PageTable::kPageBits)];
-		tick = std::max(tick, m_scheduler.GetMasterSemaphore().KnownGpuTick());
-		if (auto* transfer = SubmitGuestTransfer(buffer, begin, end - begin, tick)) {
+		if (auto* transfer = RecordGuestTransfer(buffer, begin, end - begin, limit - 1, batch)) {
+			batch = batch != nullptr ? batch : transfer;
 			m_hot_transfers.push_back(transfer);
 			PerfDiag::GetStats().hot_copies.fetch_add(1, std::memory_order_relaxed);
 		}
 	};
-	m_hot_pages.ForEachSubmitted(m_hot_tick, m_gc_tick, [&](uint64_t page, uint64_t written) {
+	m_hot_pages.ForEachSubmitted(m_hot_tick, m_gc_tick, [&](uint64_t page, uint64_t) {
 		if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
 			return true; // Read back already.
 		}
@@ -309,19 +309,20 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 		if (begin == end || page - end > MaxGap || page + TRACKER_PAGE_SIZE - begin > DownloadWindowSize ||
 		    (page != end && PendingWriteTick(end, page - end) != 0) ||
 		    !m_slot_buffers[*owner].IsInBounds(begin, TRACKER_PAGE_SIZE)) {
-			submit();
+			record();
 			begin = end = 0;
 			if (m_hot_transfers.size() >= MaxTransfers) {
 				return false;
 			}
 			begin = page;
-			tick  = 0;
 		}
-		end  = page + TRACKER_PAGE_SIZE;
-		tick = std::max(tick, written);
+		end = page + TRACKER_PAGE_SIZE;
 		return true;
 	});
-	submit();
+	record();
+	if (batch != nullptr) {
+		SubmitGuestTransfers(*batch);
+	}
 }
 
 void BufferCache::PublishHotCopies() {
@@ -447,11 +448,28 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	return finished;
 }
 
+bool BufferCache::IsUnused(const GuestTransfer& slot) const {
+	// The transfers of a batch use the fence and the commands of its first slot.
+	return std::ranges::none_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+		return (transfer.busy || transfer.waiters != 0) &&
+		       (&transfer == &slot || transfer.fence == slot.own_fence);
+	});
+}
+
 BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
                                                              uint64_t size, uint64_t write_tick) {
-	const auto slot = std::ranges::find_if(m_guest_transfers, [](const GuestTransfer& transfer) {
-		return !transfer.busy && transfer.waiters == 0;
-	});
+	auto* transfer = RecordGuestTransfer(buffer, start, size, write_tick, nullptr);
+	if (transfer != nullptr) {
+		SubmitGuestTransfers(*transfer);
+	}
+	return transfer;
+}
+
+BufferCache::GuestTransfer* BufferCache::RecordGuestTransfer(const Buffer& buffer, uint64_t start,
+                                                             uint64_t size, uint64_t write_tick,
+                                                             GuestTransfer* batch) {
+	const auto slot = std::ranges::find_if(
+	    m_guest_transfers, [&](const GuestTransfer& transfer) { return IsUnused(transfer); });
 	if (slot == m_guest_transfers.end() || size > DownloadWindowSize) {
 		return nullptr;
 	}
@@ -480,7 +498,7 @@ BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffe
 		    m_graphics.device.allocateCommandBuffers(&command_info, &slot->command),
 		    "allocate guest readback commands");
 		const vk::FenceCreateInfo fence_info {};
-		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &slot->fence),
+		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &slot->own_fence),
 		                     "create guest readback fence");
 	}
 	slot->start = start;
@@ -494,23 +512,31 @@ BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffe
 	// writes there are uploads into bytes it does not publish.
 	const auto          span = slot->ranges.back().second - slot->first;
 	const vk::BufferCopy copy {buffer.Offset(slot->first), 0, span};
-	const vk::CommandBufferBeginInfo begin {
-	    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
-	RequireVulkanSuccess(slot->command.begin(&begin), "begin guest readback commands");
-	slot->command.copyBuffer(buffer.Handle(), slot->staging->Handle(), 1, &copy);
-	const vk::BufferMemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	                                       .dstAccessMask = vk::AccessFlagBits::eHostRead,
-	                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	                                       .buffer = slot->staging->Handle(),
-	                                       .size   = span};
-	slot->command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                              vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
-	                              nullptr);
-	RequireVulkanSuccess(slot->command.end(), "end guest readback commands");
-	slot->finished = SubmitTransferCommand(slot->command, slot->fence, write_tick);
-	slot->busy     = true;
+	if (batch == nullptr) {
+		batch = &*slot;
+		const vk::CommandBufferBeginInfo begin {
+		    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+		RequireVulkanSuccess(slot->command.begin(&begin), "begin guest readback commands");
+	}
+	batch->command.copyBuffer(buffer.Handle(), slot->staging->Handle(), 1, &copy);
+	slot->fence = batch->own_fence;
+	slot->busy  = true;
 	return &*slot;
+}
+
+void BufferCache::SubmitGuestTransfers(GuestTransfer& batch) {
+	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                 .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	batch.command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                              vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+	                              nullptr);
+	RequireVulkanSuccess(batch.command.end(), "end guest readback commands");
+	const bool finished = SubmitTransferCommand(batch.command, batch.fence, batch.tick);
+	for (auto& transfer: m_guest_transfers) {
+		if (transfer.busy && transfer.fence == batch.fence) {
+			transfer.finished = finished;
+		}
+	}
 }
 
 void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
@@ -682,8 +708,8 @@ bool BufferCache::CanReadInsidePacket(uint64_t vaddr, uint64_t size) {
 	return bytes == TRACKER_PAGE_SIZE && m_gpu_modified_ranges.Intersects(first, bytes) &&
 	       PendingWriteTick(first, bytes) != m_scheduler.CurrentTick() &&
 	       (FindGuestTransfer(first) != nullptr ||
-	        std::ranges::any_of(m_guest_transfers, [](const GuestTransfer& transfer) {
-		        return !transfer.busy && transfer.waiters == 0;
+	        std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+		        return IsUnused(transfer);
 	        }));
 }
 
@@ -855,7 +881,7 @@ BufferCache::~BufferCache() {
 	}
 	m_graphics.device.destroyFence(m_transfer_fence, nullptr);
 	for (const auto& transfer: m_guest_transfers) {
-		m_graphics.device.destroyFence(transfer.fence, nullptr);
+		m_graphics.device.destroyFence(transfer.own_fence, nullptr);
 	}
 	m_graphics.device.destroyCommandPool(m_transfer_pool, nullptr);
 	for (const auto backing: m_bda_backing) {

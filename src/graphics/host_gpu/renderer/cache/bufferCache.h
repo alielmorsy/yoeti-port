@@ -242,7 +242,8 @@ private:
 	struct GuestTransfer {
 		std::unique_ptr<Buffer>     staging;
 		vk::CommandBuffer           command = nullptr;
-		vk::Fence                   fence   = nullptr;
+		vk::Fence                   own_fence = nullptr;
+		vk::Fence                   fence   = nullptr; // Its batch's first slot's own one.
 		bool                        busy    = false; // Until its bytes are published.
 		uint32_t                    waiters = 0; // Threads that still use the fence.
 		uint64_t                    start   = 0; // The window it reads.
@@ -269,6 +270,13 @@ private:
 	                                         GuestWait* wait);
 	[[nodiscard]] GuestTransfer* SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
 	                                                 uint64_t size, uint64_t write_tick);
+	// Adds a transfer to the unsubmitted ones begun with `batch`, or begins a batch without it.
+	// All of a batch need the same write_tick, and it must be submitted before anything waits.
+	[[nodiscard]] GuestTransfer* RecordGuestTransfer(const Buffer& buffer, uint64_t start,
+	                                                 uint64_t size, uint64_t write_tick,
+	                                                 GuestTransfer* batch);
+	void                         SubmitGuestTransfers(GuestTransfer& batch);
+	[[nodiscard]] bool           IsUnused(const GuestTransfer& slot) const;
 	// Whether the transfer only waits for another one ahead of it, which a new copy would pass.
 	[[nodiscard]] bool IsHeldUp(const GuestTransfer& transfer);
 	// Publishes the pages of a finished transfer that the GPU did not write meanwhile. Transfers can

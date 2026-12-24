@@ -645,7 +645,7 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.hot_copies.exchange(0, std::memory_order_relaxed) / seconds);
 	const auto copy_waits = s.finished_waits.exchange(0, std::memory_order_relaxed);
 	std::fprintf(out,
-	             "  TRANSFER_COPIES: of finished writes %.1f/s, waited for %.1f/s, avg %.3f ms, longest "
+	             "  TRANSFER_SUBMITS: of finished writes %.1f/s, waited for %.1f/s, avg %.3f ms, longest "
 	             "%.2f ms | of unfinished writes %.1f/s, held up and passed by %.1f/s\n",
 	             s.finished_copies.exchange(0, std::memory_order_relaxed) / seconds, copy_waits / seconds,
 	             s.finished_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 /
