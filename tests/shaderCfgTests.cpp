@@ -12822,6 +12822,46 @@ void TestComputeLdsAllocationIdentity() {
   Check(MakeStageStaticKey(lds_896) != MakeStageStaticKey(split_wave),
         "compute shader identity omitted the host subgroup size");
 
+  // Two shaders have a variant of 32 threads without the high half of their wave64.
+  {
+    const uint32_t tid_store[] = {
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(0, 0, 0),
+        EncodeSopp(0x01),
+    };
+    auto opts = MakeCompileOptions(ShaderType::Compute);
+    opts.wave_size = 64;
+    opts.shader_hash = 0x9ef8d7490c3c2086ull;
+    ShaderComputeInputInfo cs32{};
+    cs32.thread_ids_num = 1;
+    cs32.wave_size = 64;
+    cs32.host_subgroup_size = 32;
+    cs32.threads_num[0] = 32;
+    cs32.threads_num[1] = cs32.threads_num[2] = 1;
+    auto cs64 = cs32;
+    cs64.threads_num[0] = 64;
+    Check(MakeStageStaticKey(cs32) != MakeStageStaticKey(cs64),
+          "32-thread and 64-thread compute variants must have distinct static keys");
+    opts.input_info.compute = &cs32;
+    const auto res32 = RecompileForTest(tid_store, opts);
+    CheckSpirvBinaryValidates(res32.spirv);
+    opts.input_info.compute = &cs64;
+    const auto res64 = RecompileForTest(tid_store, opts);
+    CheckSpirvBinaryValidates(res64.spirv);
+    const auto spv32 = DisassembleSpirvBinary(res32.spirv);
+    const auto stores = [](const std::string& text) {
+      size_t count = 0;
+      for (size_t at = 0; (at = text.find("OpStore", at)) != std::string::npos; ++at) ++count;
+      return count;
+    };
+    opts.shader_hash = 0;
+    opts.input_info.compute = &cs32;
+    const auto other = RecompileForTest(tid_store, opts);
+    Check(spv32.find("OpExecutionMode %main LocalSize 32 1 1") != std::string::npos &&
+              stores(spv32) == 1u && stores(DisassembleSpirvBinary(res64.spirv)) == 2u &&
+              stores(DisassembleSpirvBinary(other.spirv)) == 2u,
+          "only the listed shaders should drop the high half of a 32-thread group");
+  }
+
   auto tg_size_disabled = lds_896;
   auto tg_size_enabled = lds_896;
   tg_size_enabled.tg_size_en = true;

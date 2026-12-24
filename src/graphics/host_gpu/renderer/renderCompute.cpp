@@ -410,6 +410,46 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		input_info.dispatch_threads_num[2]    = thread_group_z;
 	}
 
+	// 0x9ef8d7490c3c2086 and 0x2c38c3b24c35f102 mask EXEC at entry with
+	// (flattened_srt[1] + global_id < flattened_srt[0]) && (global_id < flattened_srt[2]).
+	// For a single 64-thread workgroup whose CPU-known count leaves lanes 32..63 empty,
+	// re-select the 32-thread single-half module (exact for any input; >32 or GPU-written
+	// counts stay on the 64-thread 2-lane module).
+	const auto is_high_half_empty = [&](uint32_t threads) {
+		const auto hash = input_info.stage.module->info.shader_hash;
+		if (hash != 0x9ef8d7490c3c2086ull && hash != 0x2c38c3b24c35f102ull) return false;
+		if (input_info.wave_size != 64u || input_info.host_subgroup_size != 32u ||
+		    input_info.threads_num[0] != threads || input_info.threads_num[1] != 1u ||
+		    input_info.threads_num[2] != 1u || input_info.workgroup_counts[0] != 1u ||
+		    input_info.workgroup_counts[1] != 1u || input_info.workgroup_counts[2] != 1u) {
+			return false;
+		}
+		const auto& res = *input_info.stage.resources;
+		if (res.flattened_srt.size() < 3u) return false;
+		const auto is_gpu_word = [&](uint32_t word) {
+			return std::ranges::any_of(res.gpu_srt_words,
+			                           [&](const auto& entry) { return entry.first == word; });
+		};
+		if (!is_gpu_word(2u) && res.flattened_srt[2] <= 32u) return true;
+		if (!is_gpu_word(0u) && !is_gpu_word(1u) && res.flattened_srt[0] <= 32u &&
+		    res.flattened_srt[1] <= res.flattened_srt[0]) {
+			return true;
+		}
+		return false;
+	};
+	if (is_high_half_empty(64u)) {
+		auto low_half_regs = cs_regs;
+		low_half_regs.cs_regs.num_thread_x = 32u;
+		if (!m_context.GetPipelineCache().GetComputeProgram(low_half_regs, input_info, missing)) {
+			return;
+		}
+		// The call read the guest's words again: they may have changed.
+		if (!is_high_half_empty(32u) &&
+		    !m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) {
+			return;
+		}
+	}
+
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	// A count only the GPU knows may be zero, and then the shader writes nothing.

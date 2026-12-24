@@ -40,8 +40,15 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		state.builder.EnableNames();
 	}
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
+	// DispatchDirect asks for 32 threads of these two only where lanes 32-63 stay empty. Other small
+	// groups keep both halves.
+	const bool low_half_only =
+	    (program.shader_hash == 0x9ef8d7490c3c2086ull || program.shader_hash == 0x2c38c3b24c35f102ull) &&
+	    workgroup != nullptr && workgroup->threads_num[0] == 32u && workgroup->threads_num[1] <= 1u &&
+	    workgroup->threads_num[2] <= 1u;
 	state.lane_count =
-	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
+	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
+	    !low_half_only
 	        ? 2u
 	        : 1u;
 	DefineModule(state);
