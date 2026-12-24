@@ -1893,8 +1893,19 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			metadata->second.clear_mask.set();
 		}
 		const auto& range           = desc.info.metadata.range;
+		const auto  slice_size      = range.size / std::max(desc.info.resources.layers, 1u);
 		metadata->second.owner      = id;
-		metadata->second.slice_size = range.size / std::max(desc.info.resources.layers, 1u);
+		if (!inserted && metadata->second.slice_size != slice_size && slice_size != 0) {
+			// Another surface takes the HTile over. A fill made for it counted the old one's slices.
+			auto& mask = metadata->second.clear_mask;
+			mask.reset();
+			const auto slices = std::min<uint64_t>(metadata->second.filled / slice_size, mask.size());
+			for (uint64_t slice = 0; slice < slices; ++slice) {
+				mask.set(slice);
+			}
+		}
+		metadata->second.slice_size = slice_size;
+		metadata->second.filled     = 0;
 		metadata->second.size       = std::max(metadata->second.size, range.size);
 		metadata->second.stencil_compressed = desc.info.metadata.stencil_compressed;
 	}
@@ -2484,6 +2495,9 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 		if (meta.slice_size == 0 ||
 		    (fill == HtileFill::ClearDepth && meta.stencil_compressed)) {
 			continue;
+		}
+		if (address <= base) {
+			meta.filled = fill != HtileFill::Expand ? end - base : 0;
 		}
 		const auto offset = address > base ? address - base : 0;
 		const auto first  = (offset + meta.slice_size - 1) / meta.slice_size;

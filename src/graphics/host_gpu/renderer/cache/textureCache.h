@@ -121,6 +121,7 @@ private:
 		ImageId  owner;
 		uint64_t slice_size = 0;
 		uint64_t size       = 0; // Of the most slices a bind has shown.
+		uint64_t filled     = 0; // Bytes from the start that a fill cleared since the last bind.
 		bool     stencil_compressed = false;
 	};
 

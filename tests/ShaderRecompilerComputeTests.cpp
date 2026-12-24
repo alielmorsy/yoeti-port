@@ -10389,6 +10389,18 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
+      // Memory is reused: the guest clears the HTile of a smaller surface before its first bind.
+      const auto prefix_htile = depth_prefix.info.metadata.range;
+      (void)texture_cache.ClearMeta(prefix_htile.address, prefix_htile.size / 4);
+      depth_prefix.info.metadata.range.size = prefix_htile.size / 2;
+      (void)texture_cache.FindDepthTarget(prefix_id, depth_prefix);
+      Require(name, "HTile taken over by a smaller surface",
+              texture_cache.IsMetaCleared(prefix_htile.address, 0) &&
+                  !texture_cache.IsMetaCleared(prefix_htile.address, 1),
+              "a clear before the first bind was counted in the layers of the surface before");
+      (void)texture_cache.TouchMeta(prefix_htile.address, 0, false);
+      depth_prefix.info.metadata.range = prefix_htile;
+      (void)texture_cache.FindDepthTarget(prefix_id, depth_prefix);
       Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000, depth_prefix.info.metadata.range.size),
               "the depth prefix did not register its HTile range");
       const auto prefix_alias = texture_cache.FindImage(htile_storage);
