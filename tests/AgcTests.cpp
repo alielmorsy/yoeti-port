@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/shader/shader.h"
 #include "libs/agc.h"
 #include "loader/symbolDatabase.h"
@@ -6,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <optional>
 #include <tuple>
 
 namespace Libs {
@@ -104,6 +106,67 @@ TEST(Agc, PrimeUtcl2WritesPacketTheCpSkips) {
 	}
 	EXPECT_EQ(g_cp_op_func[Pm4::IT_PRIME_UTCL2], &CpOpNop);
 	EXPECT_TRUE(g_cp_op_keeps_draw_window[Pm4::IT_PRIME_UTCL2]);
+}
+
+// What the guest orders dispatches with ends the window in which they may overlap.
+TEST(ComputeOverlap, SynchronisationEndsTheWindow) {
+	for (const auto opcode: {Pm4::IT_DISPATCH_DIRECT, Pm4::IT_DISPATCH_INDIRECT, Pm4::IT_SET_SH_REG,
+	                         Pm4::IT_SET_SH_REG_INDIRECT, Pm4::IT_INDIRECT_BUFFER, Pm4::IT_NOP}) {
+		EXPECT_TRUE(g_cp_op_keeps_draw_window[opcode]) << opcode;
+	}
+	for (const auto opcode:
+	     {Pm4::IT_EVENT_WRITE, Pm4::IT_ACQUIRE_MEM, Pm4::IT_RELEASE_MEM, Pm4::IT_WAIT_REG_MEM,
+	      Pm4::IT_WAIT_REG_MEM_64, Pm4::IT_MEM_SEMAPHORE, Pm4::IT_REWIND, Pm4::IT_PFP_SYNC_ME,
+	      Pm4::IT_WRITE_DATA, Pm4::IT_DMA_DATA, Pm4::IT_COPY_DATA, Pm4::IT_COND_EXEC,
+	      Pm4::IT_SET_PREDICATION}) {
+		EXPECT_FALSE(g_cp_op_keeps_draw_window[opcode]) << opcode;
+	}
+}
+
+TEST(ComputeOverlap, OnlyEarlierWindowsConflict) {
+	using Cause = PerfDiag::ComputeBarrier;
+	ComputeAccess reader, writer, address, gds, image_reader, image_writer, heap;
+	reader.reads.Add(0x1000, 0x100);
+	writer.writes.Add(0x10ff, 1);
+	address.address_readers.push_back(1);
+	gds.gds = true;
+	image_reader.images_read.push_back(ImageId {7});
+	image_writer.images_written.push_back(ImageId {7});
+	heap.any_image = true;
+	for (const auto& [first, second, cause]:
+	     {std::tuple {&reader, &reader, std::optional<Cause> {}},
+	      std::tuple {&reader, &writer, std::optional {Cause::Access}},
+	      std::tuple {&writer, &writer, std::optional {Cause::Access}},
+	      std::tuple {&address, &reader, std::optional<Cause> {}},
+	      std::tuple {&address, &address, std::optional<Cause> {}},
+	      std::tuple {&address, &writer, std::optional {Cause::Address}},
+	      std::tuple {&gds, &gds, std::optional {Cause::Gds}},
+	      std::tuple {&gds, &writer, std::optional<Cause> {}},
+	      std::tuple {&image_reader, &image_writer, std::optional {Cause::Access}},
+	      std::tuple {&heap, &image_writer, std::optional {Cause::Access}},
+	      std::tuple {&heap, &image_reader, std::optional<Cause> {}}}) {
+		for (const bool swapped: {false, true}) {
+			const auto&  before = swapped ? *second : *first;
+			const auto&  after  = swapped ? *first : *second;
+			ComputeGroup group;
+			group.Add(before, 1);
+			EXPECT_FALSE(group.Conflict(after, 1).has_value());
+			EXPECT_TRUE(group.Conflict(after, 2) == cause);
+		}
+	}
+
+	// A dispatch that joins in a later window does not hide the ones before that window.
+	ComputeAccess other;
+	other.writes.Add(0x9000, 0x10);
+	ComputeGroup group;
+	group.Add(writer, 1);
+	EXPECT_FALSE(group.Conflict(other, 2).has_value());
+	group.Add(other, 2);
+	EXPECT_FALSE(group.Conflict(other, 2).has_value());
+	EXPECT_TRUE(group.Conflict(reader, 2) == Cause::Access);
+	EXPECT_TRUE(group.Conflict(other, 3) == Cause::Access);
+	group.Clear();
+	EXPECT_FALSE(group.Conflict(reader, 4).has_value());
 }
 
 TEST(Agc, AcquireMemDbFlushIsGlobal) {

@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -94,16 +95,56 @@ struct SubmitInfo {
 	}
 };
 
-// Guest buffer ranges and images a dispatch accesses through its descriptors.
+// KYTY_COMPUTE_OVERLAP: 0 puts a barrier after every dispatch, 1 leaves it out between dispatches
+// whose descriptors do not conflict, 2 (default) also where the guest does not order them.
+[[nodiscard]] int ComputeOverlapLevel();
+
+// What dispatches access: guest buffer ranges and images of their descriptors, and more.
 struct ComputeAccess {
 	RangeSet             reads;
 	RangeSet             writes;
 	std::vector<ImageId> images_read;
 	std::vector<ImageId> images_written;
-	bool                 any_image = false; // Reads a resident image heap.
+	// Hashes of shaders that read guest memory by address: any of it. They write by descriptor only.
+	std::vector<uint64_t> address_readers;
+	bool                  any_image = false; // Reads a resident image heap.
+	bool                  gds       = false;
 
-	[[nodiscard]] bool Conflicts(const ComputeAccess& other) const;
-	void               Merge(const ComputeAccess& other);
+	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& other) const;
+	void                                                  Merge(const ComputeAccess& other);
+};
+
+// The dispatches recorded since the last barrier. The guest orders dispatches with waits, flushes
+// and labels, and each ends its draw window (BufferCache::EndDrawWindow). Dispatches of one window
+// may overlap on the console whatever they access, so only those of earlier windows can conflict.
+class ComputeGroup {
+public:
+	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& access,
+	                                                               uint64_t             window) {
+		Enter(window);
+		return m_earlier.Conflict(access);
+	}
+	void Add(const ComputeAccess& access, uint64_t window) {
+		Enter(window);
+		m_current.Merge(access);
+	}
+	void Clear() { m_earlier = m_current = {}; }
+	[[nodiscard]] uint64_t             Window() const noexcept { return m_window; }
+	[[nodiscard]] const ComputeAccess& Earlier() const noexcept { return m_earlier; }
+	[[nodiscard]] const ComputeAccess& Current() const noexcept { return m_current; }
+
+private:
+	void Enter(uint64_t window) {
+		if (m_window != window) {
+			m_window = window;
+			m_earlier.Merge(m_current);
+			m_current = {};
+		}
+	}
+
+	ComputeAccess m_earlier;
+	ComputeAccess m_current; // Of the dispatches in m_window.
+	uint64_t      m_window = 0;
 };
 
 class CommandBuffer {
@@ -129,12 +170,16 @@ public:
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept { return m_buffer; }
-	// Around the dispatch commands. Consecutive dispatches without conflicting accesses share one
-	// barrier; a null access conflicts with everything. storage_writes asks for the order after
-	// earlier reads that a writer needs.
+	// Around the dispatch commands. Consecutive dispatches that need no order share one barrier; a
+	// null access conflicts with everything. storage_writes asks for the order after earlier reads
+	// that a writer needs.
 	void BeginCompute(const ComputeAccess* access, bool storage_writes) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
+	// Whether BeginCompute will put no barrier between the pending dispatches and this one.
+	[[nodiscard]] bool JoinsCompute(const ComputeAccess* access, bool storage_writes) const {
+		return m_compute_pending && !ComputeBarrierCause(access, storage_writes);
+	}
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -152,6 +197,8 @@ private:
 	void Begin();
 	void End() const;
 	void FlushCompute(PerfDiag::ComputeBarrier cause) const;
+	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier>
+	ComputeBarrierCause(const ComputeAccess* access, bool storage_writes) const;
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
@@ -159,7 +206,7 @@ private:
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	// Dispatches recorded since the last barrier.
-	mutable ComputeAccess m_compute_access;
+	mutable ComputeGroup  m_compute_group;
 	mutable bool          m_compute_pending = false;
 	mutable bool          m_compute_writes  = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.

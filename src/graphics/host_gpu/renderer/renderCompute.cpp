@@ -300,21 +300,27 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 	       });
 }
 
-// The dispatch's descriptor accesses, or none when it reaches memory another way.
+constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
+
+// The dispatch's accesses, or none when it must run alone: LDS in memory is one buffer all
+// dispatches share, ordered append follows the launch order of waves across dispatches, and ray
+// queries read structures the emulator builds.
 static std::optional<ComputeAccess> DescribeAccess(const ShaderComputeInputInfo& input_info,
-                                                   const PreparedBindings&       bindings) {
-	static const bool enabled = [] {
-		const auto* value = std::getenv("KYTY_COMPUTE_OVERLAP");
-		return value == nullptr || value[0] != '0';
-	}();
+                                                   const PreparedBindings& bindings, uint32_t mode) {
 	const auto& program = input_info.stage.module->info;
 	const auto& info    = program.info;
-	if (!enabled || GpuTimer::ProfileEnabled() || info.uses_dma || info.uses_gds ||
+	const auto  level   = ComputeOverlapLevel();
+	if (level == 0 || GpuTimer::ProfileEnabled() ||
+	    (level == 1 && (info.uses_dma || info.uses_gds)) ||
+	    (info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0) ||
 	    program.has_address_writes || bindings.shared_memory.buffer != nullptr ||
 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		return std::nullopt;
 	}
-	ComputeAccess access {.any_image = info.uses_image_heap};
+	ComputeAccess access {.any_image = info.uses_image_heap, .gds = info.uses_gds};
+	if (info.uses_dma) {
+		access.address_readers.push_back(program.shader_hash);
+	}
 	for (const auto& resource: info.buffers) {
 		if (resource.descriptor_index == UINT32_MAX) {
 			continue;
@@ -445,10 +451,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindBuffers(bindings);
 
 	const auto vk_buffer = buffer.Native();
+	const auto access    = DescribeAccess(input_info, bindings, mode);
+	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
+	const bool storage_writes =
+	    HasStorageWrites(input_info, bindings) || (access && access->gds);
+	bindings.gds_ordered = !buffer.JoinsCompute(access ? &*access : nullptr, storage_writes);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto access = DescribeAccess(input_info, bindings);
-	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
+	buffer.BeginCompute(access ? &*access : nullptr, storage_writes);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
@@ -513,7 +523,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
 	                                   std::max(input_info.threads_num[2], 1u);
@@ -594,14 +603,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
-	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Native();
-	auto       access    = DescribeAccess(input_info, bindings);
+	auto access = DescribeAccess(input_info, bindings, mode);
 	if (access) {
 		access->reads.Add(args_addr, sizeof(vk::DispatchIndirectCommand));
 	}
-	buffer.BeginCompute(access ? &*access : nullptr, HasStorageWrites(input_info, bindings));
+	const bool storage_writes =
+	    HasStorageWrites(input_info, bindings) || (access && access->gds);
+	bindings.gds_ordered = !buffer.JoinsCompute(access ? &*access : nullptr, storage_writes);
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	               std::span {&descriptor_stage, 1u});
+	const auto vk_buffer = buffer.Native();
+	buffer.BeginCompute(access ? &*access : nullptr, storage_writes);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);

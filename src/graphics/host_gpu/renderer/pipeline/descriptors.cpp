@@ -827,6 +827,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto& snapshot = *runtime.resources;
 	prepared.runtime = &runtime;
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
+	prepared.gds_ordered = true;
 	prepared.flattened_srt = {};
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory = {};
@@ -1097,7 +1098,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
-		if (descriptors.gds.buffer != nullptr) {
+		if (descriptors.gds.buffer != nullptr && descriptors.gds_ordered) {
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));

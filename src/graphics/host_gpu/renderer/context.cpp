@@ -14,7 +14,9 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 namespace Libs::Graphics {
 
@@ -33,7 +35,15 @@ void CommandBuffer::Begin() {
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
-bool ComputeAccess::Conflicts(const ComputeAccess& other) const {
+int ComputeOverlapLevel() {
+	static const int level = [] {
+		const auto* value = std::getenv("KYTY_COMPUTE_OVERLAP");
+		return value == nullptr ? 2 : std::clamp(std::atoi(value), 0, 2);
+	}();
+	return level;
+}
+
+std::optional<PerfDiag::ComputeBarrier> ComputeAccess::Conflict(const ComputeAccess& other) const {
 	const auto ranges = [](const RangeSet& writes, const RangeSet& accesses) {
 		bool found = false;
 		writes.ForEach([&](uint64_t begin, uint64_t end) {
@@ -44,11 +54,20 @@ bool ComputeAccess::Conflicts(const ComputeAccess& other) const {
 	const auto images = [](const std::vector<ImageId>& writes, const std::vector<ImageId>& accesses) {
 		return std::ranges::find_first_of(writes, accesses) != writes.end();
 	};
-	return ranges(writes, other.writes) || ranges(writes, other.reads) ||
-	       ranges(other.writes, reads) || images(images_written, other.images_written) ||
-	       images(images_written, other.images_read) || images(other.images_written, images_read) ||
-	       (any_image && !other.images_written.empty()) ||
-	       (other.any_image && !images_written.empty());
+	if (ranges(writes, other.writes) || ranges(writes, other.reads) || ranges(other.writes, reads) ||
+	    images(images_written, other.images_written) || images(images_written, other.images_read) ||
+	    images(other.images_written, images_read) || (any_image && !other.images_written.empty()) ||
+	    (other.any_image && !images_written.empty())) {
+		return PerfDiag::ComputeBarrier::Access;
+	}
+	if ((!address_readers.empty() && !other.writes.Empty()) ||
+	    (!other.address_readers.empty() && !writes.Empty())) {
+		return PerfDiag::ComputeBarrier::Address;
+	}
+	if (gds && other.gds) {
+		return PerfDiag::ComputeBarrier::Gds;
+	}
+	return std::nullopt;
 }
 
 void ComputeAccess::Merge(const ComputeAccess& other) {
@@ -57,33 +76,65 @@ void ComputeAccess::Merge(const ComputeAccess& other) {
 	images_read.insert(images_read.end(), other.images_read.begin(), other.images_read.end());
 	images_written.insert(images_written.end(), other.images_written.begin(),
 	                      other.images_written.end());
+	address_readers.insert(address_readers.end(), other.address_readers.begin(),
+	                       other.address_readers.end());
 	any_image |= other.any_image;
+	gds |= other.gds;
 }
 
 void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
+	for (const auto* access: {&m_compute_group.Earlier(), &m_compute_group.Current()}) {
+		for (const auto shader: access->address_readers) {
+			PerfDiag::GetWriteHistory().address_readers[shader].barriers[static_cast<size_t>(cause)]++;
+		}
+	}
 	m_compute_pending = false;
 	m_compute_writes  = false;
-	m_compute_access  = {};
+	m_compute_group.Clear();
 	PerfDiag::GetStats().compute_barriers[static_cast<size_t>(cause)].fetch_add(
 	    1, std::memory_order_relaxed);
 }
 
-void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes) const {
+std::optional<PerfDiag::ComputeBarrier>
+CommandBuffer::ComputeBarrierCause(const ComputeAccess* access, bool storage_writes) const {
+	if (access == nullptr) {
+		return PerfDiag::ComputeBarrier::Alone;
+	}
 	// The deferred barrier orders only dispatches. m_synced tells whether anything else still
 	// needs the full barrier a writer takes.
-	PerfDiag::GetStats().compute_dispatches.fetch_add(1, std::memory_order_relaxed);
-	if (m_compute_pending) {
-		if (access == nullptr) {
-			FlushCompute(PerfDiag::ComputeBarrier::Alone);
-		} else if (storage_writes && !m_synced) {
-			FlushCompute(PerfDiag::ComputeBarrier::Writer);
-		} else if (m_compute_access.Conflicts(*access)) {
-			FlushCompute(PerfDiag::ComputeBarrier::Access);
-		} else {
-			PerfDiag::GetStats().compute_overlaps.fetch_add(1, std::memory_order_relaxed);
-			return;
+	if (storage_writes && !m_synced) {
+		return PerfDiag::ComputeBarrier::Writer;
+	}
+	return m_compute_group.Conflict(*access, m_context.GetBufferCache().DrawWindow());
+}
+
+void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes) const {
+	const auto count = [](std::atomic<uint64_t>& counter) {
+		counter.fetch_add(1, std::memory_order_relaxed);
+	};
+	auto& stats = PerfDiag::GetStats();
+	count(stats.compute_dispatches);
+	if (m_compute_group.Window() == m_context.GetBufferCache().DrawWindow()) {
+		count(stats.compute_unordered);
+	}
+	const bool overlapped = JoinsCompute(access, storage_writes);
+	if (access != nullptr) {
+		for (const auto shader: access->address_readers) {
+			auto& reader = PerfDiag::GetWriteHistory().address_readers[shader];
+			reader.count++;
+			reader.overlapped += overlapped ? 1 : 0;
 		}
+	}
+	if (overlapped) {
+		count(stats.compute_overlaps);
+		if (m_compute_group.Current().Conflict(*access)) {
+			count(stats.compute_guest_overlaps);
+		}
+		return;
+	}
+	if (m_compute_pending) {
+		FlushCompute(*ComputeBarrierCause(access, storage_writes));
 	}
 	if (storage_writes && !m_synced) {
 		// Preserves read-before-write ordering against draws, copies and indirect arguments.
@@ -101,7 +152,7 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 	if (access == nullptr) {
 		FlushCompute(PerfDiag::ComputeBarrier::Alone);
 	} else {
-		m_compute_access.Merge(*access);
+		m_compute_group.Add(*access, m_context.GetBufferCache().DrawWindow());
 	}
 }
 

@@ -7874,8 +7874,8 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
-  // Dispatches share a barrier exactly while their accesses do not conflict, and anything recorded
-  // between them ends the group. Each dispatch adds one to the words it reads.
+  // Dispatches share a barrier while their accesses do not conflict or the guest does not order
+  // them, and anything recorded between them ends the group. Each adds one to the words it reads.
   void CheckComputeOverlap() {
     constexpr const char *name = "ComputeOverlap";
     constexpr uint64_t base = 0x0000000207b00000ull;
@@ -7886,9 +7886,32 @@ public:
                           EncodeVop2(0x25, 1, InlineU32(1), 1),
                           EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)};
     AppendEnd(&code);
-    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
-                      {.type = Prospero::ShaderBinaryType::kCs,
-                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    // The same, but global_load_dword v1, v20, s[0:1] reads by address.
+    std::vector<u32> address_code{EncodeVop2(0x1a, 20, InlineU32(2), 0),
+                                  EncodeFlat0(0x0c, 2), EncodeFlat1(1, 0, 0, 20),
+                                  EncodeVop2(0x25, 1, InlineU32(1), 1),
+                                  EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&address_code);
+    // The same, after each lane counted itself in GDS: ds_append v2 gds.
+    std::vector<u32> gds_code;
+    AppendSMovLiteral(&gds_code, 124, 4);
+    gds_code.insert(gds_code.end(), {EncodeDs0(0x3e, 0, true), EncodeDs1(2, 0, 0)});
+    gds_code.insert(gds_code.end(), code.begin(), code.end());
+    // The same, after a loop that keeps one wave busy.
+    std::vector<u32> long_code{code.begin(), code.begin() + 3}; // Up to the load.
+    long_code.push_back(EncodeSMovB32(20, InlineU32(0)));
+    const auto loop = long_code.size();
+    AppendVop3(&long_code, 0x169, 1, Vgpr(1), InlineU32(61)); // v_mul_lo_u32
+    long_code.insert(long_code.end(), {EncodeVop2(0x25, 1, InlineU32(17), 1),
+                                       EncodeSop2(0x00, 20, 20, InlineU32(1)),
+                                       EncodeSopc(0x0a, 20, 255u), 200000u});
+    long_code.push_back(EncodeSopp(0x05, static_cast<u32>(loop - long_code.size() - 1u)));
+    long_code.insert(long_code.end(), code.begin() + 3, code.end());
+    for (const auto *shader : {&code, &address_code, &gds_code, &long_code}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(shader->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(shader->size() * sizeof(u32))});
+    }
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
@@ -7910,10 +7933,15 @@ public:
       auto &cache = context.GetBufferCache();
       auto &shaders = processor.GetShCtx();
       for (u32 sgpr = 0; sgpr < 16; ++sgpr) shaders.SetCsUserSgpr(sgpr, 0);
-      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
-                           .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
-                           .wave_size = 32, .user_sgpr = 16});
-      const auto dispatch = [&](u32 from, u32 to) {
+      const auto use = [&](const std::vector<u32> &shader) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(shader.data()),
+                             .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 32, .user_sgpr = 16});
+      };
+      use(code);
+      const auto bind = [&](u32 from, u32 to) {
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base + from * block));
+        shaders.SetCsUserSgpr(1, static_cast<u32>((base + from * block) >> 32u));
         for (const auto [sgpr, slot] : {std::pair{8u, from}, std::pair{12u, to}}) {
           ShaderBufferResource buffer{};
           buffer.UpdateAddress48(base + slot * block);
@@ -7923,8 +7951,24 @@ public:
                              3u << 28u; // Raw byte bounds.
           for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(sgpr + i, buffer.fields[i]);
         }
-        processor.DispatchDirect(256, 1, 1,
-                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+      };
+      constexpr u32 mode = 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+      const auto dispatch = [&](u32 from, u32 to) {
+        bind(from, to);
+        processor.DispatchDirect(256, 1, 1, mode);
+      };
+      // As a command list has them: only packets like CS_PARTIAL_FLUSH order the dispatches.
+      const auto packets = [&](std::span<const u32> list) {
+        Pm4Execution execution;
+        Require(name, "packets", processor.Process(execution, list) == Pm4ProcessResult::Complete,
+                "a command list was not finished");
+      };
+      const auto listed = [&](u32 from, u32 to, u32 groups = 256) {
+        bind(from, to);
+        packets(std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), groups, 1, 1, mode});
+      };
+      const auto flush = [&] {
+        packets(std::array<u32, 2>{KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u});
       };
       auto &overlaps = PerfDiag::GetStats().compute_overlaps;
       const auto count = [&](auto &&work) {
@@ -7971,6 +8015,70 @@ public:
                 dispatch(8, 9);
               }) == 0, "a copy joined a group of dispatches");
       check(9, 8, "copy ordering");
+
+      // Without a flush in between the guest lets dispatches overlap that write the same buffer.
+      flush();
+      Require(name, "unordered", count([&] {
+                for (u32 i = 0; i < 4; ++i) listed(1, 10);
+              }) == 3, "dispatches the guest does not order were serialized");
+      Require(name, "ordered", count([&] {
+                flush();
+                listed(10, 11);
+                flush();
+                listed(11, 12);
+                flush();
+                listed(12, 13);
+              }) == 0, "a dispatch did not wait for the one the guest orders it after");
+      check(13, 5, "read after a flush");
+      Require(name, "ordered without a conflict", count([&] {
+                flush();
+                listed(0, 14);
+                flush();
+                listed(1, 15);
+              }) == 1, "a flush between unrelated dispatches made a barrier");
+      // Reads by address conflict with every write the guest ordered before them.
+      Require(name, "address reader", count([&] {
+                flush();
+                listed(12, 14);
+                flush();
+                use(address_code);
+                listed(14, 15);
+                listed(1, 11);
+              }) == 1, "a read by address did not wait for a write, or an unordered one waited");
+      check(15, 6, "read by address after a write");
+      check(11, 2, "unordered read by address");
+      // GDS counters stay exact when the dispatches that use them overlap.
+      cache.FillBuffer(0, sizeof(u32), 0, true);
+      flush();
+      use(gds_code);
+      Require(name, "GDS", count([&] {
+                for (u32 i = 0; i < 8; ++i) listed(1, 10);
+              }) == 7, "dispatches that count in GDS were serialized");
+      flush();
+      cache.CopyBuffer(base + 12 * block, 0, sizeof(u32), false, true);
+      u32 counted = 0;
+      cache.ReadMemory(base + 12 * block, sizeof(counted));
+      LibKernel::Memory::TryReadBacking(base + 12 * block, &counted, sizeof(counted));
+      Require(name, "GDS counter", counted == 8u * 256u * 32u,
+              "overlapping dispatches lost GDS counts: " + std::to_string(counted));
+      // Whether the driver really runs them side by side; a serialized set takes 8 times as long.
+      use(long_code);
+      listed(1, 10, 1); // Builds the pipeline.
+      std::array<double, 2> times{};
+      for (const bool ordered : {true, false}) {
+        context.GetCommandScheduler().Finish();
+        flush();
+        for (u32 i = 0; i < 8; ++i) {
+          listed(1, 10, 1);
+          if (ordered) flush();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        context.GetCommandScheduler().Finish();
+        times[ordered] = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - start).count();
+      }
+      std::printf("[gpu]     %-32s 8 one-group dispatches: %.2f ms in order, %.2f ms overlapped\n",
+                  name, times[1], times[0]);
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
     });

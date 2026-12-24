@@ -160,6 +160,7 @@ void GuestGpu::DispatchParallelBatch(std::vector<Submission>& batch) {
 				auto& cp  = GetProcessor(sub.queue_id);
 				cp.BufferInit();
 				cp.ClearNeedsFlush();
+				m_renderer.GetBufferCache().EndDrawWindow();
 				completed[i] =
 				    cp.Process(sub.execution, sub.commands) == Pm4ProcessResult::Complete ? 1 : 0;
 				made_progress[i] = sub.execution.MadeProgress() ? 1 : 0;
@@ -1279,6 +1280,10 @@ template <typename Dispatch>
 void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 	// Outside a command buffer no packet can run again.
 	auto* execution = g_current_execution;
+	if (execution == nullptr || ComputeOverlapLevel() < 2) {
+		// Nothing tells here whether the guest ordered the dispatch, or it does not count.
+		m_renderer.GetBufferCache().EndDrawWindow();
+	}
 	if (execution == nullptr || execution->m_awaiting_since == std::chrono::steady_clock::time_point {}) {
 		GetScheduler().CountWork();
 	}

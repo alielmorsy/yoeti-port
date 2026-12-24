@@ -85,6 +85,8 @@ inline constexpr size_t kPathCount = static_cast<size_t>(ReadbackPath::Count);
 // Why the dispatches recorded so far got a barrier.
 enum class ComputeBarrier : uint8_t {
 	Access,  // The next dispatch's descriptors conflict with theirs.
+	Address, // One side writes, the other reads guest memory by address.
+	Gds,     // Both use GDS.
 	Writer,  // The next one writes and needs the barrier from all stages first.
 	Alone,   // One of the two never overlaps, see DescribeAccess.
 	Upload,  // Bytes the CPU wrote are copied.
@@ -94,7 +96,8 @@ enum class ComputeBarrier : uint8_t {
 };
 
 inline constexpr std::array<const char*, static_cast<size_t>(ComputeBarrier::Count)>
-    kComputeBarrierNames {"access", "writer", "alone", "upload", "command", "submit"};
+    kComputeBarrierNames {"access", "address", "gds",     "writer",
+                          "alone",  "upload",  "command", "submit"};
 
 struct Stats {
 	std::array<std::atomic<uint64_t>, kPathCount>   readback_paths {};
@@ -128,6 +131,8 @@ struct Stats {
 	std::array<std::atomic<uint64_t>, kComputeBarrierNames.size()> compute_barriers {};
 	std::atomic<uint64_t>                           compute_dispatches {0};
 	std::atomic<uint64_t>                           compute_overlaps {0};
+	std::atomic<uint64_t>                           compute_unordered {0}; // By the guest.
+	std::atomic<uint64_t>                           compute_guest_overlaps {0}; // Only thanks to it.
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	std::atomic<uint64_t>                           compute_image_barriers {0};
 	std::atomic<uint64_t>                           upload_frame_peak {0};
@@ -155,6 +160,13 @@ struct WriteHistory {
 		uint64_t size      = 0; // Of the write.
 	};
 	std::array<GpuWrite, 8192>                                       writes {};
+	// Dispatches of a shader that reads memory by address, and the barriers after them by cause.
+	struct AddressReader {
+		uint32_t                                          count      = 0;
+		uint32_t                                          overlapped = 0; // An earlier dispatch.
+		std::array<uint32_t, kComputeBarrierNames.size()> barriers {};
+	};
+	std::map<uint64_t, AddressReader>                                address_readers;
 	size_t                                                           next = 0;
 	// By reason, writer and its shader, reading shader and its use of the value.
 	std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, Reads> reads;
@@ -581,15 +593,30 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	}
 	history.cp_reads.clear();
 	std::fprintf(out,
-	             "\n  COMPUTE per frame: dispatches=%.1f overlapped=%.1f, image barriers among them=%.1f | "
-	             "barriers by cause:",
+	             "\n  COMPUTE per frame: dispatches=%.1f (not ordered by the guest %.1f) overlapped=%.1f "
+	             "(only the guest's order allowed %.1f), image barriers among them=%.1f | barriers by "
+	             "cause:",
 	             s.compute_dispatches.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_unordered.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_guest_overlaps.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_image_barriers.exchange(0, std::memory_order_relaxed) / frames);
 	for (size_t i = 0; i < kComputeBarrierNames.size(); ++i) {
 		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
 		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
 	}
+	std::fprintf(out, "\n  ADDRESS_READERS per frame, and the barriers after them:");
+	for (const auto& [shader, reader]: history.address_readers) {
+		std::fprintf(out, " [%016llx x%.1f overlapped %.1f;", static_cast<unsigned long long>(shader),
+		             reader.count / frames, reader.overlapped / frames);
+		for (size_t i = 0; i < kComputeBarrierNames.size(); ++i) {
+			if (reader.barriers[i] != 0) {
+				std::fprintf(out, " %s %.1f", kComputeBarrierNames[i], reader.barriers[i] / frames);
+			}
+		}
+		std::fprintf(out, "]");
+	}
+	history.address_readers.clear();
 	std::fprintf(out,
 	             "\n  GPU_COUNTS: draw counts read by the GPU=%.1f/s instance counts=%.1f/s\n",
 	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,

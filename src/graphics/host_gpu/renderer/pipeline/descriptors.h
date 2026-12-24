@@ -48,6 +48,7 @@ struct PreparedBindings {
 	std::vector<ImageSource>              image_sources;
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
+	bool                                  gds_ordered = true; // After earlier GDS uses.
 	vk::DescriptorBufferInfo              flattened_srt;
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;

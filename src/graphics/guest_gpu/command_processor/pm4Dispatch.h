@@ -22,8 +22,8 @@ extern const std::array<hw_reg_func_t, Pm4::SH_NUM>       g_hw_sh_indirect_func;
 extern const std::array<hw_reg_func_t, Pm4::UC_NUM>       g_hw_uc_indirect_func;
 extern const std::array<cp_op_parser_func_t, 256>         g_cp_op_func;
 extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>  g_cp_op_custom_func;
-// Draw, state and command-buffer control packets keep the draw window; every other packet may
-// write guest memory or tell the guest CPU that earlier work ran.
+// Draw, dispatch, state and command-buffer control packets keep the draw window; every other packet
+// may write guest memory, tell the guest CPU that earlier work ran or make later work wait for it.
 extern const std::array<bool, 256>                        g_cp_op_keeps_draw_window;
 
 uint32_t HwShSetPsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
