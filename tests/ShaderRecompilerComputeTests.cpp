@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -2794,6 +2795,133 @@ public:
     scheduler.Finish();
     RenderExecutorTestAccess::DestroyDescriptorPipelines(
         context.GetRenderExecutor(), std::span {&pipeline, 1u});
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The recorder's thread stalls at a submission while another thread holds the queue mutex.
+  void CheckCommandRecorder() {
+    constexpr const char *name = "CommandRecorder";
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+
+    constexpr uint32_t Words = 65536 / sizeof(uint32_t); // The most vkCmdUpdateBuffer takes.
+    Buffer target(m_runtime_context, scheduler, MemoryUsage::Download, 0,
+                  vk::BufferUsageFlagBits::eTransferDst, Words * sizeof(uint32_t));
+    const auto barrier = [&] {
+      const vk::MemoryBarrier written{
+          .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+          .dstAccessMask = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eHostRead};
+      scheduler.Current().Handle().pipelineBarrier(
+          vk::PipelineStageFlagBits::eTransfer,
+          vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eHost, {}, 1, &written,
+          0, nullptr, 0, nullptr);
+    };
+    // The source changes after each call, so the ring must hold a copy.
+    std::vector<uint32_t> source(Words);
+    const auto update = [&](uint32_t value) {
+      std::ranges::fill(source, value);
+      scheduler.Current().Handle().updateBuffer(target.Handle(), 0, target.Size(), source.data());
+      std::ranges::fill(source, ~0u);
+      barrier();
+    };
+    const auto holds = [&](uint32_t value) {
+      target.Invalidate(0, target.Size());
+      const std::span words(reinterpret_cast<const uint32_t *>(target.Mapped().data()), Words);
+      return std::ranges::all_of(words, [&](uint32_t word) { return word == value; });
+    };
+    // Runs `work` with a submission in the ring that cannot be made before 100 ms have passed.
+    // Returns whether the queue mutex was free again when `work` ended.
+    const auto stalled = [&](const auto &work) {
+      std::atomic<bool> held{false};
+      std::atomic<bool> released{false};
+      std::thread holder([&] {
+        Common::LockGuard lock(m_runtime_context.queue_mutex);
+        held = true;
+        held.notify_one();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        released = true;
+      });
+      held.wait(false);
+      scheduler.Flush();
+      work();
+      const bool waited = released;
+      holder.join();
+      return waited;
+    };
+
+    update(1);
+    const auto first = scheduler.CurrentTick();
+    Require(name, "tick in the ring", stalled([&] { scheduler.Wait(first); }) && holds(1),
+            "a wait did not reach a submission still in the ring");
+
+    update(2);
+    const auto second = scheduler.CurrentTick();
+    Require(name, "tick waited for elsewhere", stalled([&] {
+              std::thread([&] { scheduler.GetMasterSemaphore().Wait(second); }).join();
+            }) && holds(2),
+            "another thread's wait did not reach a submission still in the ring");
+
+    Require(name, "queue order", stalled([] { CommandRecorder::SyncQueue(); }),
+            "another queue call could overtake a submission");
+
+    // The ring holds 32 MiB.
+    Require(name, "full ring", stalled([&] {
+              for (uint32_t i = 0; i < 600; i++) {
+                update(i);
+              }
+            }),
+            "recording did not wait for room in the ring");
+    scheduler.Finish();
+    Require(name, "full ring", holds(599), "a command was lost, changed or out of order");
+
+    Require(name, "destroy at once", stalled([] { CommandRecorder::DrainBeforeDestroy(); }),
+            "an object could be destroyed while the ring names it");
+    Require(name, "destroy after its tick", !stalled([] {
+              const CommandRecorder::FinishedWork finished;
+              CommandRecorder::DrainBeforeDestroy();
+            }),
+            "destroying what a finished tick released waited for the ring");
+
+    // An object released right after its last use, with other work behind it.
+    for (uint32_t i = 0; i < 64; i++) {
+      auto temporary = std::make_unique<Buffer>(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+                                                vk::BufferUsageFlagBits::eTransferSrc,
+                                                target.Size());
+      std::ranges::fill(std::span(reinterpret_cast<uint32_t *>(temporary->Mapped().data()), Words),
+                        i);
+      temporary->Flush(0, temporary->Size());
+      target.CopyFrom(scheduler.Current(), *temporary, 0, 0, target.Size());
+      barrier();
+      scheduler.DeferOperation([temporary = std::move(temporary)] {});
+      scheduler.Flush();
+      scheduler.PopPendingOperations();
+    }
+    scheduler.Finish();
+    Require(name, "released buffers", holds(63), "a copy from a released buffer went wrong");
+
+    // A command without a hook of its own drains the ring and keeps its place: the update before it
+    // would cover its copy.
+    Buffer word(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+                vk::BufferUsageFlagBits::eTransferSrc, sizeof(uint32_t));
+    *reinterpret_cast<uint32_t *>(word.Mapped().data()) = 9;
+    word.Flush(0, word.Size());
+    update(7);
+    const vk::BufferCopy2 region{.srcOffset = 0, .dstOffset = 0, .size = sizeof(uint32_t)};
+    scheduler.Current().Handle().copyBuffer2(vk::CopyBufferInfo2{.srcBuffer = word.Handle(),
+                                                                 .dstBuffer = target.Handle(),
+                                                                 .regionCount = 1,
+                                                                 .pRegions = &region});
+    barrier();
+    scheduler.Finish();
+    target.Invalidate(0, target.Size());
+    const auto *result = reinterpret_cast<const uint32_t *>(target.Mapped().data());
+    Require(name, "fallback order", result[0] == 9 && result[1] == 7,
+            "a command without a hook ran out of order");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -26843,6 +26971,7 @@ private:
               m_physical_device.createDevice(&device_info, nullptr, &m_device),
               "vkCreateDevice");
     VULKAN_HPP_DEFAULT_DISPATCHER.init(m_device);
+    CommandRecorder::Install();
     m_device.getQueue(m_queue_family, 0, &m_queue);
     if (m_transfer_queue_family != UINT32_MAX) {
       m_device.getQueue(m_transfer_queue_family, 0, &m_transfer_queue);
@@ -26869,6 +26998,7 @@ private:
         vmaDestroyAllocator(m_runtime_context.allocator);
         m_runtime_context.allocator = nullptr;
       }
+      CommandRecorder::Shutdown();
       if (m_command_pool != nullptr) {
         m_device.destroyCommandPool(m_command_pool, nullptr);
       }
@@ -26952,6 +27082,7 @@ private:
     submit.sType = vk::StructureType::eSubmitInfo;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
+    CommandRecorder::SyncQueue();
     RequireVk(shader_name, stage, m_queue.submit(1, &submit, fence),
               "vkQueueSubmit");
     RequireVk(shader_name, stage,
@@ -61069,6 +61200,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSchedulerTimeline();
+    vulkan.CheckCommandRecorder();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--host-image-allocation-only") == 0) {
@@ -61831,6 +61963,7 @@ int main(int argc, char **argv) {
   CheckWave64WholeWaveResults();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
+  vulkan.CheckCommandRecorder();
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();
