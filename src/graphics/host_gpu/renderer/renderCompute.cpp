@@ -67,6 +67,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
 		return false;
 	}
+	const auto& fill = resources.uniform_fill;
+	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer && !IsHtileClear(fill.value)) {
+		return false;
+	}
 	auto& cache = buffer.GetContext().GetTextureCache();
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
@@ -84,17 +88,18 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 	}
 
+	// Memory past the known HTile, or a slice only partly filled, still needs the write.
+	bool clears   = false;
+	bool replaced = true;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
-			const auto descriptor =
-			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			if (cache.ClearMeta(descriptor.Base48())) {
-				return true;
-			}
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		if (program.info.buffers[i].written && descriptor.Base48() != 0) {
+			clears = true;
+			replaced &= cache.ClearMeta(descriptor.Base48(), descriptor.GetSize()) &&
+			            descriptor.GetSize() <= cache.MetaSize(descriptor.Base48());
 		}
 	}
-	return false;
+	return clears && replaced;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

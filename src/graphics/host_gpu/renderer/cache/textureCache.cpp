@@ -1892,7 +1892,10 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
 		}
-		metadata->second.owner = id;
+		const auto& range           = desc.info.metadata.range;
+		metadata->second.owner      = id;
+		metadata->second.slice_size = range.size / std::max(desc.info.resources.layers, 1u);
+		metadata->second.size       = std::max(metadata->second.size, range.size);
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2462,14 +2465,37 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
 	return found->second.clear_mask.test(slice);
 }
 
-bool TextureCache::ClearMeta(uint64_t address) {
-	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end()) {
+bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
+	if (size == 0 || size > UINT64_MAX - address) {
 		return false;
 	}
-	found->second.clear_mask.set();
-	return true;
+	std::scoped_lock lock {m_lock};
+	const auto       end     = address + size;
+	bool             cleared = false;
+	auto             entry   = m_surface_metas.upper_bound(address);
+	if (entry != m_surface_metas.begin()) {
+		--entry;
+	}
+	for (; entry != m_surface_metas.end() && entry->first < end; ++entry) {
+		auto& [base, meta] = *entry;
+		if (meta.slice_size == 0) {
+			continue;
+		}
+		const auto offset = address > base ? address - base : 0;
+		const auto first  = (offset + meta.slice_size - 1) / meta.slice_size;
+		const auto last   = std::min<uint64_t>((end - base) / meta.slice_size, meta.clear_mask.size());
+		for (auto slice = first; slice < last; ++slice) {
+			meta.clear_mask.set(slice, fill != HtileFill::Expand);
+			cleared = fill != HtileFill::Expand;
+		}
+	}
+	return cleared;
+}
+
+uint64_t TextureCache::MetaSize(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	return found != m_surface_metas.end() ? found->second.size : 0;
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {

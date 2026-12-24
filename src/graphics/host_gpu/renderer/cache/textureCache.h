@@ -40,6 +40,14 @@ namespace BcAlias {
 [[nodiscard]] bool Publish(TextureCache& cache, Image& image);
 } // namespace BcAlias
 
+// ZMask, bits 3:0 of an HTile word in both layouts, is 0 for a cleared depth tile.
+[[nodiscard]] constexpr bool IsHtileClear(uint32_t fill_value) {
+	return (fill_value & 0xfu) == 0;
+}
+
+// What a fill of HTile words does to the tiles: Expand leaves none cleared.
+enum class HtileFill : uint8_t { Clear, Expand };
+
 class TextureCache {
 public:
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
@@ -85,7 +93,11 @@ public:
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
+	// Marks the HTile slices that lie wholly inside the range as cleared, or as no longer cleared if
+	// the fill expands them; returns whether any is cleared now.
+	bool ClearMeta(uint64_t address, uint64_t size, HtileFill fill = HtileFill::Clear);
+	// The known HTile bytes of the surface whose HTile starts at the address, or 0.
+	[[nodiscard]] uint64_t MetaSize(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
@@ -105,7 +117,9 @@ private:
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
-		ImageId owner;
+		ImageId  owner;
+		uint64_t slice_size = 0;
+		uint64_t size       = 0; // Of the most slices a bind has shown.
 	};
 
 	struct OverlapResult {

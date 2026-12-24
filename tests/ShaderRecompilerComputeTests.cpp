@@ -555,6 +555,7 @@ struct TextureCacheTestAccess {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
     metadata.clear_mask.reset();
+    metadata.slice_size = metadata.size = 0x80;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -10288,7 +10289,7 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
-      Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000),
+      Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000, depth_prefix.info.metadata.range.size),
               "the depth prefix did not register its HTile range");
       const auto prefix_alias = texture_cache.FindImage(htile_storage);
       Require(name, "HTile array storage alias layers",
@@ -10327,7 +10328,7 @@ public:
           cleared_depth);
       RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
       Require(name, "HTile clear pending before storage",
-              texture_cache.ClearMeta(cleared_htile_address),
+              texture_cache.ClearMeta(cleared_htile_address, 0x200),
               "the bound depth target did not register its HTile range");
       auto cleared_storage = cleared_depth.desc;
       cleared_storage.type = BindingType::Storage;
@@ -11602,8 +11603,8 @@ public:
                   !texture_cache.IsMetaCleared(base + metadata_a, 0) &&
                   !texture_cache.IsMetaCleared(base + metadata_a, 86) &&
                   !texture_cache.IsMetaCleared(base + metadata_a, 8191) &&
-                  texture_cache.ClearMeta(base + metadata_a) &&
-                  texture_cache.ClearMeta(base + metadata_b),
+                  texture_cache.ClearMeta(base + metadata_a, 0x80) &&
+                  texture_cache.ClearMeta(base + metadata_b, 8192 * 0x80),
               "shared-page metadata did not retain logical clear state");
       auto metadata_alias = MakeLinearDesc(
           base + metadata_a, sizeof(uint32_t), vk::Format::eR32Sfloat,
@@ -11640,7 +11641,7 @@ public:
           "per-slice metadata update incorrectly required prior GPU ownership");
       constexpr std::array htile_slices{31u, 32u, 63u, 64u, 86u, 8191u};
       Require(name, "HTile clear across slice words",
-              texture_cache.ClearMeta(base + metadata_b),
+              texture_cache.ClearMeta(base + metadata_b, 8192 * 0x80),
               "registered metadata did not accept a full clear");
       for (const auto slice : htile_slices) {
         Require(name, "independent high HTile slice",
@@ -11659,13 +11660,12 @@ public:
                   !texture_cache.IsMetaCleared(base + metadata_b, 64) &&
                   !texture_cache.IsMetaCleared(base + metadata_b, 8192) &&
                   !texture_cache.TouchMeta(base + metadata_b, 8192, true) &&
-                  texture_cache.ClearMeta(base + metadata_b) &&
+                  texture_cache.ClearMeta(base + metadata_b, 8192 * 0x80) &&
                   std::ranges::all_of(htile_slices, [&](uint32_t slice) {
                     return texture_cache.IsMetaCleared(base + metadata_b, slice);
                   }),
               "registration reset consumed slices or full clear failed to rearm them");
-      resources.GetBufferCache().FillBuffer(base + metadata_b, sizeof(uint32_t),
-                                            0, false);
+      resources.GetBufferCache().FillBuffer(base + metadata_b, 0x80, 0, false);
       Require(
           name, "metadata buffer fill state",
           texture_cache.IsMetaCleared(base + metadata_b, 0),
@@ -11732,7 +11732,7 @@ public:
           name, "DCC allocation reused as HTile",
           TextureCacheTestAccess::Contains(texture_cache, reused_color_id) &&
               !texture_cache.IsMetaCleared(base + 0x28000, 0) &&
-              texture_cache.ClearMeta(base + 0x28000) &&
+              texture_cache.ClearMeta(base + 0x28000, 2 * 0x80) &&
               texture_cache.TouchMeta(base + 0x28000, 0, false),
           "depth binding retained incompatible DCC clear state");
       texture_cache.UnmapMemory(reused_color.info.data.address,
@@ -14818,7 +14818,7 @@ public:
               color.desc.info.mip_layout[0].size == 0x10000 &&
               color.desc.info.metadata.kind == ImageMetadataKind::Dcc &&
               color.desc.info.metadata.range.address == dcc_address &&
-              !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address) &&
+              !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address, 0x1000) &&
               color.desc.view_info.type == vk::ImageViewType::e2D &&
               color.desc.view_info.layer_count == 1 &&
               image.backing.image_type == vk::ImageType::e3D &&
@@ -17144,7 +17144,7 @@ public:
         paint();
         bind();
         Require(name, "HTile allocation reused as expanded color metadata",
-                !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address) &&
+                !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address, 0x1000) &&
                     read_texel() == painted,
                 "color discovery retained the old HTile classification or erased rendering");
         fill_metadata(metadata_words);
@@ -20954,7 +20954,7 @@ public:
                 "failed to seed depth before the deferred HTile clear");
         if (pass == 0) {
           Require(name, "bounds deferred HTile clear",
-                  texture_cache.ClearMeta(depth_only_htile_address),
+                  texture_cache.ClearMeta(depth_only_htile_address, depth_only.desc.info.metadata.range.size),
                   "depth-only HTile was not registered");
         } else {
           bounds_target.z_write_base_addr = depth_only_address;
@@ -21022,7 +21022,7 @@ public:
       registers.SetDepthRenderTarget(depth_only_target);
       registers.SetDepthControl({});
       registers.SetRenderControl({.depth_compress_disable = true});
-      (void)texture_cache.ClearMeta(depth_only_htile_address);
+      (void)texture_cache.ClearMeta(depth_only_htile_address, depth_only.desc.info.metadata.range.size);
       RenderDepthInfo decompress_depth{};
       RenderExecutorTestAccess::ResolveRenderDepthTarget(
           executor, scheduler.Current(), decompress_depth);
@@ -21063,7 +21063,7 @@ public:
                   high_slice.desc.view_info.layer_count == 1 &&
                   high_slice.desc.info.data.End() <= base + 0xe00000 &&
                   high_slice.desc.info.metadata.range.End() <= base + 0x800000 &&
-                  texture_cache.ClearMeta(high_slice_target.htile_data_base_addr),
+                  texture_cache.ClearMeta(high_slice_target.htile_data_base_addr, high_slice.desc.info.metadata.range.size),
               "single high slice was rejected or changed the backing layer layout");
       auto high_slice_readback = CreateHostBuffer(
           name, 4 * sizeof(uint32_t), vk::BufferUsageFlagBits::eTransferDst, {});
@@ -24217,7 +24217,7 @@ public:
           Require(name, "pending stencil-pass HTile clear",
                   clear_mode == 2
                       ? cache.TouchMeta(stencil_target.htile_data_base_addr, 0, false)
-                      : cache.ClearMeta(stencil_target.htile_data_base_addr),
+                      : cache.ClearMeta(stencil_target.htile_data_base_addr, depth.desc.info.metadata.range.size),
                   "the stencil pass did not retain its HTile metadata");
           RenderExecutorTestAccess::DrawAuto(
               executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
