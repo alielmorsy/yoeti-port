@@ -1896,6 +1896,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		metadata->second.owner      = id;
 		metadata->second.slice_size = range.size / std::max(desc.info.resources.layers, 1u);
 		metadata->second.size       = std::max(metadata->second.size, range.size);
+		metadata->second.stencil_compressed = desc.info.metadata.stencil_compressed;
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2478,7 +2479,10 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 	}
 	for (; entry != m_surface_metas.end() && entry->first < end; ++entry) {
 		auto& [base, meta] = *entry;
-		if (meta.slice_size == 0) {
+		// shortcut: a pending clear takes compressed stencil along, so one that must keep it is left
+		// out, as before; clear the depth alone at the bind if a game needs that.
+		if (meta.slice_size == 0 ||
+		    (fill == HtileFill::ClearDepth && meta.stencil_compressed)) {
 			continue;
 		}
 		const auto offset = address > base ? address - base : 0;

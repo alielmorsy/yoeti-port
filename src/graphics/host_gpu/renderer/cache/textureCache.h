@@ -45,8 +45,9 @@ namespace BcAlias {
 	return (fill_value & 0xfu) == 0;
 }
 
-// What a fill of HTile words does to the tiles: Expand leaves none cleared.
-enum class HtileFill : uint8_t { Clear, Expand };
+// What a fill of HTile words does to the tiles: Expand leaves none cleared, and ClearDepth keeps the
+// state of stencil, SMem in bits 9:8.
+enum class HtileFill : uint8_t { Clear, ClearDepth, Expand };
 
 class TextureCache {
 public:
@@ -120,6 +121,7 @@ private:
 		ImageId  owner;
 		uint64_t slice_size = 0;
 		uint64_t size       = 0; // Of the most slices a bind has shown.
+		bool     stencil_compressed = false;
 	};
 
 	struct OverlapResult {

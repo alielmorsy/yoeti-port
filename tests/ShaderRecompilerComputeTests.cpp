@@ -551,11 +551,13 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  static void RegisterHtileMeta(TextureCache &cache, uint64_t address, uint64_t slice_size = 0x80,
+                                bool stencil_compressed = false) {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
     metadata.clear_mask.reset();
-    metadata.slice_size = metadata.size = 0x80;
+    metadata.slice_size = metadata.size = slice_size;
+    metadata.stencil_compressed = stencil_compressed;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -7293,6 +7295,80 @@ public:
     Require(name, "release", Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "image heap release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // Ghost of Yotei's masked HTile fill, word = (word & s[8..11]) | s[4..7], before its shadow passes.
+  void CheckMaskedHtileClear() {
+    constexpr const char *name = "MaskedHtileClear";
+    static constexpr std::array<uint32_t, 16> masked_fill{
+        0xd7460004u, 0x04010c0cu, 0xe00c2000u, 0x80000004u, 0xbf8c3f70u, 0xd7710000u,
+        0x00120008u, 0xd7710001u, 0x00160209u, 0xd7710002u, 0x001a040au, 0xd7710003u,
+        0x001e060bu, 0xe01c2000u, 0x80000004u, 0xbf810000u};
+    ShaderMapUserData(reinterpret_cast<uint64_t>(masked_fill.data()),
+        {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(masked_fill)});
+    constexpr uint64_t size = 0x8000;
+    constexpr uint32_t records = size / 16;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 0x10000, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 0x10000, 0x3, 0, direct, 0x10000) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, 0x10000);
+      auto &cache = context.GetTextureCache();
+      const auto fill = [&](uint32_t mask, uint32_t value, uint32_t groups, uint32_t slice = 0,
+                            bool stencil = false, bool pending = false) {
+        TextureCacheTestAccess::RegisterHtileMeta(cache, base, size, stencil);
+        if (pending) (void)cache.ClearMeta(base, size);
+        const auto address = base + slice * size;
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(masked_fill.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 12, .tgid_x_en = true});
+        const std::array user_data{static_cast<uint32_t>(address),
+            static_cast<uint32_t>(address >> 32u) | (16u << 16u), records,
+            DstSel(4, 5, 6, 7) |
+                (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt) << 12u),
+            value, value, value, value, mask, mask, mask, mask};
+        for (uint32_t i = 0; i < user_data.size(); i++) shaders.SetCsUserSgpr(i, user_data[i]);
+        context.GetRenderExecutor().DispatchDirect(scheduler.Current(), groups, 1, 1, 0x41u, false);
+        return cache.IsMetaCleared(base, slice);
+      };
+      Require(name, "layer", fill(0x3f0u, 0u, records / 64, 1) && !cache.IsMetaCleared(base, 0) &&
+                  fill(0x3f0u, 0u, records / 64, 0) && !cache.IsMetaCleared(base, 1),
+              "a masked fill of one layer's HTile did not clear exactly that layer");
+      Require(name, "clears", fill(0u, 0u, records / 64) && fill(0x3f0u, 0xfffc0000u, records / 64),
+              "a masked fill that clears every depth tile left the depth image alone");
+      Require(name, "keeps", !fill(0x3ffu, 0u, records / 64) && !fill(0u, 0xfu, records / 64) &&
+                  !fill(0u, 0u, records / 64 - 1),
+              "a masked fill that keeps, expands or misses tiles cleared the depth image");
+      Require(name, "pending", !fill(0u, 0xfu, records / 64, 0, false, true) &&
+                  !fill(0x3f0u, 0xfu, records / 64, 0, false, true) &&
+                  fill(0x3ffu, 0u, records / 64, 0, false, true),
+              "a masked fill after a clear that no draw used did not decide the state of the tiles");
+      Require(name, "stencil", fill(0u, 0u, records / 64, 0, true) &&
+                  !fill(0x3f0u, 0u, records / 64, 0, true),
+              "a masked fill that keeps the stencil state cleared the stencil plane");
+      context.UnmapMemory(base, 0x10000);
+      scheduler.Finish();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+    }
+    Require(name, "release", LibKernel::Memory::KernelMunmap(base, 0x10000) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 0x10000) == 0,
+            "guest allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -62039,6 +62115,11 @@ int main(int argc, char **argv) {
     vulkan.CheckUnifiedTextureCacheFlow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--masked-htile-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckMaskedHtileClear();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -62049,6 +62130,7 @@ int main(int argc, char **argv) {
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
     vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckMaskedHtileClear();
     vulkan.CheckNativeIndirectDispatch();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();

@@ -102,6 +102,38 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	return clears && replaced;
 }
 
+// Ghost of Yotei clears the HTile of its shadow maps with this shader before each pass. It sets every
+// word to (word & s[8..11]) | s[4..7] in the buffer of s[0..3], so it reads what it writes and cannot
+// be replaced. But with zeros for ZMask, bits 3:0, in mask and value, every tile ends up cleared
+// whatever it was before. Returns nothing if the words decide what becomes of the tiles.
+static std::optional<HtileFill> ResolveMaskedHtileFill(const ShaderComputeInputInfo& input,
+                                                       uint32_t              groups,
+                                                       ShaderBufferResource& htile) {
+	const auto& resources = *input.stage.resources;
+	if (input.stage.module->info.shader_hash != 0xd3ade27be29ef68eull ||
+	    resources.user_data.size() < 12 || resources.buffers.size() != 1) {
+		return {};
+	}
+	htile = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
+	if (htile.Base48() == 0 ||
+	    uint64_t {groups} * input.threads_num[0] < htile.NumRecords()) {
+		return {};
+	}
+	uint32_t bits    = 0;
+	bool     expands = true;
+	for (uint32_t i = 4; i < 8; i++) {
+		bits |= resources.user_data[i] | resources.user_data[i + 4];
+		expands &= !IsHtileClear(resources.user_data[i]);
+	}
+	if (expands) {
+		return HtileFill::Expand;
+	}
+	if (!IsHtileClear(bits)) {
+		return {};
+	}
+	return (bits & 0x300u) != 0 ? HtileFill::ClearDepth : HtileFill::Clear;
+}
+
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                               uint32_t group_y, uint32_t group_z, uint32_t mode,
                               ShaderBufferResource& resolved_descriptor, uint32_t& resolved_clear,
@@ -606,6 +638,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                        [](const auto& r) { return r.written || r.atomic; });
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access ? &*access : nullptr, writes_memory, false);
+	ShaderBufferResource htile {};
+	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
+		(void)m_context.GetTextureCache().ClearMeta(htile.Base48(), htile.GetSize(), *masked);
+	}
 	ResetBindings();
 }
 
