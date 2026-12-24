@@ -2050,6 +2050,50 @@ void TestNativeDataCacheInvalidation() {
               result.program.info.coherent_buffers &&
               DisassembleSpirvBinary(result.spirv).find(" Coherent") != std::string::npos,
           "plain buffer reload lost its cache fence order or coherent visibility");
+    Check(DisassembleSpirvBinary(result.spirv).find("buffers_plain") == std::string::npos,
+          "a load after a cache invalidation must stay coherent");
+  }
+
+  // Every access to a buffer the shader writes keeps Coherent; the plain load of another does not,
+  // unless the shader can learn what other invocations stored.
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  const std::array mixed = {
+      EncodeMubuf0(0x1c, 0, false, true), EncodeMubuf1(0, 0, 0),
+      EncodeMubuf0(0x0c, 4, false), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x0c, 8, false), EncodeMubuf1(2, 0, 0),
+      EncodeMubuf0(0x1c, 12, false), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x1c, 16, false), EncodeMubuf1(2, 0, 0),
+      EncodeMubuf0(0x0c, 0, false), EncodeMubuf1(3, 1, 0),
+      EncodeMubuf0(0x1c, 20, false), EncodeMubuf1(3, 0, 0), EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 64> two_buffers{};
+  two_buffers[3] = two_buffers[7] = 3u << 28u; // Raw offset bounds.
+  options.user_data = two_buffers;
+  const auto result = RecompileForTest(mixed, options);
+  CheckSpirvBinaryValidates(result.spirv);
+  const auto text = DisassembleSpirvBinary(result.spirv);
+  size_t plain = 0, coherent = 0;
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find("OpAccessChain") == std::string::npos) continue;
+    plain += line.find(" %buffers_plain ") != std::string::npos;
+    coherent += line.find(" %buffers ") != std::string::npos;
+  }
+  Check(text.find("OpDecorate %buffers Coherent") != std::string::npos &&
+            text.find("OpDecorate %buffers_plain Coherent") == std::string::npos &&
+            plain == 1 && coherent == 6,
+        "only plain loads of buffers the shader does not write may leave the coherent view");
+  for (const auto &synchronizing :
+       {std::vector<uint32_t>{EncodeMubuf0(0x0c, 8, false, true), EncodeMubuf1(4, 0, 0),
+                              EncodeMubuf0(0x1c, 24, false), EncodeMubuf1(4, 0, 0)},
+        std::vector<uint32_t>{EncodeMubuf0(0x32, 8, false), EncodeMubuf1(4, 0, 0)},
+        std::vector<uint32_t>{EncodeSopp(0x0a)}}) {
+    auto code = synchronizing;
+    code.insert(code.end(), mixed.begin(), mixed.end());
+    const auto synchronized = RecompileForTest(code, options);
+    CheckSpirvBinaryValidates(synchronized.spirv);
+    Check(DisassembleSpirvBinary(synchronized.spirv).find("buffers_plain") == std::string::npos,
+          "a shader that synchronizes with others must keep its plain loads coherent");
   }
 }
 

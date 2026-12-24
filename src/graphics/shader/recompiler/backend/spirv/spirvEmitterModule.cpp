@@ -306,18 +306,42 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
+				// A guest load without GLC may hit L0, so it may hit the host's L1 as well: a second
+				// view of the binding leaves Coherent out, which would send each load to L2 or to
+				// system memory. Two buffers can share memory, and dispatches overlap: once a shader
+				// can learn that another invocation has stored, its plain loads need Coherent too.
+				bool plain_loads = info.coherent_buffers;
+				for (const auto* block: state.program.blocks) {
+					for (const auto& inst: *block) {
+						const auto op     = inst.GetOpcode();
+						const auto access = IR::BufferAccessOf(op);
+						const bool load   = access == IR::BufferAccess::Read ||
+						                  IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Read;
+						plain_loads &=
+						    op != IR::ValueOpcode::DataCacheInvalidate && op != IR::ValueOpcode::Barrier &&
+						    access != IR::BufferAccess::Atomic &&
+						    !(load &&
+						      state.program.memory_info[inst.Flags<IR::MemoryFlags>().index].coherent);
+					}
+				}
+				const bool aliased = info.buffer_u8 || info.buffer_u16 ||
+				                     info.buffer_int64_atomics || plain_loads;
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
-					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
+					if (aliased) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
 					// must participate in visibility for cache-bypassing polling loads.
 					if (info.coherent_buffers) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationCoherent);
+					}
+					if (plain_loads && alias < 3u) {
+						buffer.plain_variable = Define(ArrayType(type), "buffers_plain");
+						state.builder.AddAnnotation(spv::OpDecorate, buffer.plain_variable, spv::DecorationAliased);
 					}
 				}
 				break;

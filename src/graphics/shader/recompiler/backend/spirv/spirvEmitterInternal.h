@@ -62,6 +62,7 @@ const ImageDimensionInfo& ImageDimensionInfoFor(ImageDimension dimension);
 
 struct BufferDefinition {
 	uint32_t variable             = 0;
+	uint32_t plain_variable       = 0; // The same binding without Coherent, for plain loads.
 	uint32_t type                 = 0;
 	uint32_t element_type         = 0;
 	uint32_t pointer_type         = 0;
@@ -431,12 +432,13 @@ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t m
 // Slot word of an image heap byte offset; offsets past the heap select the null element.
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
-                                                 uint32_t array_index = 0u);
+                                                 uint32_t array_index = 0u, bool load = false);
 
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState&         state,
                                                         const IR::MemoryInfo& mem,
                                                         BufferDefinition& buffer,
-                                                        uint32_t array_index = 0);
+                                                        uint32_t array_index = 0,
+                                                        bool     load        = false);
 
 uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index);

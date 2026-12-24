@@ -243,7 +243,7 @@ void EnsureLdsStorage(EmitterState& state) {
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
-                                                         uint32_t array_index) {
+                                                         uint32_t array_index, bool load) {
 	if (buffer.variable == 0) {
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 		                             "storage buffer descriptor array was not emitted");
@@ -259,9 +259,14 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	                             .non_uniform      = non_uniform,
 	                             .memory_access    = mem.coherent ? spv::MemoryAccessVolatileMask
 	                                                              : spv::MemoryAccessMaskNone};
+	// Loads of a buffer this shader writes stay coherent, so they see what other lanes stored.
+	const auto& buffers = state.program.info.buffers;
+	const bool  written = non_uniform ? std::ranges::any_of(buffers, &IR::BufferResource::written)
+	                                  : buffers.at(mem.resource).written;
+	const bool  plain   = load && !mem.coherent && !written && buffer.plain_variable != 0;
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
-	                          buffer.variable, array_index);
+	                          plain ? buffer.plain_variable : buffer.variable, array_index);
 	if (non_uniform) {
 		state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
 		state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
@@ -293,7 +298,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 }
 
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
-                                                 uint32_t array_index) {
+                                                 uint32_t array_index, bool load) {
 	MemoryResourceAccess access {.kind = mem.kind};
 	switch (mem.kind) {
 		case IR::ResourceKind::Lds:
@@ -333,7 +338,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 			} else if (bits == 16u) {
 				buffer = &state.storage_buffers[1];
 			}
-			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index);
+			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index, load);
 			access.element_bits = bits;
 			return access;
 		}
