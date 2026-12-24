@@ -43,6 +43,8 @@ bool GraphicContext::CreateAllocator() {
 	info.pVulkanFunctions = &functions;
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	// VMA's 256 MiB blocks keep what a loading screen freed: up to 0.8 GB on a card that is full.
+	info.preferredLargeHeapBlockSize = 64ull << 20u;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
@@ -287,6 +289,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	alloc_info.usage = texture && m_texture_device_bytes >= m_texture_device_limit
 	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	// Large images get memory of their own, which goes back to the driver with them. The driver
+	// rounds it up to 64 KiB.
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	if (device.getImageMemoryRequirements(query).memoryRequirements.size >= 512u << 10u) {
+		alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	}
 
 	VmaAllocationInfo allocated {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;

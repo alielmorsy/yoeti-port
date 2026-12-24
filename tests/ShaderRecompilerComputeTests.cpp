@@ -2478,6 +2478,45 @@ public:
       create.usage = vk::ImageUsageFlagBits::eTransferSrc |
                      vk::ImageUsageFlagBits::eTransferDst;
     }
+
+    // A deleted large image gives its memory back at once. Small ones share a block.
+    create = {};
+    create.imageType = vk::ImageType::e2D;
+    create.format = vk::Format::eBc7UnormBlock;
+    create.mipLevels = create.arrayLayers = 1;
+    create.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+    const auto blocks = [&] {
+      std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps{};
+      uint64_t bytes = 0;
+      for (uint32_t i = 0, count = graphics.GetHeapUsage(heaps); i < count; ++i) {
+        bytes += heaps[i].blocks;
+      }
+      return bytes;
+    };
+    std::array<VulkanImage, 4> images;
+    const auto memory = [&](const VulkanImage &allocated) {
+      VmaAllocationInfo info{};
+      vmaGetAllocationInfo(graphics.allocator, allocated.allocation, &info);
+      return info.deviceMemory;
+    };
+    create.extent = {16, 16, 1};
+    bool created = graphics.CreateImage(create, images[0], true) &&
+                   graphics.CreateImage(create, images[1], true);
+    const auto before = blocks();
+    create.extent = {1024, 1024, 1};
+    created = created && graphics.CreateImage(create, images[2], true) &&
+              graphics.CreateImage(create, images[3], true);
+    Require(name, "large images",
+            created && memory(images[0]) == memory(images[1]) &&
+                memory(images[2]) != memory(images[3]) && memory(images[2]) != memory(images[0]) &&
+                blocks() >= before + (2u << 20u),
+            "large images share memory, or small ones do not");
+    graphics.DeleteImage(images[2]);
+    graphics.DeleteImage(images[3]);
+    Require(name, "large image retirement", blocks() == before,
+            "deleted large images kept their memory");
+    graphics.DeleteImage(images[0]);
+    graphics.DeleteImage(images[1]);
     std::printf("[host]    %-32s ok\n", name);
   }
 
