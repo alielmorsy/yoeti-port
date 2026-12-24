@@ -75,6 +75,12 @@ bool ShaderProgressEnabled() noexcept {
 	return enabled;
 }
 
+// Temporary, for measuring: 1 reads tables ahead on a helper thread, 2 also checks what it finds.
+int ReadAheadMode() noexcept {
+	const char* env = std::getenv("KYTY_READ_AHEAD");
+	return env != nullptr ? std::atoi(env) : 0;
+}
+
 uint32_t AsyncShaderPoolSize() noexcept {
 	const uint32_t hw = std::thread::hardware_concurrency();
 	const uint32_t default_threads = hw > 2u ? hw - 1u : 2u;
@@ -466,8 +472,9 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-                                                 ShaderRecompiler::IR::PushData::Window push_data) {
-	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+                                                 ShaderRecompiler::IR::PushData::Window push_data,
+                                                 bool materialized) {
+	EXIT_IF(!materialized && !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
@@ -770,13 +777,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
-			if (missing != nullptr && cached.needs_readbacks) {
+			const bool read_ahead = m_read_ahead != nullptr &&
+			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization);
+			if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
+			if (!read_ahead && missing != nullptr && cached.needs_readbacks) {
 				ShaderRecompiler::IR::ProbeResources(cached.resource_plan, runtime, *missing);
 				if (!missing->empty()) return nullptr;
 			}
 			auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
 			needed       = false;
-			module       = cached.FindModule<false>(runtime, push_data);
+			module       = cached.FindModule<false>(runtime, push_data, read_ahead);
 			cached.needs_readbacks |= needed;
 		}
 		if (module != nullptr) return bind(*module);
@@ -848,6 +858,13 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	if (run_warmup) {
 		RunWarmUp();
 	}
+	if (const auto mode = ReadAheadMode(); mode != 0) {
+		m_read_ahead = std::make_unique<TableReadAhead>(
+		    TableReadAhead::Memory {.read    = LibKernel::Memory::TryReadBacking,
+		                            .compare = LibKernel::Memory::CompareTableWords},
+		    mode == 2);
+		PipelineCacheLog("KYTY_READ_AHEAD: mode {}", mode);
+	}
 	if (AsyncShadersEnabled()) {
 		m_compile_pool = std::make_unique<ShaderCompilePool>(AsyncShaderPoolSize());
 	}
@@ -863,6 +880,7 @@ void PipelineCache::RunWarmUp(std::stop_token stop) {
 }
 
 PipelineCache::~PipelineCache() {
+	m_read_ahead.reset();
 	m_compile_pool.reset();
 	Save();
 	auto destroy = [this](const auto& pipelines) {

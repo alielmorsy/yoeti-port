@@ -293,6 +293,7 @@ void RenderContext::RunGarbageCollector() {
 		m_texture_cache.DumpDiagStats(stderr, diag_sec);
 		m_buffer_cache.DumpDiagStats(stderr);
 		m_image_heap.DumpDiagStats(stderr);
+		if (auto* ahead = m_pipeline_cache.GetReadAhead()) ahead->DumpDiagStats(stderr, diag_sec);
 		std::fflush(stderr);
 	}
 }

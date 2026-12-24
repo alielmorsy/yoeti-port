@@ -1,0 +1,143 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TABLEREADAHEAD_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TABLEREADAHEAD_H_
+
+#include "common/common.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "kernel/memory.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace Libs::Graphics {
+
+// Materializes the resources of draws and dispatches on a helper thread, ahead of the GPU thread.
+// The helper goes through a list as soon as the guest submits it. What it finds is a guess: the
+// GPU thread takes it only if the shader, its inputs and every word read are still the same, and
+// else does the work as without the helper. The helper never makes the GPU thread wait, reads
+// guest memory only through its backing, and gives a stage up when anything about it is unusual.
+class TableReadAhead {
+public:
+	using ResourcePlan   = ShaderRecompiler::IR::ResourcePlan;
+	using Snapshot       = ShaderRecompiler::IR::ResourceSnapshot;
+	using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
+	using SrtRuntime     = ShaderRecompiler::IR::SrtRuntime;
+	using Words          = LibKernel::Memory::TableWords;
+
+	struct Memory {
+		// Any thread: copies guest bytes, or returns false. Never faults or waits.
+		bool (*read)(uint64_t address, void* data, uint64_t size);
+		// GPU thread: what the GPU thread would read there now, compared with these words.
+		Words (*compare)(uint64_t address, std::span<const uint32_t> words);
+	};
+
+	struct Counts {
+		// GPU thread, by stage.
+		uint64_t used = 0, overtaken = 0, unread = 0, other_program = 0, other_inputs = 0,
+		         changed = 0, gpu_written = 0, wrong = 0;
+		uint64_t words = 0, compare_ns = 0;
+		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
+		// Helper, by stage: read, and why not.
+		uint64_t read = 0, passed = 0, no_program = 0, no_registers = 0, skipped = 0, gave_up = 0,
+		         failed_checks = 0, no_room = 0;
+		uint64_t lists = 0, cut_lists = 0, busy_ns = 0;
+	};
+
+	static constexpr uint32_t QueueCount = 57;
+
+	class List;
+
+	// check: the GPU thread also does the work itself and compares.
+	TableReadAhead(const Memory& memory, bool check);
+	~TableReadAhead();
+	KYTY_CLASS_NO_COPY(TableReadAhead);
+
+	// Any thread: hands a list to the helper, in the order of its queue.
+	std::shared_ptr<List> Submit(uint32_t queue, std::span<const uint32_t> commands);
+	// Ends the helper, in the middle of a list if need be. Results so far stay usable.
+	void Stop();
+
+	// GPU thread. A list may begin several times before it is complete.
+	void Begin(List* list) { m_list = list; }
+	void End(bool complete);
+	void NextPacket(const uint32_t* packet, uint32_t opcode);
+	void NextBuffer(bool beside_gpu_written, bool gpu_written);
+	// Fills resources and specialization as MaterializeResources would, or returns false.
+	bool Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
+	          Specialization& specialization);
+	// Tells the helper which plan the shader at runtime.shader_base has. The plan must outlive it.
+	void Learn(const ResourcePlan& plan, const SrtRuntime& runtime);
+
+	[[nodiscard]] bool Checks() const { return m_check; }
+	// GPU thread: the counts since the last call.
+	Counts TakeCounts();
+	void   DumpDiagStats(FILE* out, double seconds);
+
+private:
+	struct Shader;
+	struct Result;
+	struct Registers;
+	struct Log;
+	enum HelperCount { Read, Passed, NoProgram, NoRegisters, Skipped, GaveUp, FailedChecks, NoRoom,
+	                   Lists, CutLists, BusyNs, HelperCounts };
+
+	static constexpr uint32_t ShaderSlots = 1u << 14u, ShaderProbes = 32;
+	static constexpr uint32_t ResultSlots = 1u << 13u, ResultProbes = 16;
+
+	void    Run(const std::stop_token& stop);
+	bool    ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
+	                   uint32_t depth, const std::stop_token& stop);
+	void    ReadStage(List& list, const Registers& registers, const uint32_t* packet,
+	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
+	                  const SrtRuntime& dispatch);
+	bool    Materialize(Result& result, const SrtRuntime& dispatch);
+	Shader* FindShader(uint64_t base, bool insert);
+	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
+	uint32_t Claim(uint64_t key);
+	void    Count(HelperCount what, uint64_t amount = 1) {
+		m_helper_counts[what].fetch_add(amount, std::memory_order_relaxed);
+	}
+
+	const Memory m_memory;
+	const bool   m_check;
+
+	std::unique_ptr<Shader[]> m_shaders; // By base address; the GPU thread adds.
+	// Results by packet and stage; the helper fills them, the GPU thread takes them. A key of 0 marks
+	// a free slot. The keys lie apart so that a search touches few cache lines.
+	std::unique_ptr<std::atomic<uint64_t>[]> m_keys;
+	std::unique_ptr<Result[]>                m_results;
+
+	List*          m_list = nullptr;
+	Counts         m_counts;
+	uint32_t       m_tick_taken = 0;
+	Snapshot       m_check_resources;
+	Specialization m_check_specialization;
+	// Programs of one shader that differ in other state usually have the same plan: the plan the
+	// helper uses for it, or itself.
+	std::unordered_map<const ResourcePlan*, const ResourcePlan*> m_same_plan;
+	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
+
+	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue.
+	std::unique_ptr<Log>         m_log;       // Helper only.
+	uint32_t                     m_tick = 0;  // Helper only.
+
+	std::mutex                        m_mutex;
+	std::condition_variable_any       m_ready;
+	std::deque<std::shared_ptr<List>> m_lists;
+	uint64_t                          m_serial  = 0;
+	bool                              m_stopped = false;
+	std::jthread                      m_thread;
+};
+
+} // namespace Libs::Graphics
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TABLEREADAHEAD_H_

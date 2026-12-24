@@ -1,0 +1,760 @@
+#include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
+
+#include "common/abi.h"
+#include "common/assert.h"
+#include "common/profiler.h"
+#include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/pm4.h"
+
+#include <algorithm>
+#include <bitset>
+#include <chrono>
+
+namespace Libs::Graphics {
+
+namespace IR = ShaderRecompiler::IR;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// Bounds what one stage, one buffer or one list can cost when the memory holds garbage.
+constexpr size_t   MaxStageWords  = size_t {1} << 16u;
+constexpr uint64_t MaxListDwords  = uint64_t {1} << 22u;
+constexpr uint32_t MaxListBuffers = 4096;
+constexpr uint32_t MaxCallDepth   = 8;
+// The helper leaves the next few draws alone: the GPU thread would reach them first.
+constexpr uint32_t Lead = 4;
+// A shader whose results were useless this often in a row is only tried now and then.
+constexpr uint32_t MaxMisses     = 4;
+constexpr uint32_t RetryInterval = 16;
+
+// Reading the clock costs about as much as a small comparison.
+constexpr uint32_t TimedInterval = 16;
+
+constexpr uint64_t Busy = 1; // A result's key while one thread owns it.
+
+struct GiveUp {}; // Ends the work on a stage.
+
+uint64_t ElapsedNs(Clock::time_point since) {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - since).count());
+}
+
+bool IsDraw(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_DRAW_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_INDIRECT:
+		case Pm4::IT_DRAW_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_2:
+		case Pm4::IT_DRAW_INDEX_OFFSET_2:
+		case Pm4::IT_DRAW_INDEX_MULTI_INST:
+		case Pm4::IT_DRAW_INDEX_AUTO: return true;
+		default: return false;
+	}
+}
+
+bool IsDispatch(uint32_t opcode) {
+	return opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT;
+}
+
+uint64_t Address(uint32_t low, uint32_t high) {
+	return (low & ~3u) | (uint64_t {high} << 32u);
+}
+
+uint64_t Mix(uint64_t value) {
+	value = (value ^ (value >> 31u)) * 0x9e3779b97f4a7c15ull;
+	return value ^ (value >> 29u);
+}
+
+// Two results with one key only cost a rejection, since Take compares everything.
+uint64_t ResultKey(const uint32_t* packet, ShaderType stage, uint64_t list) {
+	return Mix(reinterpret_cast<uint64_t>(packet) ^ (uint64_t {static_cast<uint32_t>(stage)} << 56u) ^
+	           Mix(list)) |
+	       2u;
+}
+
+} // namespace
+
+class TableReadAhead::List: public std::enable_shared_from_this<List> {
+public:
+	uint32_t                  queue  = 0;
+	uint64_t                  serial = 0;
+	std::span<const uint32_t> commands;
+	// Draw and dispatch packets the helper and the GPU thread have come to.
+	std::atomic<uint32_t> seen {0};
+	std::atomic<uint32_t> current {0};
+	std::atomic_bool      done {false};
+	const uint32_t*       packet = nullptr; // GPU thread.
+	uint64_t              dwords = 0;       // Helper.
+	uint32_t              buffers = 0;      // Helper.
+};
+
+struct TableReadAhead::Shader {
+	std::atomic<uint64_t>            base {0}; // Written last; a slot keeps its shader.
+	std::atomic<const ResourcePlan*> plan {nullptr};
+	std::atomic<uint32_t>            user_data_count {0};
+	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
+	std::atomic<uint32_t>            misses {0};
+};
+
+struct TableReadAhead::Result {
+	std::shared_ptr<List> list; // Helper only: the slot is free again once it is done.
+
+	const ResourcePlan*      plan   = nullptr;
+	Shader*                  shader = nullptr;
+	std::array<uint32_t, 40> user_data {};
+	uint32_t                 user_data_count = 0;
+	uint64_t                 shader_base     = 0;
+	std::array<uint32_t, 3>  workgroup_counts {};
+	uint64_t                 indirect_args_address = 0;
+
+	std::vector<std::pair<uint64_t, uint32_t>> ranges; // Address and words, in the order read.
+	std::vector<uint32_t>                      words;
+	Snapshot                                   resources;
+	Specialization                             specialization;
+};
+
+// The shader registers of a queue as its packets set them, and three context registers that tell
+// whether a pixel shader runs. What no packet has set yet is not known.
+struct TableReadAhead::Registers {
+	std::array<uint32_t, Pm4::SH_NUM> value {};
+	std::bitset<Pm4::SH_NUM>          known;
+	uint64_t                          dispatch_base = 0;
+	uint32_t                          target_mask = ~0u, shader_mask = ~0u, depth_control = ~0u;
+
+	void ForgetContext() { target_mask = shader_mask = depth_control = ~0u; }
+	void Forget() {
+		known.reset();
+		ForgetContext();
+	}
+	void SetShader(uint32_t offset, uint32_t data) {
+		if (offset < value.size()) {
+			value[offset] = data;
+			known.set(offset);
+		}
+	}
+	void SetContext(uint32_t offset, uint32_t data) {
+		if (offset == Pm4::CB_TARGET_MASK) target_mask = data;
+		if (offset == Pm4::CB_SHADER_MASK) shader_mask = data;
+		if (offset == Pm4::DB_SHADER_CONTROL) depth_control = data;
+	}
+	[[nodiscard]] bool Knows(uint32_t offset, uint32_t count) const {
+		for (uint32_t i = 0; i < count; ++i) {
+			if (offset + i >= value.size() || !known.test(offset + i)) return false;
+		}
+		return true;
+	}
+};
+
+// Reads for the stage at hand and writes down every word.
+struct TableReadAhead::Log {
+	explicit Log(const Memory& source): memory(source) {}
+
+	const Memory&  memory;
+	Result*        result = nullptr;
+	bool           failed       = false;
+	bool           check_failed = false; // Inside Serve, where nothing can be thrown.
+	// Scratch of the walker and the materialization, for every plan.
+	ResourcePlan   scratch;
+	// Lets the materialization run as a probe, which reports nothing.
+	std::vector<std::pair<uint64_t, uint64_t>> missing;
+
+	bool Read(uint64_t address, std::span<uint32_t> values) {
+		auto& words  = result->words;
+		auto& ranges = result->ranges;
+		if (failed || values.empty() || words.size() + values.size() > MaxStageWords ||
+		    !memory.read(address, values.data(), values.size_bytes())) {
+			failed = true;
+			return false;
+		}
+		words.insert(words.end(), values.begin(), values.end());
+		if (!ranges.empty() && ranges.back().first + uint64_t {ranges.back().second} * 4u == address) {
+			ranges.back().second += static_cast<uint32_t>(values.size());
+		} else {
+			ranges.emplace_back(address, static_cast<uint32_t>(values.size()));
+		}
+		return true;
+	}
+
+	static inline thread_local Log* t_current = nullptr;
+
+	// An SrtLoadServer. The generated code that calls it cannot be unwound.
+	static uint64_t KYTY_SYSV_ABI Serve(uint64_t, uint64_t address) {
+		uint32_t word = 0;
+		if (address < IR::SrtNullPageEnd) {
+			return 0;
+		}
+		try {
+			return t_current->Read(address, {&word, 1}) ? word : 0u;
+		} catch (const Common::CheckFailed&) {
+			t_current->check_failed = true;
+		} catch (...) {
+		}
+		t_current->failed = true;
+		return 0;
+	}
+	// An SrtMemoryReader.
+	static bool ReadTable(void*, uint64_t address, std::span<uint32_t> values) {
+		return t_current->Read(address, values);
+	}
+};
+
+TableReadAhead::TableReadAhead(const Memory& memory, bool check)
+    : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
+      m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
+      m_results(std::make_unique<Result[]>(ResultSlots)),
+      m_registers(std::make_unique<Registers[]>(QueueCount)),
+      m_log(std::make_unique<Log>(m_memory)) {
+	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
+}
+
+TableReadAhead::~TableReadAhead() {
+	Stop();
+}
+
+void TableReadAhead::Stop() {
+	{
+		std::scoped_lock lock(m_mutex);
+		m_stopped = true;
+		m_lists.clear();
+	}
+	m_thread = {};
+}
+
+std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t                  queue,
+                                                             std::span<const uint32_t> commands) {
+	auto list      = std::make_shared<List>();
+	list->queue    = queue;
+	list->commands = commands;
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopped || queue >= QueueCount) {
+			return nullptr;
+		}
+		list->serial = ++m_serial;
+		m_lists.push_back(list);
+	}
+	m_ready.notify_one();
+	return list;
+}
+
+// ---- GPU thread
+
+void TableReadAhead::End(bool complete) {
+	if (m_list != nullptr && complete) {
+		m_list->done.store(true, std::memory_order_release);
+	}
+	m_list = nullptr;
+}
+
+void TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
+	// A suspended packet runs again.
+	if (m_list != nullptr && m_list->packet != packet && (IsDraw(opcode) || IsDispatch(opcode))) {
+		m_list->packet = packet;
+		m_list->current.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void TableReadAhead::NextBuffer(bool beside_gpu_written, bool gpu_written) {
+	m_counts.buffers++;
+	m_counts.buffers_beside_gpu += beside_gpu_written ? 1u : 0u;
+	m_counts.buffers_gpu_written += gpu_written ? 1u : 0u;
+}
+
+TableReadAhead::Shader* TableReadAhead::FindShader(uint64_t base, bool insert) {
+	for (uint32_t probe = 0; probe < ShaderProbes; ++probe) {
+		auto&      shader = m_shaders[(Mix(base) + probe) % ShaderSlots];
+		const auto found  = shader.base.load(std::memory_order_acquire);
+		if (found == base || (found == 0 && insert)) {
+			return &shader;
+		}
+		if (found == 0) {
+			return nullptr;
+		}
+	}
+	return nullptr;
+}
+
+void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) {
+	auto* shader = runtime.shader_base != 0 ? FindShader(runtime.shader_base, true) : nullptr;
+	if (shader == nullptr) {
+		return;
+	}
+	const auto count     = static_cast<uint32_t>(runtime.user_data.size());
+	const bool back_half = count >= 2u && (runtime.user_data[0] | runtime.user_data[1]) != 0u;
+	const auto* known    = shader->plan.load(std::memory_order_relaxed);
+	if (known != nullptr && known != &plan) {
+		const auto [same, added] = m_same_plan.try_emplace(&plan, &plan);
+		if (added && IR::SaveResourcePlan(*known) == IR::SaveResourcePlan(plan)) {
+			same->second = known;
+		}
+		if (same->second == known) known = &plan;
+	}
+	if (known == &plan &&
+	    shader->user_data_count.load(std::memory_order_relaxed) == count &&
+	    shader->back_half.load(std::memory_order_relaxed) == back_half) {
+		return;
+	}
+	// The helper may see these half changed; the result then fails the comparison in Take.
+	shader->plan.store(&plan, std::memory_order_release);
+	shader->user_data_count.store(count, std::memory_order_relaxed);
+	shader->back_half.store(back_half, std::memory_order_relaxed);
+	shader->base.store(runtime.shader_base, std::memory_order_release);
+}
+
+bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
+                          Specialization& specialization) {
+	if (m_list == nullptr) {
+		return false;
+	}
+	const auto key  = ResultKey(m_list->packet, plan.stage, m_list->serial);
+	uint32_t   slot = ResultSlots;
+	for (uint32_t probe = 0; probe < ResultProbes && slot == ResultSlots; ++probe) {
+		const auto at       = static_cast<uint32_t>((key + probe) % ResultSlots);
+		auto       expected = key;
+		if (m_keys[at].load(std::memory_order_relaxed) == key &&
+		    m_keys[at].compare_exchange_strong(expected, Busy, std::memory_order_acquire)) {
+			slot = at;
+		}
+	}
+	if (slot == ResultSlots) {
+		const bool ahead = m_list->seen.load(std::memory_order_relaxed) >=
+		                   m_list->current.load(std::memory_order_relaxed);
+		(ahead ? m_counts.unread : m_counts.overtaken)++;
+		return false;
+	}
+	auto* const result = &m_results[slot];
+	const bool  timed  = m_tick_taken++ % TimedInterval == 0;
+	const auto  start  = timed ? Clock::now() : Clock::time_point {};
+	const bool taken = [&] {
+		const auto same = result->plan != &plan ? m_same_plan.find(&plan) : m_same_plan.end();
+		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) {
+			m_counts.other_program++;
+			return false;
+		}
+		const auto user_data = std::span(result->user_data).first(result->user_data_count);
+		const bool counted   = !runtime.workgroup_counts.empty();
+		if (result->shader_base != runtime.shader_base ||
+		    result->indirect_args_address != runtime.indirect_args_address ||
+		    !std::ranges::equal(user_data, runtime.user_data) ||
+		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) {
+			m_counts.other_inputs++;
+			return false;
+		}
+		const std::span words {result->words};
+		m_counts.words += words.size();
+		size_t first = 0;
+		for (const auto& [address, count]: result->ranges) {
+			const auto now = m_memory.compare(address, words.subspan(first, count));
+			if (now != Words::Same) {
+				(now == Words::Changed ? m_counts.changed : m_counts.gpu_written)++;
+				return false;
+			}
+			first += count;
+		}
+		return true;
+	}();
+	if (timed) {
+		m_counts.compare_ns += ElapsedNs(start) * TimedInterval;
+	}
+	bool good = taken;
+	if (taken && m_check) {
+		const auto& a = result->resources;
+		const auto& b = m_check_resources;
+		good = IR::MaterializeResources(plan, runtime, m_check_resources, m_check_specialization) &&
+		       !IR::LastWalkAssumedNonzero() && a.buffers == b.buffers && a.images == b.images &&
+		       a.samplers == b.samplers && a.flattened_srt == b.flattened_srt &&
+		       a.gpu_srt_words == b.gpu_srt_words && a.user_data == b.user_data &&
+		       a.specialization_reads == b.specialization_reads && a.uniform_fill == b.uniform_fill &&
+		       result->specialization == m_check_specialization;
+		if (!good && m_counts.wrong++ == 0) {
+			std::fprintf(stderr, "TableReadAhead: wrong result, shader 0x%016llx\n",
+			             static_cast<unsigned long long>(plan.shader_hash));
+		}
+	}
+	if (good) {
+		std::swap(resources, result->resources);
+		std::swap(specialization, result->specialization);
+		IR::SetLastWalk(plan);
+		m_counts.used++;
+		result->shader->misses.store(0, std::memory_order_relaxed);
+	} else {
+		result->shader->misses.fetch_add(1, std::memory_order_relaxed);
+	}
+	m_keys[slot].store(0, std::memory_order_release);
+	return good;
+}
+
+TableReadAhead::Counts TableReadAhead::TakeCounts() {
+	auto       counts = std::exchange(m_counts, {});
+	const auto take   = [&](HelperCount what) {
+		return m_helper_counts[what].exchange(0, std::memory_order_relaxed);
+	};
+	counts.read          = take(Read);
+	counts.passed        = take(Passed);
+	counts.no_program    = take(NoProgram);
+	counts.no_registers  = take(NoRegisters);
+	counts.skipped       = take(Skipped);
+	counts.gave_up       = take(GaveUp);
+	counts.failed_checks = take(FailedChecks);
+	counts.no_room       = take(NoRoom);
+	counts.lists         = take(Lists);
+	counts.cut_lists     = take(CutLists);
+	counts.busy_ns       = take(BusyNs);
+	return counts;
+}
+
+void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
+	const auto c     = TakeCounts();
+	const auto asked = c.used + c.overtaken + c.unread + c.other_program + c.other_inputs +
+	                   c.changed + c.gpu_written + c.wrong;
+	const auto share = [&](uint64_t part) {
+		return 100.0 * static_cast<double>(part) / static_cast<double>(std::max<uint64_t>(asked, 1));
+	};
+	const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+	std::fprintf(out,
+	             "  READ_AHEAD: %.0f stages/s, used %.1f%% | overtaken %.1f%% not read %.1f%% other "
+	             "program %.1f%% other inputs %.1f%% changed %.1f%% GPU-written %.1f%% wrong %llu%s | "
+	             "%llu words compared, %.1f ms/s\n",
+	             static_cast<double>(asked) / seconds, share(c.used), share(c.overtaken),
+	             share(c.unread), share(c.other_program), share(c.other_inputs), share(c.changed),
+	             share(c.gpu_written), n(c.wrong), m_check ? "" : " (not checked)", n(c.words),
+	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
+	std::fprintf(out,
+	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
+	             "%llu, no program %llu, registers unknown %llu, skipped %llu, given up %llu (failed "
+	             "checks %llu), no room %llu\n",
+	             static_cast<double>(c.busy_ns) / 1e6 / seconds, n(c.lists), n(c.cut_lists),
+	             n(c.read), n(c.passed), n(c.no_program), n(c.no_registers), n(c.skipped),
+	             n(c.gave_up), n(c.failed_checks), n(c.no_room));
+	if (m_check) {
+		std::fprintf(out,
+		             "    command buffers %llu, on pages with GPU-written bytes %llu, themselves "
+		             "GPU-written %llu\n",
+		             n(c.buffers), n(c.buffers_beside_gpu), n(c.buffers_gpu_written));
+	}
+}
+
+// ---- Helper thread
+
+void TableReadAhead::Run(const std::stop_token& stop) {
+	KYTY_PROFILER_THREAD("Thread_ReadAhead");
+	Common::Thread::SetCurrentPriorityBelowNormal();
+	// Nothing below may end the emulator.
+	Common::t_checks_throw      = true;
+	IR::t_scratch_plan          = &m_log->scratch;
+	IR::t_srt_readbacks.missing = &m_log->missing;
+	Log::t_current              = m_log.get();
+	for (;;) {
+		std::shared_ptr<List> list;
+		{
+			std::unique_lock lock(m_mutex);
+			if (!m_ready.wait(lock, stop, [this] { return !m_lists.empty(); })) {
+				return;
+			}
+			list = std::move(m_lists.front());
+			m_lists.pop_front();
+		}
+		const auto start     = Clock::now();
+		auto&      registers = m_registers[list->queue];
+		bool       complete  = false;
+		try {
+			complete = ReadBuffer(*list, registers, reinterpret_cast<uint64_t>(list->commands.data()),
+			                      static_cast<uint32_t>(list->commands.size()), 0, stop);
+		} catch (const Common::CheckFailed&) {
+			Count(FailedChecks);
+		} catch (const std::exception&) {
+		}
+		if (!complete) {
+			// The queue's next list may take registers over from the part not read.
+			registers.Forget();
+			Count(CutLists);
+		}
+		Count(Lists);
+		Count(BusyNs, ElapsedNs(start));
+	}
+}
+
+// Follows a command buffer and those it calls. False when the rest of the list is not read.
+bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
+                                uint32_t depth, const std::stop_token& stop) {
+	std::vector<uint32_t> commands;
+	std::vector<uint32_t> pairs;
+	for (;;) {
+		list.dwords += count;
+		if (depth > MaxCallDepth || ++list.buffers > MaxListBuffers || list.dwords > MaxListDwords) {
+			return false;
+		}
+		commands.resize(count);
+		if (count != 0 && !m_memory.read(address, commands.data(), uint64_t {count} * 4u)) {
+			return false;
+		}
+		bool chained = false;
+		for (uint32_t offset = 0; offset < count && !chained;) {
+			if (stop.stop_requested() || list.done.load(std::memory_order_acquire)) {
+				return false;
+			}
+			const auto* packet = commands.data() + offset;
+			const auto  header = packet[0];
+			const auto  length = Pm4::PacketSizeDw(header);
+			if (header == 0x80000000u || length == 1u) {
+				offset++;
+				continue;
+			}
+			if ((header >> 30u) != 3u || length > count - offset) {
+				return false;
+			}
+			const auto* payload = packet + 1;
+			const auto  values  = length - 1u;
+			const auto  opcode  = (header >> 8u) & 0xffu;
+			const auto  read_pairs = [&](auto&& set) {
+				const auto entries = values >= 4u ? payload[3] & 0x3fffu : 0u;
+				pairs.resize(size_t {entries} * 2u);
+				if (entries != 0 && !m_memory.read(Address(payload[0], payload[1]), pairs.data(),
+				                                   uint64_t {entries} * 8u)) {
+					return false;
+				}
+				for (uint32_t i = 0; i < entries; ++i) {
+					set(pairs[size_t {i} * 2u] & 0x8fffffffu, pairs[size_t {i} * 2u + 1u]);
+				}
+				return true;
+			};
+			switch (opcode) {
+				case Pm4::IT_SET_SH_REG:
+					for (uint32_t i = 1; i < values; ++i) registers.SetShader(payload[0] + i - 1u, payload[i]);
+					break;
+				case Pm4::IT_SET_SH_REG_INDIRECT:
+					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetShader(reg, data); }))
+						return false;
+					break;
+				case Pm4::IT_SET_CONTEXT_REG:
+					for (uint32_t i = 1; i < values; ++i)
+						registers.SetContext((payload[0] & 0x8fffffffu) + i - 1u, payload[i]);
+					break;
+				case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetContext(reg, data); }))
+						return false;
+					break;
+				case Pm4::IT_CLEAR_STATE: registers.ForgetContext(); break;
+				case Pm4::IT_NOP:
+					if (KYTY_PM4_R(header) == Pm4::R_CONTEXT_STATE) registers.ForgetContext();
+					break;
+				case Pm4::IT_SET_UCONFIG_REG:
+				case Pm4::IT_SET_UCONFIG_REG_INDEX:
+					// As CpOpSetUconfigReg: only the reset of a queue changes registers.
+					if (values >= 2u && payload[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+					    (KYTY_PM4_R(header) == 1u || list.queue != 0) &&
+					    (payload[1] & 0xff000000u) == Pm4::USERDATA_TAG_RESET_QUEUE) {
+						if ((payload[1] & Pm4::ResetQueueOp::ShState) != 0) {
+							registers.value.fill(0);
+							registers.known.set();
+						}
+						registers.ForgetContext();
+					}
+					break;
+				case Pm4::IT_SET_BASE:
+					if (values >= 3u && ((header >> 1u) & 3u) == 1u) {
+						registers.dispatch_base =
+						    (payload[1] & ~7u) | (uint64_t {payload[2] & 0xffffu} << 32u);
+					}
+					break;
+				case Pm4::IT_INDIRECT_BUFFER: {
+					const auto* target = payload;
+					bool        chain  = length != 4u;
+					if (length == 14u) {
+						// As CpOpBranch: the taken side runs in place of the rest.
+						uint64_t   value = 0;
+						const auto compare = (payload[1] & ~7u) | (uint64_t {payload[2]} << 32u);
+						if (!m_memory.read(compare, &value, sizeof(value))) return false;
+						const auto mask      = payload[3] | (uint64_t {payload[4]} << 32u);
+						const auto reference = payload[5] | (uint64_t {payload[6]} << 32u);
+						const bool taken =
+						    TestWaitRegMemValue(value, reference, mask, (payload[0] >> 8u) & 7u);
+						if (!taken && ((payload[0] & 3u) != 2u || (payload[12] & 0xfffffu) == 0)) break;
+						target += taken ? 7u : 10u;
+					} else if (length != 4u) {
+						return false;
+					} else {
+						chain = (payload[2] & (1u << 20u)) != 0;
+					}
+					const auto next = Address(target[0], target[1]);
+					const auto size = target[2] & 0xfffffu;
+					if (size == 0) break;
+					if (!chain) {
+						if (!ReadBuffer(list, registers, next, size, depth + 1u, stop)) return false;
+						break;
+					}
+					address = next;
+					count   = size;
+					chained = true;
+					break;
+				}
+				default:
+					if (!IsDraw(opcode) && !IsDispatch(opcode)) break;
+					// The results' key needs the packet's place in guest memory.
+					const auto* guest = reinterpret_cast<const uint32_t*>(address) + offset;
+					const auto  seen  = list.seen.load(std::memory_order_relaxed) + 1u;
+					if (seen <= list.current.load(std::memory_order_relaxed) + Lead) {
+						Count(Passed);
+					} else if (IsDraw(opcode)) {
+						ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_ES,
+						          Pm4::SPI_SHADER_PGM_RSRC2_GS, Pm4::SPI_SHADER_USER_DATA_GS_0, {});
+						// Bits of DB_SHADER_CONTROL that run it without a color target: depth, kill,
+						// mask, dual export, execute on no-op.
+						constexpr uint32_t effects = 0x1u | 0x40u | 0x100u | 0x200u | 0x400u;
+						if ((registers.target_mask & registers.shader_mask) != 0 ||
+						    (registers.depth_control & effects) != 0) {
+							ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_PS,
+							          Pm4::SPI_SHADER_PGM_RSRC2_PS, Pm4::SPI_SHADER_USER_DATA_PS_0, {});
+						}
+					} else {
+						std::array<uint32_t, 3> groups {};
+						SrtRuntime              dispatch {.workgroup_counts = groups};
+						if (opcode == Pm4::IT_DISPATCH_DIRECT && values >= 4u) {
+							const bool threads =
+							    (payload[3] & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+							for (uint32_t axis = 0; axis < 3u; ++axis) {
+								const auto size = threads
+								    ? std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u) : 1u;
+								groups[axis] = payload[axis] / size + (payload[axis] % size != 0u ? 1u : 0u);
+							}
+						} else if (opcode == Pm4::IT_DISPATCH_INDIRECT) {
+							dispatch.indirect_args_address = length == 4u
+							    ? payload[0] | (uint64_t {payload[1]} << 32u)
+							    : registers.dispatch_base + payload[0];
+						}
+						ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
+						          Pm4::COMPUTE_USER_DATA_0, dispatch);
+					}
+					list.seen.store(seen, std::memory_order_relaxed);
+					break;
+			}
+			offset += length;
+		}
+		if (!chained) {
+			return true;
+		}
+	}
+}
+
+uint32_t TableReadAhead::Claim(uint64_t key) {
+	for (uint32_t probe = 0; probe < ResultProbes; ++probe) {
+		const auto  slot  = static_cast<uint32_t>((key + probe) % ResultSlots);
+		const auto& list  = m_results[slot].list;
+		auto        owned = m_keys[slot].load(std::memory_order_relaxed);
+		// Untaken results of a finished list are free as well.
+		if (owned != Busy &&
+		    (owned == 0 || list == nullptr || list->done.load(std::memory_order_acquire)) &&
+		    m_keys[slot].compare_exchange_strong(owned, Busy, std::memory_order_acquire)) {
+			return slot;
+		}
+	}
+	return ResultSlots;
+}
+
+void TableReadAhead::ReadStage(List& list, const Registers& registers, const uint32_t* packet,
+                               uint32_t address_register, uint32_t rsrc2_register,
+                               uint32_t user_data_register, const SrtRuntime& dispatch) {
+	if (!registers.Knows(address_register, 2) || !registers.Knows(rsrc2_register, 1)) {
+		Count(NoRegisters);
+		return;
+	}
+	const auto base = (uint64_t {registers.value[address_register]} << 8u) |
+	                  (uint64_t {registers.value[address_register + 1u] & 0xffu} << 40u);
+	if (base == 0) {
+		return;
+	}
+	auto*       shader = FindShader(base, false);
+	const auto* plan   = shader != nullptr ? shader->plan.load(std::memory_order_acquire) : nullptr;
+	if (plan == nullptr) {
+		Count(NoProgram);
+		return;
+	}
+	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++m_tick % RetryInterval != 0) {
+		Count(Skipped);
+		return;
+	}
+	const auto rsrc2 = registers.value[rsrc2_register];
+	auto       own   = (rsrc2 >> 1u) & 0x1fu;
+	if (plan->stage != ShaderType::Compute) {
+		own |= ((rsrc2 >> 27u) & 1u) << 5u;
+	}
+	// Merged stages have s0:s7 in front of the user data registers.
+	const auto count  = shader->user_data_count.load(std::memory_order_relaxed);
+	const auto prefix = count - own;
+	if ((prefix != 0u && prefix != 8u) || count > std::size(Result {}.user_data) ||
+	    !registers.Knows(user_data_register, own)) {
+		Count(NoRegisters);
+		return;
+	}
+	const auto key  = ResultKey(packet, plan->stage, list.serial);
+	const auto slot = Claim(key);
+	if (slot == ResultSlots) {
+		Count(NoRoom);
+		return;
+	}
+	auto* const result      = &m_results[slot];
+	result->list            = list.shared_from_this();
+	result->plan            = plan;
+	result->shader          = shader;
+	result->shader_base     = base;
+	result->user_data_count = count;
+	result->user_data.fill(0);
+	if (prefix != 0u && shader->back_half.load(std::memory_order_relaxed)) {
+		result->user_data[0] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_LO_GS];
+		result->user_data[1] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_HI_GS];
+	}
+	std::copy_n(registers.value.begin() + user_data_register, own, result->user_data.begin() + prefix);
+	result->workgroup_counts = {};
+	std::ranges::copy(dispatch.workgroup_counts, result->workgroup_counts.begin());
+	result->indirect_args_address = dispatch.indirect_args_address;
+
+	const bool good = Materialize(*result, dispatch);
+	if (!good) {
+		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
+		shader->misses.fetch_add(1, std::memory_order_relaxed);
+	}
+	Count(good ? Read : GaveUp);
+	m_keys[slot].store(good ? key : 0u, std::memory_order_release);
+}
+
+bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
+	// The GPU thread owns the resident heaps.
+	struct NoHeap final: IR::ImageHeapSource {
+		bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override { throw GiveUp {}; }
+	} heap;
+	result.words.clear();
+	result.ranges.clear();
+	m_log->result = &result;
+	m_log->failed = m_log->check_failed = false;
+	m_log->missing.clear();
+	auto&       scratch = m_log->scratch;
+	const auto& plan    = *result.plan;
+	const SrtRuntime runtime {
+	    .user_data                  = std::span(result.user_data).first(result.user_data_count),
+	    .shader_base                = result.shader_base,
+	    .read_specialization_memory = Log::ReadTable,
+	    .workgroup_counts           = dispatch.workgroup_counts,
+	    .indirect_args_address      = dispatch.indirect_args_address,
+	    .image_heap                 = &heap,
+	    .page_watchers              = IR::SrtServeAll,
+	    .serve_load                 = Log::Serve,
+	};
+	try {
+		scratch.srt_scratch.assign(plan.srt_scratch.size(), 0u);
+		scratch.selector_keys.resize(std::max(scratch.selector_keys.size(), plan.selector_keys.size()));
+		const bool good = IR::MaterializeResources(plan, runtime, result.resources, result.specialization);
+		Count(FailedChecks, m_log->check_failed ? 1u : 0u);
+		return good && !m_log->failed;
+	} catch (const Common::CheckFailed&) {
+		Count(FailedChecks);
+	} catch (const GiveUp&) {
+	} catch (const std::exception&) {
+	}
+	return false;
+}
+
+} // namespace Libs::Graphics

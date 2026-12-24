@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -218,6 +219,9 @@ public:
 	                                      ShaderComputeInputInfo&      input_info,
 	                                      std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
 
+	// Null unless KYTY_READ_AHEAD is set.
+	[[nodiscard]] TableReadAhead* GetReadAhead() const { return m_read_ahead.get(); }
+
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
@@ -239,8 +243,10 @@ private:
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
+		// materialized: resources and specialization are current already.
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		                         ShaderRecompiler::IR::PushData::Window  push_data,
+		                         bool                                    materialized = false);
 		// Makes a new variant's module serve later variants too.
 		void GeneralizeSpecialization();
 	};
@@ -325,6 +331,8 @@ private:
 	std::unordered_set<uint64_t> m_listed;
 	// Optional worker pool for KYTY_ASYNC_SHADERS=1 (null when disabled).
 	std::unique_ptr<ShaderCompilePool> m_compile_pool;
+	// Reads the plans of m_program_cache, so it goes first.
+	std::unique_ptr<TableReadAhead> m_read_ahead;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,

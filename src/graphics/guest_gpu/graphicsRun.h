@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -83,6 +84,7 @@ private:
 		Pm4Execution              execution;
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
+		std::shared_ptr<TableReadAhead::List> read_ahead; // Null when nothing reads it ahead.
 	};
 
 	struct ReadbackRequest {

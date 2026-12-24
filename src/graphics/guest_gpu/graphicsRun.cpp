@@ -70,6 +70,10 @@ void GuestGpu::Shutdown() {
 		m_thread.join();
 	}
 	StopParallelWorkers();
+	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead()) {
+		ahead->Stop();
+		if (ahead->Checks()) ahead->DumpDiagStats(stderr, 1.0);
+	}
 	if (m_parallel_cp) {
 		const auto stats = GetParallelStats();
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -604,6 +608,10 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 }
 
 void GuestGpu::Enqueue(Submission submission) {
+	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead();
+	    ahead != nullptr && !m_parallel_cp && submission.type == SubmissionType::Commands) {
+		submission.read_ahead = ahead->Submit(submission.queue_id, submission.commands);
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	m_queues[submission.queue_id].push_back(std::move(submission));
@@ -824,8 +832,14 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
+			if (submission.read_ahead != nullptr) {
+				m_renderer.GetPipelineCache().GetReadAhead()->Begin(submission.read_ahead.get());
+			}
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
+			if (submission.read_ahead != nullptr) {
+				m_renderer.GetPipelineCache().GetReadAhead()->End(complete);
+			}
 			if (submission.execution.MadeProgress()) {
 				if (m_renderer.GetCommandScheduler().CoalesceSubmitEnabled() && complete &&
 				    !cp.NeedsFlush()) {
@@ -915,6 +929,7 @@ void CommandProcessor::SuspendPm4() {
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
+	auto*      read_ahead = m_renderer.GetPipelineCache().GetReadAhead();
 	while (!execution.m_buffer_stack.empty()) {
 		if (m_renderer.GetBufferCache().StampGpuWrites()) {
 			GetScheduler().SubmitRecorded();
@@ -979,6 +994,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
 		PerfDiag::g_cp_opcode = opcode;
+		if (read_ahead != nullptr) {
+			read_ahead->NextPacket(packet, opcode);
+		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
@@ -994,6 +1012,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			suspended.waiting--;
 		}
 		if (!execution.m_next_buffer.empty()) {
+			if (read_ahead != nullptr && read_ahead->Checks()) {
+				const auto address = reinterpret_cast<uint64_t>(execution.m_next_buffer.data());
+				const auto size    = execution.m_next_buffer.size_bytes();
+				auto&      cache   = m_renderer.GetBufferCache();
+				const bool guest   = GuestRange {address, size}.Valid();
+				read_ahead->NextBuffer(guest && cache.IsRegionGpuModified(address, size),
+				                       guest && cache.HasGpuDirtyBytes(address, size));
+			}
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
 				cursor = {execution.m_next_buffer};
