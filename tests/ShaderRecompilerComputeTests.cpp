@@ -2810,8 +2810,8 @@ public:
     scheduler.Begin(registers, user_config, shaders);
 
     constexpr uint32_t Words = 65536 / sizeof(uint32_t); // The most vkCmdUpdateBuffer takes.
-    Buffer target(m_runtime_context, scheduler, MemoryUsage::Download, 0,
-                  vk::BufferUsageFlagBits::eTransferDst, Words * sizeof(uint32_t));
+    Libs::Graphics::Buffer target(m_runtime_context, scheduler, MemoryUsage::Download, 0,
+                                  vk::BufferUsageFlagBits::eTransferDst, Words * sizeof(uint32_t));
     const auto barrier = [&] {
       const vk::MemoryBarrier written{
           .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
@@ -2889,9 +2889,9 @@ public:
 
     // An object released right after its last use, with other work behind it.
     for (uint32_t i = 0; i < 64; i++) {
-      auto temporary = std::make_unique<Buffer>(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
-                                                vk::BufferUsageFlagBits::eTransferSrc,
-                                                target.Size());
+      auto temporary = std::make_unique<Libs::Graphics::Buffer>(
+          m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+          vk::BufferUsageFlagBits::eTransferSrc, target.Size());
       std::ranges::fill(std::span(reinterpret_cast<uint32_t *>(temporary->Mapped().data()), Words),
                         i);
       temporary->Flush(0, temporary->Size());
@@ -2906,8 +2906,8 @@ public:
 
     // A command without a hook of its own drains the ring and keeps its place: the update before it
     // would cover its copy.
-    Buffer word(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
-                vk::BufferUsageFlagBits::eTransferSrc, sizeof(uint32_t));
+    Libs::Graphics::Buffer word(m_runtime_context, scheduler, MemoryUsage::Upload, 0,
+                                vk::BufferUsageFlagBits::eTransferSrc, sizeof(uint32_t));
     *reinterpret_cast<uint32_t *>(word.Mapped().data()) = 9;
     word.Flush(0, word.Size());
     update(7);
@@ -26990,6 +26990,7 @@ private:
 
   void Destroy() {
     if (m_device != nullptr) {
+      CommandRecorder::SyncQueue();
       RequireVulkanSuccess(m_device.waitIdle(), "vkDeviceWaitIdle");
       DestroyBuffer(&m_fault_buffer);
       DestroyBuffer(&m_bda_pagetable_buffer);

@@ -93,11 +93,6 @@ template <typename T>
 	return HeaderBytes + array_bytes + ClosureMax <= MaxPacket;
 }
 
-[[nodiscard]] const void* ThreadToken() noexcept {
-	static thread_local char token;
-	return &token;
-}
-
 // Set while the calling thread only destroys what a finished tick released (FinishedWork).
 thread_local bool t_finished_work = false;
 
@@ -170,24 +165,18 @@ public:
 
 	// ---- Any thread.
 
-	// Pool and destroy calls. The recording thread publishes what it appended and waits for all of it.
-	// Another thread waits only for what is published, since it cannot publish for the recording
-	// thread; an object it destroys (the renderer does that once the tick of the last use completed)
-	// is not named by the commands that are still being appended.
+	// Pool and destroy calls wait for what is published. Only the recording thread may publish, and
+	// what it has not yet belongs to the open buffer: Vulkan forbids destroying what that names, and
+	// the worker does not use its pool before it sees the commands.
 	void DrainForObjects(Reason reason) {
 		if (reason == Reason::Destroy && t_finished_work) {
 			return;
-		}
-		if (m_owner.load(std::memory_order_relaxed) == ThreadToken()) {
-			PublishPending();
 		}
 		WaitForRead(m_write.load(std::memory_order_acquire), reason);
 	}
 
 	// Waits until the worker made every submission appended so far.
 	void SyncSubmits() { WaitForRead(m_submitted.load(std::memory_order_acquire), Reason::Queue); }
-
-	void SetOwner() noexcept { m_owner.store(ThreadToken(), std::memory_order_relaxed); }
 
 	void ClearFallbacks() { m_fallbacks.clear(); }
 	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) {
@@ -367,7 +356,6 @@ private:
 	uint64_t                 m_commands    = 0; // Since the last Print, as the two below.
 	uint64_t                 m_bytes       = 0;
 	uint64_t                 m_max_ring    = 0; // The most the worker was behind, where it was looked at.
-	std::atomic<const void*> m_owner {nullptr}; // The thread that last called Route.
 	uint8_t                  m_pad0[64] {};
 
 	// 2. what the recording side changes once a batch and the worker polls while it waits,
@@ -1294,7 +1282,6 @@ void Route(vk::CommandBuffer buffer) {
 		// Another renderer's open buffer: its next commands go straight to the driver.
 		g_recorder->Drain(Reason::Direct);
 	}
-	g_recorder->SetOwner();
 	g_routed.store(static_cast<VkCommandBuffer>(buffer), std::memory_order_release);
 }
 
