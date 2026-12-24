@@ -2888,6 +2888,12 @@ void TextureCache::RunGarbageCollector() {
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
+		m_card_full         = m_graphics.IsCardFull();
+	}
+	if (const auto now = std::chrono::steady_clock::now(); now - m_3s_start >= std::chrono::seconds(3)) {
+		m_frames_of_3s = std::clamp<uint64_t>(tick - m_3s_tick, 20, 80);
+		m_3s_tick      = tick;
+		m_3s_start     = now;
 	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
@@ -2905,10 +2911,14 @@ void TextureCache::RunGarbageCollector() {
 			deletions = 20;
 		}
 		age = std::min(age, tick);
+		// 80 frames are 10 s at 8 FPS, so a full card held the textures of two scenes. Those the
+		// guest still has in memory go after 3 s there; everything else keeps its age.
+		const uint64_t texture_age = m_card_full ? std::min(age, m_frames_of_3s) : age;
 		std::vector<ImageId> candidates;
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 		// first.
-		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+		m_lru_cache.ForEachItemBelow(tick - texture_age,
+		                             [&](ImageId id) { candidates.push_back(id); });
 		for (const auto id: candidates) {
 			if (deletions == 0) {
 				break;
@@ -2920,6 +2930,10 @@ void TextureCache::RunGarbageCollector() {
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
 				// Resident heaps sample it without touching it.
 				TouchImage(*owner);
+				continue;
+			}
+			if (tick - m_lru_cache.LastTick(owner->lru_id) < age &&
+			    (!owner->info.IsBlock() || owner->SafeToDownload())) {
 				continue;
 			}
 			// An edge write means the guest reused the memory: free the image without download.

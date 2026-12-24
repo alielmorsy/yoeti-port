@@ -470,6 +470,12 @@ struct TextureCacheTestAccess {
     }
   }
 
+  static void SetCardFull(TextureCache &cache, bool full, uint64_t frames_of_3s) {
+    cache.m_card_full = full;
+    cache.m_frames_of_3s = frames_of_3s;
+    cache.m_3s_start = std::chrono::steady_clock::now();
+  }
+
   static bool Contains(const TextureCache &cache, ImageId id) {
     const auto owner = cache.m_slot_images.try_get(id);
     return owner != nullptr && owner->registered;
@@ -14538,6 +14544,43 @@ public:
     scheduler.Finish();
   }
 
+  // On a full card, block textures no frame used for 3 s go before the 80 frames others get.
+  void CheckFullCardTextures(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "FullCardTextures";
+    auto &cache = context.GetTextureCache();
+    std::memset(memory, 0, 0x8000);
+    const auto create = [&](uint64_t offset, vk::Format format, Prospero::BufferFormat guest,
+                            uint32_t bytes) {
+      auto desc = MakeLinearDesc(base + offset, 0x1000, format, guest,
+                                 Prospero::ImageType::kColor2D, {16, 16, 1}, 1, bytes, 1);
+      desc.info.UpdateSize();
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindTexture(id, desc);
+      return id;
+    };
+    const auto block = create(0, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    const auto table = create(0x1000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    const auto other = create(0x2000, vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm, 4);
+    cache.GetImage(table).heap_refs++;
+    const auto collect = [&](bool full, uint64_t age) {
+      TextureCacheTestAccess::ConfigureGarbageCollection(cache, {}, 1000, 0);
+      TextureCacheTestAccess::SkipFrames(cache, age);
+      TextureCacheTestAccess::SetCardFull(cache, full, 20);
+      cache.RunGarbageCollector();
+      return std::array{TextureCacheTestAccess::Contains(cache, block),
+                        TextureCacheTestAccess::Contains(cache, table),
+                        TextureCacheTestAccess::Contains(cache, other)};
+    };
+    Require(name, "room on the card", collect(false, 30) == std::array{true, true, true},
+            "a texture left after 30 frames without need");
+    Require(name, "full card, in use", collect(true, 10) == std::array{true, true, true},
+            "a texture left after 10 frames");
+    Require(name, "full card", collect(true, 30) == std::array{false, true, true},
+            "the idle block texture stayed, or a table's texture or another image left");
+    cache.GetImage(table).heap_refs--;
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   // The finest level of a large compressed texture gets no memory, and samples read the next one.
   // Whatever needs single texels gets a texture with every level.
   void CheckSkippedTextureLevels() {
@@ -14718,6 +14761,7 @@ public:
     CheckLinearDepthCopyReadback(context, memory + 0x380000, base + 0x380000);
     CheckFlipsInRenderPass(context, memory + 0x380000, base + 0x380000);
     CheckStencilPlaneMoves(context, memory + 0x200000, base + 0x200000);
+    CheckFullCardTextures(context, memory + 0x380000, base + 0x380000);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);

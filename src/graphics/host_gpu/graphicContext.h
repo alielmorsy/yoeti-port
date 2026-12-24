@@ -127,6 +127,8 @@ struct GraphicContext {
 	// What the caches compare with their budget: GetDeviceMemoryUsage without the system-memory
 	// blocks the driver charges to the card, while system memory has room for them.
 	[[nodiscard]] uint64_t GetCacheMemoryUsage() const;
+	// Whether the process holds more of the card than Windows grants it, those blocks included.
+	[[nodiscard]] bool     IsCardFull() const;
 	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
 	[[nodiscard]] static bool     FinishedCopiesFirst();
 	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);

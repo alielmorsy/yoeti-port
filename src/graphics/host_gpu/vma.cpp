@@ -219,6 +219,24 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 	return usage - MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
 }
 
+bool GraphicContext::IsCardFull() const {
+	if (!CanReportMemoryUsage() || allocator == nullptr) {
+		return false;
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	uint64_t size = 0;
+	bool     full = false;
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
+		if ((properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && properties.size > size) {
+			size = properties.size;
+			full = budgets[heap].usage > budgets[heap].budget;
+		}
+	}
+	return full;
+}
+
 uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
 	if (allocator == nullptr) {
 		return 0;
