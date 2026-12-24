@@ -60,24 +60,30 @@ void ComputeAccess::Merge(const ComputeAccess& other) {
 	any_image |= other.any_image;
 }
 
-void CommandBuffer::FlushCompute() const {
+void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
 	m_compute_pending = false;
 	m_compute_writes  = false;
 	m_compute_access  = {};
-	PerfDiag::GetStats().compute_barriers.fetch_add(1, std::memory_order_relaxed);
+	PerfDiag::GetStats().compute_barriers[static_cast<size_t>(cause)].fetch_add(
+	    1, std::memory_order_relaxed);
 }
 
 void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes) const {
 	// The deferred barrier orders only dispatches. m_synced tells whether anything else still
 	// needs the full barrier a writer takes.
+	PerfDiag::GetStats().compute_dispatches.fetch_add(1, std::memory_order_relaxed);
 	if (m_compute_pending) {
-		if (access != nullptr && (!storage_writes || m_synced) &&
-		    !m_compute_access.Conflicts(*access)) {
+		if (access == nullptr) {
+			FlushCompute(PerfDiag::ComputeBarrier::Alone);
+		} else if (storage_writes && !m_synced) {
+			FlushCompute(PerfDiag::ComputeBarrier::Writer);
+		} else if (m_compute_access.Conflicts(*access)) {
+			FlushCompute(PerfDiag::ComputeBarrier::Access);
+		} else {
 			PerfDiag::GetStats().compute_overlaps.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		FlushCompute();
 	}
 	if (storage_writes && !m_synced) {
 		// Preserves read-before-write ordering against draws, copies and indirect arguments.
@@ -93,7 +99,7 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 	// The deferred barrier's source is the compute stage, not the argument read.
 	m_synced &= !indirect;
 	if (access == nullptr) {
-		FlushCompute();
+		FlushCompute(PerfDiag::ComputeBarrier::Alone);
 	} else {
 		m_compute_access.Merge(*access);
 	}
@@ -101,7 +107,7 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 
 void CommandBuffer::End() const {
 	EndRendering();
-	auto buffer = Handle();
+	auto buffer = Handle(PerfDiag::ComputeBarrier::Submit);
 
 	auto result = buffer.end();
 

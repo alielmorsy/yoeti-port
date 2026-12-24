@@ -289,8 +289,9 @@ void GpuTimer::EndBuffer() {
 	m_open = false;
 	m_scheduler.EndRendering();
 	auto& block = m_blocks[m_next];
-	m_scheduler.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
-	                                              m_next * m_spans * 2 + 1);
+	m_scheduler.Current()
+	    .Handle(PerfDiag::ComputeBarrier::Submit)
+	    .writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, m_next * m_spans * 2 + 1);
 	block.spans[0].between = std::exchange(s_between, 0u);
 	block.tick             = m_scheduler.CurrentTick();
 	m_next                 = (m_next + 1) % Blocks;

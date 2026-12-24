@@ -82,6 +82,20 @@ enum class ReadbackPath : uint8_t {
 
 inline constexpr size_t kPathCount = static_cast<size_t>(ReadbackPath::Count);
 
+// Why the dispatches recorded so far got a barrier.
+enum class ComputeBarrier : uint8_t {
+	Access,  // The next dispatch's descriptors conflict with theirs.
+	Writer,  // The next one writes and needs the barrier from all stages first.
+	Alone,   // One of the two never overlaps, see DescribeAccess.
+	Upload,  // Bytes the CPU wrote are copied.
+	Command, // A draw or another command follows.
+	Submit,  // The command buffer ends.
+	Count
+};
+
+inline constexpr std::array<const char*, static_cast<size_t>(ComputeBarrier::Count)>
+    kComputeBarrierNames {"access", "writer", "alone", "upload", "command", "submit"};
+
 struct Stats {
 	std::array<std::atomic<uint64_t>, kPathCount>   readback_paths {};
 	std::array<std::atomic<uint64_t>, kReasonCount> wait_count {};
@@ -111,8 +125,11 @@ struct Stats {
 	std::atomic<uint64_t>                           gpu_instance_counts {0};
 	std::atomic<uint64_t>                           hot_copies {0}; // Copied before a read.
 	std::atomic<uint64_t>                           hot_pages {0};
-	std::atomic<uint64_t>                           compute_barriers {0};
+	std::array<std::atomic<uint64_t>, kComputeBarrierNames.size()> compute_barriers {};
+	std::atomic<uint64_t>                           compute_dispatches {0};
 	std::atomic<uint64_t>                           compute_overlaps {0};
+	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
+	std::atomic<uint64_t>                           compute_image_barriers {0};
 	std::atomic<uint64_t>                           upload_frame_peak {0};
 	std::atomic<uint64_t>                           lds_peak {0};
 	std::atomic<uint64_t>                           scratch_peak {0};
@@ -564,10 +581,17 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	}
 	history.cp_reads.clear();
 	std::fprintf(out,
-	             "\n  COMPUTE: barriers=%.1f/s overlapped=%.1f/s | draw counts read by the GPU=%.1f/s "
-	             "instance counts=%.1f/s\n",
-	             s.compute_barriers.exchange(0, std::memory_order_relaxed) / seconds,
-	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / seconds,
+	             "\n  COMPUTE per frame: dispatches=%.1f overlapped=%.1f, image barriers among them=%.1f | "
+	             "barriers by cause:",
+	             s.compute_dispatches.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_image_barriers.exchange(0, std::memory_order_relaxed) / frames);
+	for (size_t i = 0; i < kComputeBarrierNames.size(); ++i) {
+		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
+		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
+	}
+	std::fprintf(out,
+	             "\n  GPU_COUNTS: draw counts read by the GPU=%.1f/s instance counts=%.1f/s\n",
 	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.gpu_instance_counts.exchange(0, std::memory_order_relaxed) / seconds);
 	std::fprintf(out, "  HOT_PAGES: %llu pages, %.1f copies/s ahead of reads\n",

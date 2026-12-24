@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -117,9 +118,10 @@ public:
 	void EndRendering() const;
 
 	// For recording any command: first orders it after the dispatches whose barrier is deferred.
-	[[nodiscard]] vk::CommandBuffer Handle() const {
+	[[nodiscard]] vk::CommandBuffer
+	Handle(PerfDiag::ComputeBarrier cause = PerfDiag::ComputeBarrier::Command) const {
 		if (m_compute_pending) {
-			FlushCompute();
+			FlushCompute(cause);
 		}
 		m_synced = false;
 		return m_buffer;
@@ -132,6 +134,7 @@ public:
 	// earlier reads that a writer needs.
 	void BeginCompute(const ComputeAccess* access, bool storage_writes) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
+	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -148,7 +151,7 @@ private:
 
 	void Begin();
 	void End() const;
-	void FlushCompute() const;
+	void FlushCompute(PerfDiag::ComputeBarrier cause) const;
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
