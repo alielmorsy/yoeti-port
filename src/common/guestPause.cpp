@@ -6,8 +6,13 @@
 #include "common/timer.h"
 
 #include <condition_variable>
+#include <ctime>
+#include <fmt/chrono.h>
 #include <fmt/format.h>
+#include <iterator>
 #include <mutex>
+#include <string>
+#include <utility>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -25,6 +30,8 @@ struct State {
 	std::mutex              mutex;
 	std::condition_variable changed;
 	CompileStall            stall;
+	std::string             notes; // The compiles of the current stall.
+	uint32_t                noted  = 0;
 	bool                    closed = false;
 };
 
@@ -79,11 +86,15 @@ void TimingThread() {
 		} else {
 			const auto held_ns  = Resume();
 			const auto total_ns = g_ns_clock.offset.load(std::memory_order_relaxed);
+			const auto notes    = std::exchange(state.notes, {});
+			const auto noted    = std::exchange(state.noted, 0u);
+			const auto wall     = std::time(nullptr);
 			lock.unlock();
-			Log::WriteToConsoleAndLog(
-			    fmt::format("Game paused {:.2f} s for shader compilation, {:.2f} s in total\n",
-			                static_cast<double>(held_ns) / 1e9,
-			                static_cast<double>(total_ns) / 1e9));
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Game paused {:.2f} s for shader compilation, {:.2f} s in total, until {:%H:%M:%S}, "
+			    "{} compiles:{}\n",
+			    static_cast<double>(held_ns) / 1e9, static_cast<double>(total_ns) / 1e9,
+			    *std::localtime(&wall), noted, notes));
 			lock.lock();
 		}
 	}
@@ -120,6 +131,10 @@ void BeginCompile() {
 		auto&           state = GetState();
 		std::lock_guard lock(state.mutex);
 		state.stall.Begin(Common::SteadyNs());
+		if (state.stall.IsNew() && !IsPaused()) {
+			state.notes.clear();
+			state.noted = 0;
+		}
 		state.changed.notify_one();
 	}
 }
@@ -130,6 +145,17 @@ void EndCompile() {
 		std::lock_guard lock(state.mutex);
 		state.stall.End(Common::SteadyNs());
 		state.changed.notify_one();
+	}
+}
+
+void NoteCompile(std::string_view work, uint32_t ms) {
+	constexpr uint32_t MaxNotes = 16;
+	if (Enabled()) {
+		auto&           state = GetState();
+		std::lock_guard lock(state.mutex);
+		if (state.noted++ < MaxNotes) {
+			fmt::format_to(std::back_inserter(state.notes), " [{} {} ms]", work, ms);
+		}
 	}
 }
 

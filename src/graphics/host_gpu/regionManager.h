@@ -46,6 +46,13 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	[[nodiscard]] bool try_lock() noexcept {
+		if (m_lock.test(std::memory_order_relaxed) || m_lock.test_and_set(std::memory_order_acquire)) {
+			return false;
+		}
+		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+		return true;
+	}
 	void unlock() noexcept {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);
@@ -90,8 +97,10 @@ public:
 		return GetBits<source>().Any(start, end);
 	}
 
-	template <DirtySource source, bool enable>
-	void ChangeState(uint64_t offset, uint64_t size) {
+	// noted(watched) runs once the state is changed and before the protection is: whether that
+	// changes for one of the pages, which with source Cpu means that the region watched it.
+	template <DirtySource source, bool enable, typename Noted = void (*)(bool)>
+	void ChangeState(uint64_t offset, uint64_t size, Noted&& noted = [](bool) {}) {
 		const auto [start, end] = GetPageRange(offset, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			if (m_gpu_dirty.Any(start, end)) {
@@ -100,11 +109,22 @@ public:
 		}
 		auto&      bits = GetBits<source>();
 		RegionBits changed = enable ? RegionBits(~bits, start, end) : RegionBits(bits, start, end);
+		if constexpr (source == DirtySource::Cpu) {
+			// A closed dirty page is watched already: it opens when enabled, and stays so if not.
+			const RegionBits closed(m_closed, start, end);
+			if constexpr (enable) {
+				changed.SetBits(closed);
+			} else {
+				changed.UnsetBits(closed);
+			}
+			m_closed.UnsetRange(start, end);
+		}
 		if constexpr (enable) {
 			bits.SetRange(start, end);
 		} else {
 			bits.UnsetRange(start, end);
 		}
+		noted(!changed.None());
 		if constexpr (source == DirtySource::Cpu) {
 			UpdateProtection<!enable, false>(changed);
 		} else {
@@ -123,7 +143,10 @@ public:
 		if constexpr (clear) {
 			bits.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) {
-				UpdateProtection<true, false>(mask);
+				RegionBits open(mask, start, end);
+				open.UnsetBits(m_closed);
+				m_closed.UnsetRange(start, end);
+				UpdateProtection<true, false>(open);
 			} else {
 				UpdateProtection<false, true>(mask);
 			}
@@ -133,10 +156,31 @@ public:
 		}
 	}
 
+	// Write-watches the CPU-dirty pages of the range ahead of their upload, which then finds them
+	// closed. They stay dirty, and a store opens them again.
+	void CloseDirty(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_cpu_dirty.Any(start, end)) {
+			return;
+		}
+		RegionBits open(m_cpu_dirty, start, end);
+		open.UnsetBits(m_closed);
+		m_closed.SetBits(open);
+		UpdateProtection<true, false>(open);
+	}
+
+	// The range was written past its protection. Its clean pages become dirty and stay closed.
+	void MarkStored(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		m_closed.SetBits(RegionBits(~m_cpu_dirty, start, end));
+		m_cpu_dirty.SetRange(start, end);
+	}
+
 	TrackingSpinLock lock;
 
 private:
-	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
+	// CPU-dirty pages are not write-watched, except those in m_closed; GPU-dirty pages are
+	// read-watched.
 	template <bool track, bool is_read>
 	void UpdateProtection(RegionBits& changed) {
 		if (!changed.None()) {
@@ -170,6 +214,7 @@ private:
 	PageManager& m_page_manager;
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
+	RegionBits   m_closed; // CPU-dirty and write-watched.
 	RegionBits   m_gpu_dirty;
 };
 

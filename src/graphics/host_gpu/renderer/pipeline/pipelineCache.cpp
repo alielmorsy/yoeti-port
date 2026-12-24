@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/profiler.h"
@@ -498,77 +499,97 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	return revision != call_source->revision;
 }
 
+// Whether the module's push data can start where the window has room for it.
+static bool FitsPushData(const ShaderModule&                    module,
+                         ShaderRecompiler::IR::PushData::Window push_data) {
+	const auto& layout = module.info.bindings;
+	return layout.push_data_start_dword ==
+	       push_data.StartFor(layout.ShaderDataDwords(), module.info.stage);
+}
+
 template <bool HasCalls>
-ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-                                                 ShaderRecompiler::IR::PushData::Window push_data,
-                                                 bool materialized) {
-	EXIT_IF(!materialized && !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                                    specialization));
-	const auto fits = [&](const ShaderModule& candidate) {
-		const auto& layout = candidate.info.bindings;
-		return layout.push_data_start_dword ==
-		       push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage);
-	};
+const ShaderModule* PipelineCache::Program::FindKnownModule(
+    ShaderRecompiler::IR::PushData::Window              push_data,
+    const ShaderRecompiler::IR::ResourceSpecialization& wanted, uint64_t hash,
+    ShaderRecompiler::IR::ResourceSnapshot& snapshot, size_t& last,
+    std::vector<uint32_t>& inputs) const {
 	const auto matches = [&](const ShaderModule& candidate) {
-		return fits(candidate) && candidate.specialization == specialization &&
+		return candidate.specialization_hash == hash && FitsPushData(candidate, push_data) &&
 		       (!HasCalls || std::ranges::equal(candidate.function_code, FunctionCode()));
 	};
-	if (last_module < modules.size() && matches(modules[last_module])) {
-		return &modules[last_module];
+	if (last < modules.size() && matches(modules[last])) [[likely]] {
+		return &modules[last];
 	}
-	const bool shares = !HasCalls && SharesModules();
-	const auto fit    = [&](ShaderModule& module) {
-		ShaderRecompiler::IR::FitSnapshot(resource_plan, module.specialization, specialization, resources);
-		return &module;
-	};
-	if (shares) {
-		serving_inputs.clear();
+	if (!HasCalls && SharesModules()) {
+		inputs.clear();
 		for (const auto& known: served) {
 			if (known.modules != modules.size() || known.push_data != push_data ||
-			    known.wanted != specialization) {
+			    known.wanted != hash) {
 				continue;
 			}
-			if (serving_inputs.empty()) {
-				ShaderRecompiler::IR::ServingInputs(resource_plan, resources, serving_inputs);
+			if (inputs.empty()) {
+				ShaderRecompiler::IR::ServingInputs(resource_plan, snapshot, inputs);
 			}
-			if (known.inputs == serving_inputs) {
-				return fit(modules[known.module]);
+			if (known.inputs == inputs) {
+				const auto& module = modules[known.module];
+				ShaderRecompiler::IR::FitSnapshot(resource_plan, module.specialization, wanted, snapshot);
+				return &module;
 			}
 		}
 	}
-	if (const auto own = std::ranges::find_if(modules, matches); own != modules.end()) {
-		last_module = static_cast<size_t>(own - modules.begin());
-		return &*own;
+	const auto own = std::ranges::find_if(modules, matches);
+	if (own == modules.end()) {
+		return nullptr;
 	}
-	if (!shares) return nullptr;
+	last = static_cast<size_t>(own - modules.begin());
+	return &*own;
+}
+
+template <bool HasCalls>
+const ShaderModule* PipelineCache::Program::FindModule(
+    const ShaderRecompiler::IR::SrtRuntime& runtime,
+    ShaderRecompiler::IR::PushData::Window push_data, std::shared_mutex& readers,
+    std::optional<uint64_t> known_hash) {
+	EXIT_IF(!known_hash && !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+	                                                    specialization));
+	const auto hash =
+	    known_hash ? *known_hash : ShaderRecompiler::IR::HashSpecialization(specialization);
+	if (const auto* known = FindKnownModule<HasCalls>(push_data, specialization, hash, resources,
+	                                                  last_module, serving_inputs)) [[likely]] {
+		return known;
+	}
+	if (HasCalls || !SharesModules()) return nullptr;
 	const auto serves = [&](const ShaderModule& candidate) {
-		return fits(candidate) &&
+		return FitsPushData(candidate, push_data) &&
 		       ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
 		                                                  specialization, &resources);
 	};
-	ShaderModule* best = nullptr;
+	auto best = modules.end();
 	if (resource_plan.stage != ShaderType::Compute) {
 		// Each module costs a pipeline per state. The oldest one that serves stays the same when
 		// modules are added, so its pipelines exist already.
-		const auto oldest = std::ranges::find_if(modules, serves);
-		best              = oldest != modules.end() ? &*oldest : nullptr;
+		best = std::ranges::find_if(modules, serves);
 	} else {
-		for (auto& candidate: modules) {
+		for (auto candidate = modules.begin(); candidate != modules.end(); ++candidate) {
 			// The smallest table binds the fewest unused descriptors; the oldest module wins a tie.
-			if ((best == nullptr ||
-			     candidate.specialization.buffers.size() < best->specialization.buffers.size()) &&
-			    serves(candidate)) {
-				best = &candidate;
+			if ((best == modules.end() ||
+			     candidate->specialization.buffers.size() < best->specialization.buffers.size()) &&
+			    serves(*candidate)) {
+				best = candidate;
 			}
 		}
 	}
-	if (best == nullptr) return nullptr;
+	if (best == modules.end()) return nullptr;
 	ShaderRecompiler::IR::ServingInputs(resource_plan, resources, serving_inputs);
-	if (served.size() < MaxServed) served.emplace_back();
-	served[next_served] = {specialization, serving_inputs, push_data, modules.size(),
-	                       static_cast<size_t>(best - modules.data())};
+	{
+		const std::scoped_lock lock {readers};
+		if (served.size() < MaxServed) served.emplace_back();
+		served[next_served] = {hash, serving_inputs, push_data, modules.size(),
+		                       static_cast<size_t>(best - modules.begin())};
+	}
 	next_served = (next_served + 1) % MaxServed;
-	return fit(*best);
+	ShaderRecompiler::IR::FitSnapshot(resource_plan, best->specialization, specialization, resources);
+	return &*best;
 }
 
 bool PipelineCache::Program::SharesModules() const {
@@ -603,6 +624,7 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 	auto&          module = compiled.module;
 	module.info           = std::move(result.program).TakeCompiledInfo();
 	module.specialization = specialization;
+	module.specialization_hash = ShaderRecompiler::IR::HashSpecialization(specialization);
 	module.function_code.assign(function_code.begin(), function_code.end());
 
 	// The same inputs give the same module id across runs.
@@ -656,9 +678,16 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 			GetShaderProgress().in_flight.fetch_sub(1, std::memory_order_relaxed);
 		}
 	}
+	Common::GuestPause::NoteCompile(
+	    fmt::format("{} {:016x} variant {} translated", ShaderRecompiler::StageName(key.stage), key.hash,
+	                program.modules.size() + 1u),
+	    compiled.compile_ms);
 	EndLiveShaderCompile(compiled.compile_ms, true);
 
-	auto& module = program.modules.emplace_back(std::move(compiled.module));
+	auto& module = [&]() -> ShaderModule& {
+		const std::scoped_lock lock {m_readers};
+		return program.modules.emplace_back(std::move(compiled.module));
+	}();
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	if (ShaderProgressEnabled()) {
 		auto& progress = GetShaderProgress();
@@ -770,7 +799,10 @@ template <typename InputInfo>
 void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& input_info,
                                ShaderRecompiler::IR::PushData::Window push_data,
                                const Program& program, const ShaderModule& module) {
-	module.listed = true;
+	{
+		const std::scoped_lock lock {m_readers};
+		module.listed = true;
+	}
 	if (m_listed.contains(module.id)) {
 		return;
 	}
@@ -855,13 +887,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry != nullptr) [[likely]] {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
-		ShaderModule* module = nullptr;
+		const ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
+			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, m_readers);
 		} else {
+			uint64_t   hash       = 0;
 			const bool read_ahead = m_read_ahead != nullptr &&
-			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization);
+			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization,
+			                       &hash);
 			if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
 			if (!read_ahead && missing != nullptr && cached.needs_readbacks) {
 				ShaderRecompiler::IR::ProbeResources(cached.resource_plan, runtime, *missing);
@@ -869,7 +903,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
 			needed       = false;
-			module       = cached.FindModule<false>(runtime, push_data, read_ahead);
+			module       = cached.FindModule<false>(
+			    runtime, push_data, m_readers, read_ahead ? std::optional {hash} : std::nullopt);
 			cached.needs_readbacks |= needed;
 		}
 		if (module != nullptr) [[likely]] return bind(*module);
@@ -889,6 +924,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
+			const std::scoped_lock lock {m_readers};
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
@@ -910,16 +946,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto retained = !source.calls.empty()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
 		                    : nullptr;
-		entry = &*m_program_cache.emplace(m_lookup_key, Program {
+		Program added {
 		    .call_source   = std::move(retained),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
-		}).first;
+		};
+		{
+			const std::scoped_lock lock {m_readers};
+			entry = &*m_program_cache.emplace(m_lookup_key, std::move(added)).first;
+		}
 		auto& program = entry->second;
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
+		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, m_readers)) {
 			return bind(*module);
 		}
 	}
@@ -949,7 +989,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		m_read_ahead = std::make_unique<TableReadAhead>(
 		    TableReadAhead::Memory {.read    = LibKernel::Memory::TryReadBacking,
 		                            .compare = LibKernel::Memory::CompareTableWords},
-		    mode == 2);
+		    mode == 2, &m_readers);
 		PipelineCacheLog("KYTY_READ_AHEAD: mode {}", mode);
 	}
 	if (AsyncShadersEnabled()) {
@@ -1291,12 +1331,125 @@ void PipelineCache::LastPixel::Remember(uint64_t version, const HW::Context& con
 	}
 }
 
-void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
-	const auto& context           = command.GetRegisters();
-	const auto& user_config       = command.GetUserConfig();
+std::unique_ptr<PipelineCache::Finder> PipelineCache::NewFinder() const {
+	return std::make_unique<Finder>();
+}
+
+void PipelineCache::AddCounts(Finder& finder) {
+	if (m_read_ahead != nullptr) {
+		m_read_ahead->AddCounts(finder.taker);
+	}
+}
+
+void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+                                        DrawTables* tables) {
+	const DrawRegisters registers {command.GetRegisters(), command.GetUserConfig(),
+	                               command.GetShaders()};
+	(void)PrepareGraphicsStages<true>(
+	    registers, state, m_last_pixel,
+	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known) {
+		    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input_info)>, ShaderPixelInputInfo>) {
+			    if (tables != nullptr && tables->pixel.module != nullptr &&
+			        FinishStage(*tables, tables->pixel)) {
+				    const auto* module = tables->pixel.module;
+				    input_info.stage   = {.module = module, .resources = &tables->pixel.resources};
+				    module->info.bindings.AdvancePushData(push_data, module->info.stage);
+				    return module;
+			    }
+		    }
+		    return GetProgram(params, input_info, push_data, nullptr, known);
+	    });
+}
+
+bool PipelineCache::FindGraphicsPrograms(const DrawRegisters&         registers,
+                                         const TableReadAhead::Place& place, Finder& finder,
+                                         DrawTables& tables, DrawRenderState& state) {
+	tables.vertex.module = tables.pixel.module = nullptr;
+	if (m_read_ahead == nullptr) {
+		return false;
+	}
+	tables.shader_map    = ShaderMapVersion();
+	state.mrt_mask       = 0;
+	state.vertex_info[0] = {};
+	state.ps_input_info  = {};
+	return PrepareGraphicsStages<false>(
+	    registers, state, finder.last_pixel,
+	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known) {
+		    auto& stage = std::is_same_v<std::remove_cvref_t<decltype(input_info)>, ShaderPixelInputInfo>
+		                      ? tables.pixel
+		                      : tables.vertex;
+		    stage.module = FindProgram(params, input_info, push_data, known, place, finder, stage);
+		    return stage.module;
+	    });
+}
+
+bool PipelineCache::FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const {
+	if (tables.shader_map != ShaderMapVersion() || !m_read_ahead->Holds(stage.read)) [[unlikely]] {
+		return false;
+	}
+	ReadHostSrtWords(stage.module->info, stage.resources);
+	return true;
+}
+
+bool PipelineCache::FinishGraphicsPrograms(DrawTables& tables, const DrawRenderState& state) const {
+	return (!state.ps_active || FinishStage(tables, tables.pixel)) &&
+	       FinishStage(tables, tables.vertex);
+}
+
+template <typename InputInfo>
+const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, InputInfo& input_info,
+                                               ShaderRecompiler::IR::PushData::Window& push_data,
+                                               ProgramEntry**               known,
+                                               const TableReadAhead::Place& place, Finder& finder,
+                                               DrawTables::Stage& tables) {
+	auto* entry = known != nullptr ? *known : nullptr;
+	if (entry == nullptr) {
+		finder.key.stage           = StageOptions(input_info).stage;
+		finder.key.hash            = params.hash;
+		finder.key.user_data_count = params.user_data_count;
+		BuildStageStaticKey(input_info, finder.key.static_state);
+		const auto found = m_program_cache.find(finder.key);
+		if (found == m_program_cache.end()) [[unlikely]] {
+			return nullptr;
+		}
+		entry = &*found;
+	}
+	const Program& program = entry->second;
+	if (program.skip_dispatch || program.call_source != nullptr) [[unlikely]] {
+		return nullptr;
+	}
+	const ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data   = std::span(params.user_data).first(params.user_data_count),
+	    .shader_base = params.Base(),
+	};
+	uint64_t hash = 0;
+	if (!m_read_ahead->TakeAhead(place, finder.taker, program.resource_plan, runtime,
+	                             tables.resources, tables.specialization, tables.read, &hash)) {
+		return nullptr;
+	}
+	auto& last = finder.last[(reinterpret_cast<uintptr_t>(&program) >> 6u) % finder.last.size()];
+	if (last.program != &program) {
+		last = {&program};
+	}
+	const auto* module = program.FindKnownModule<false>(
+	    push_data, tables.specialization, hash, tables.resources, last.module, finder.serving_inputs);
+	if (module == nullptr || (m_list != nullptr && !module->listed)) [[unlikely]] {
+		return nullptr;
+	}
+	if (known != nullptr) *known = entry;
+	input_info.stage = {.module = module, .resources = &tables.resources};
+	module->info.bindings.AdvancePushData(push_data, module->info.stage);
+	return module;
+}
+
+template <bool GpuThread, typename GetStageProgram>
+bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRenderState& state,
+                                          LastPixel& last_pixel, GetStageProgram&& program) {
+	const auto& context           = registers.context;
+	const auto& user_config       = registers.user_config;
 	const auto& sh                = context.GetShaderRegisters();
-	const auto& vertex_regs       = command.GetShaders().GetVs();
-	const auto& pixel_regs        = command.GetShaders().GetPs();
+	const auto& vertex_regs       = registers.shaders.GetVs();
+	const auto& pixel_regs        = registers.shaders.GetPs();
 	auto&       vertex_info       = state.vertex_info;
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
@@ -1320,6 +1473,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	     db.shader_execute_on_noop || sh.AlphaToMask());
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	if (!GpuThread && tess_active) {
+		return false; // The layouts may grow, and there are more stages than tables.
+	}
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
@@ -1329,7 +1485,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				Log::WriteToConsoleAndLog(
 				    "Warning: dropping tessellation draws with a geometry shader.\n");
 			}
-			return;
+			return false;
 		}
 		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
 		// Reflection decodes both programs; the key also covers the VGT fields in tess.
@@ -1376,7 +1532,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				    "Warning: dropping mesh draws the host does not support (shader 0x{:016x}).\n",
 				    vertex_params[0].hash));
 			}
-			return;
+			return false;
 		}
 		// Without room for the task payload, the CPU reads the records.
 		if (state.indirect_draw && HostFitsMeshTask(m_graphics, mesh)) {
@@ -1384,7 +1540,6 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	}
-	auto& last_pixel = m_last_pixel;
 	if (pixel_active) {
 		auto parameter_mode = ShaderPixelParameterMode::FirstVertex;
 		if (!mesh_active && !tess_active && Prospero::IsRectList(user_config.GetPrimType())) {
@@ -1399,7 +1554,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			std::copy_n(pixel_regs.ps_user_sgpr.value, last_pixel.params.user_data_count,
 			            last_pixel.params.user_data.begin());
 		} else {
-			last_pixel.info    = {};
+			last_pixel.shader_map = 0; // Matches nothing if a check fails below.
+			last_pixel.info       = {};
 			last_pixel.params  = PreparePixelStage(m_graphics, context, pixel_regs, color_output_mask,
 			                                       parameter_mode, last_pixel.info);
 			last_pixel.program = nullptr;
@@ -1433,9 +1589,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(last_pixel.params, pixel_info, push_data, nullptr,
-		                                       &last_pixel.program);
-		for (const auto& output: pixel_module.info.info.outputs) {
+		const auto* pixel_module =
+		    program(last_pixel.params, pixel_info, push_data, &last_pixel.program);
+		if (!GpuThread && pixel_module == nullptr) {
+			return false;
+		}
+		for (const auto& output: pixel_module->info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
 				state.mrt_mask |= 1u << output.location;
@@ -1444,8 +1603,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (program(vertex_params[i], vertex_info[i], push_data, nullptr) == nullptr) [[unlikely]] {
+			if (!GpuThread) return false;
+		}
 	}
+	return true;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
@@ -1703,6 +1865,14 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		    std::chrono::steady_clock::now() - start);
 		if (track_live) {
+			std::string stages_built;
+			for (const auto& stage: copies) {
+				if (stage) {
+					stages_built += fmt::format("{} {:016x} ", ShaderRecompiler::StageName(stage->info.stage),
+					                            stage->info.shader_hash);
+				}
+			}
+			Common::GuestPause::NoteCompile(stages_built + "driver", static_cast<uint32_t>(ms.count()));
 			EndLiveShaderCompile(static_cast<uint32_t>(ms.count()), true);
 		}
 		return ms;

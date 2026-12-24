@@ -5,7 +5,9 @@
 #include "graphics/host_gpu/rangeSet.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -67,6 +69,93 @@ private:
 	std::mutex        m_mutex;
 	RangeSet          m_ranges;
 	std::atomic<bool> m_pending {false};
+};
+
+// The latest submission that writes a block of guest memory, for host threads, which cannot read
+// the GPU thread's write log. Blocks that share an entry share the later tick, and a write shows up
+// only at the next packet, so the answer may only decide how a store is made, not what it stores.
+class GpuWriteTicks final {
+public:
+	// Between packets, with ascending ticks.
+	void Note(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
+		const auto first = vaddr / BlockSize;
+		const auto last  = std::min((vaddr + size - 1) / BlockSize, first + Blocks - 1);
+		for (auto block = first; block <= last; ++block) {
+			m_ticks[block % Blocks].store(tick, std::memory_order_relaxed);
+		}
+	}
+
+	[[nodiscard]] uint64_t Latest(uint64_t vaddr) const noexcept {
+		return m_ticks[vaddr / BlockSize % Blocks].load(std::memory_order_relaxed);
+	}
+
+private:
+	static constexpr uint64_t BlockSize = 64 * 1024;
+	static constexpr uint64_t Blocks    = 4096;
+
+	std::array<std::atomic<uint64_t>, Blocks> m_ticks {};
+};
+
+// Whether a store beside GPU-written bytes is made in place. Each one faults, so many of them cost
+// as much as a readback, which opens the page and its neighbours. An instruction that ran into the
+// limit, as a copy loop does, takes the readback at once for a while. A readback of bytes the GPU
+// still writes waits for the GPU though, so up to the same number of stores goes on in place then.
+class StoreLimit final {
+public:
+	using Clock = std::chrono::steady_clock;
+	static constexpr std::chrono::milliseconds Window {16};
+	static constexpr std::chrono::seconds      Rest {2};
+
+	enum class Way : uint8_t {
+		InPlace,
+		KeptInPlace,  // Over the limit, but the GPU still writes there.
+		ReadFinished, // Over the limit, and the readback need not wait for the GPU.
+		Wait          // Over both limits.
+	};
+	struct Thread {
+		Clock::time_point start;
+		uint32_t          stores = 0;
+		uint32_t          kept   = 0;
+	};
+
+	explicit StoreLimit(uint32_t max_stores = 512) noexcept: m_max_stores(max_stores) {}
+
+	// `finished` tells whether the GPU is done with its writes around the store.
+	template <typename Finished>
+	[[nodiscard]] Way Choose(Thread& thread, uint64_t pc, Clock::time_point now,
+	                         Finished&& finished) {
+		// The site table is only a hint, so its races do no harm.
+		auto& site = m_sites[(pc ^ (pc >> 8u)) % m_sites.size()];
+		if (now - thread.start > Window) {
+			thread = {.start = now};
+		}
+		const bool resting = site.pc.load(std::memory_order_relaxed) == pc &&
+		                     now < site.until.load(std::memory_order_relaxed);
+		if (!resting && thread.stores < m_max_stores) {
+			thread.stores++;
+			return Way::InPlace;
+		}
+		const bool done = finished();
+		if (!done && thread.kept < m_max_stores) {
+			thread.kept++;
+			return Way::KeptInPlace;
+		}
+		if (!resting) {
+			site.pc.store(pc, std::memory_order_relaxed);
+			site.until.store(now + Rest, std::memory_order_relaxed);
+		}
+		thread.stores = 0;
+		return done ? Way::ReadFinished : Way::Wait;
+	}
+
+private:
+	struct Site {
+		std::atomic<uint64_t>          pc {0};
+		std::atomic<Clock::time_point> until {};
+	};
+
+	std::array<Site, 256> m_sites;
+	const uint32_t        m_max_stores;
 };
 
 } // namespace Libs::Graphics

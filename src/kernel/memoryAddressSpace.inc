@@ -153,7 +153,7 @@ public:
 		    vaddr, size,
 		    [&](uint64_t offset, uint64_t start, uint64_t bytes) {
 			    EXIT_IF(!EnsureBackingCommitted(offset, bytes));
-			    std::memcpy(m_backing_base + offset, source + (start - vaddr), bytes);
+			    StoreOnce(m_backing_base + offset, source + (start - vaddr), bytes);
 		    },
 		    [](uint64_t, uint64_t) {});
 	}

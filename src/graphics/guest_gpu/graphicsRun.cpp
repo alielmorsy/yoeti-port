@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -391,6 +392,7 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 	}
 	if ((op & Pm4::ResetQueueOp::CxState) != 0) {
 		m_ctx.Reset();
+		m_context_changed = true;
 	}
 	if ((op & Pm4::ResetQueueOp::ShState) != 0) {
 		m_sh_ctx.Reset();
@@ -401,6 +403,7 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 }
 
 void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
+	m_context_changed = true;
 	switch (operation) {
 		case ContextStateOperation::Clear: m_ctx.Reset(); break;
 		case ContextStateOperation::Push:
@@ -520,6 +523,15 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	// Labels are short. For more, one fault that opens the page costs less than these stores.
+	constexpr uint32_t MaxOwnStores = 8;
+	if (dw_num <= MaxOwnStores) {
+		for (uint32_t i = 0; i < dw_num; i++) {
+			m_renderer.StoreOwn(dst, &src[i], sizeof(src[i]));
+			dst += write_one_address ? 0u : sizeof(src[i]);
+		}
+		return;
+	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -927,18 +939,40 @@ void CommandProcessor::SuspendPm4() {
 	g_current_execution->m_suspended = true;
 }
 
+void CommandProcessor::ProcessBetweenPackets() {
+	if (m_renderer.GetBufferCache().StampGpuWrites()) {
+		GetScheduler().SubmitRecorded();
+	}
+	m_renderer.GetBufferCache().CopyHotPages();
+	if (g_gpu_state != nullptr) {
+		g_gpu_state->ProcessCommands();
+	}
+	m_renderer.GetBufferCache().ApplyHostStores();
+}
+
+// Whether nothing the packet does can wait for or be seen by the draws noted before it.
+static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_NOP: return KYTY_PM4_R(packet[0]) == Pm4::R_ZERO;
+		// The long form branches on memory.
+		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u;
+		// Also flips, waits for them and resets of the queue.
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		default: return g_cp_op_keeps_draw_run[opcode];
+	}
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	auto*      read_ahead = m_renderer.GetPipelineCache().GetReadAhead();
+	const auto* draw_runs = m_renderer.GetDrawRuns();
 	while (!execution.m_buffer_stack.empty()) {
-		if (m_renderer.GetBufferCache().StampGpuWrites()) {
-			GetScheduler().SubmitRecorded();
+		// With draws noted, this waits for them: it may submit, or serve another thread's request.
+		const bool noted = draw_runs != nullptr && !draw_runs->Empty();
+		if (!noted) {
+			ProcessBetweenPackets();
 		}
-		m_renderer.GetBufferCache().CopyHotPages();
-		if (g_gpu_state != nullptr) {
-			g_gpu_state->ProcessCommands();
-		}
-		m_renderer.GetBufferCache().ApplyHostStores();
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();
@@ -990,6 +1024,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
+		if (noted && !KeepsDrawRun(packet, opcode)) {
+			RecordNotedDraws();
+			ProcessBetweenPackets();
+		}
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
@@ -999,6 +1037,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		m_context_changed |= opcode == Pm4::IT_SET_CONTEXT_REG ||
+		                     opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
@@ -1029,6 +1069,53 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			execution.m_next_buffer = {};
 		}
 	}
+	if (draw_runs != nullptr && !draw_runs->Empty()) {
+		RecordNotedDraws();
+		ProcessBetweenPackets(); // Stamps what they wrote before the list is submitted.
+	}
+}
+
+bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args) {
+	auto* runs = m_renderer.GetDrawRuns();
+	if (runs == nullptr || g_current_execution == nullptr || graphics_debug_dump_enabled())
+	    [[unlikely]] {
+		return false;
+	}
+	if (runs->Full()) [[unlikely]] {
+		RecordNotedDraws();
+	}
+	runs->Add(args, m_renderer.GetPipelineCache().GetReadAhead()->Here(), PerfDiag::g_cp_opcode,
+	          {m_ctx, m_ucfg, m_sh_ctx}, std::exchange(m_context_changed, false));
+	return true;
+}
+
+void CommandProcessor::RecordNotedDraws() {
+	auto* runs = m_renderer.GetDrawRuns();
+	if (runs == nullptr || runs->Empty()) {
+		return;
+	}
+	auto&      executor   = m_renderer.GetRenderExecutor();
+	auto&      read_ahead = *m_renderer.GetPipelineCache().GetReadAhead();
+	const auto here       = read_ahead.Here();
+	const auto opcode     = PerfDiag::g_cp_opcode;
+	do {
+		auto& draw = runs->Next();
+		// The first follows on what was done before its packet.
+		ProcessBetweenPackets();
+		read_ahead.GoTo(draw.place);
+		PerfDiag::g_cp_opcode = draw.opcode;
+		GetScheduler().BindRegisters(*draw.context, draw.user_config, draw.shaders);
+		CountDraw();
+		if (const auto* indexed = std::get_if<DrawIndexArgs>(&draw.args)) {
+			executor.DrawIndex(CurrentBuffer(), *indexed, &draw);
+		} else {
+			executor.DrawAuto(CurrentBuffer(), std::get<DrawAutoArgs>(draw.args), &draw);
+		}
+		runs->Done();
+	} while (!runs->Empty());
+	GetScheduler().BindRegisters(m_ctx, m_ucfg, m_sh_ctx);
+	read_ahead.GoTo(here);
+	PerfDiag::g_cp_opcode = opcode;
 }
 
 void CommandProcessor::SetIndexType(uint32_t index_type_and_size) {
@@ -1150,8 +1237,16 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
-	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
+	const bool count_known   = m_num_instances_addr == 0 && m_counted_draws.empty();
+	if (args.instance_count == 0 && count_known) {
+		args.instance_count = m_num_instances;
+	}
+	if (args.instance_count != 0 && NoteDraw(args)) [[likely]] {
+		return;
+	}
+	RecordNotedDraws();
+	CountDraw();
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
@@ -1386,6 +1481,13 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	if (args.instance_count == 0 && m_num_instances_addr == 0 && m_counted_draws.empty()) {
+		args.instance_count = m_num_instances;
+	}
+	if (args.instance_count != 0 && NoteDraw(args)) [[likely]] {
+		return;
+	}
+	RecordNotedDraws();
 	CountDraw();
 	if (args.instance_count == 0) {
 		// An instance count inherited from a record the GPU just wrote can stay on the GPU.
@@ -1451,7 +1553,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
-			std::memcpy(address, value, size);
+			m_renderer.StoreOwn(vaddr, value, size);
 		}
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.

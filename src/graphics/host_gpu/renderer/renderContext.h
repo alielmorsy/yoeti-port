@@ -30,6 +30,7 @@ class VideoOutDriver;
 
 namespace Libs::Graphics {
 
+class DrawRuns;
 class GuestGpu;
 
 class RenderContext {
@@ -60,6 +61,8 @@ public:
 	const PageManager&  GetPageManager() const { return m_page_manager; }
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	// Null without threads for it, or when nothing reads the tables ahead.
+	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
@@ -70,6 +73,15 @@ public:
 	// Performs such a store. False, with nothing stored, if the fault must be handled instead.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// Whether StoreOwn and CloseWrittenPages do more than a plain store and nothing.
+	// KYTY_CLOSE_PAGES=0 turns them off.
+	bool               closes_pages_ahead = ClosesPagesAhead();
+	// GPU thread: stores 4 or 8 aligned bytes of its own to guest memory, in one access. Unlike a
+	// plain store it neither faults on a page the caches closed nor opens it.
+	void               StoreOwn(uint64_t vaddr, const void* data, uint64_t size);
+	// Closes the pages the guest wrote, when it submits work. Others wait for locks held here, so
+	// not at low priority.
+	void               CloseWrittenPages();
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
@@ -81,6 +93,8 @@ public:
 	void TriggerInterrupt(int event_id, uint32_t context_id);
 
 private:
+	static bool ClosesPagesAhead();
+
 	struct InterruptEqRegistration {
 		LibKernel::EventQueue::KernelEqueue eq       = LibKernel::EventQueue::KERNEL_EQUEUE_INVALID;
 		int                                 event_id = 0;
@@ -102,6 +116,7 @@ private:
 	ImageHeap                 m_image_heap;
 	PipelineCache             m_pipeline_cache; // Warm-up needs the image heap's descriptor layout.
 	OcclusionQueries          m_occlusion_queries;
+	std::unique_ptr<DrawRuns> m_draw_runs; // While there is a GPU thread.
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	std::unique_ptr<GuestGpu> m_gpu;

@@ -835,6 +835,12 @@ bool HasPageStamp(uint64_t vaddr, uint32_t stamp) {
 	return g_gpu_resources != nullptr && g_gpu_resources->GetPageManager().Stamp(vaddr) == stamp;
 }
 
+void CloseWrittenPages() {
+	if (g_gpu_resources != nullptr) [[likely]] {
+		g_gpu_resources->CloseWrittenPages();
+	}
+}
+
 uint32_t MappingEpoch() {
 	return g_mapping_epoch.load(std::memory_order_acquire);
 }
@@ -873,26 +879,37 @@ const void* PageWatchers() {
 	return g_gpu_resources != nullptr ? GetGpuResources().GetPageManager().Watchers() : nullptr;
 }
 
-TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words) {
-	using enum TableWords;
-	const auto  size     = words.size_bytes();
+// Whether a page of the range traps reads or lies outside the tracked memory.
+static bool ReadsTrap(uint64_t vaddr, uint64_t size, bool* outside) {
 	const auto* watchers = static_cast<const std::atomic<const uint8_t*>*>(PageWatchers());
-	// As a walker does: a page that traps reads may hold GPU-written bytes, no other page does.
 	for (auto page = vaddr / Graphics::TRACKER_PAGE_SIZE;
 	     watchers != nullptr && page <= (vaddr + size - 1u) / Graphics::TRACKER_PAGE_SIZE; ++page) {
 		const auto region = page / Graphics::TRACKER_REGION_PAGES;
 		if (region >= Graphics::TRACKER_ADDRESS_SIZE / Graphics::TRACKER_REGION_SIZE) {
-			return Changed;
+			*outside = true;
+			return false;
 		}
 		const auto* pages = watchers[region].load(std::memory_order_acquire);
 		if (pages != nullptr &&
 		    pages[page % Graphics::TRACKER_REGION_PAGES * Graphics::TRACKER_PAGE_STATE_SIZE +
 		          Graphics::TRACKER_PAGE_ACCESS_OFFSET] != 0) {
-			if (NeedsGpuReadback(vaddr, size)) {
-				return GpuWritten;
-			}
-			break;
+			return true;
 		}
+	}
+	return false;
+}
+
+TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words) {
+	using enum TableWords;
+	const auto size    = words.size_bytes();
+	bool       outside = false;
+	// As a walker does: a page that traps reads may hold GPU-written bytes, no other page does.
+	if (ReadsTrap(vaddr, size, &outside) &&
+	    (!Graphics::GuestGpu::IsGpuThread() || NeedsGpuReadback(vaddr, size))) {
+		return GpuWritten;
+	}
+	if (outside) [[unlikely]] {
+		return Changed;
 	}
 	return g_guest_address_space->EqualsBacking(vaddr, words.data(), size) ? Same : Changed;
 }
@@ -930,6 +947,13 @@ bool CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written) {
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
+	if (t_reads_backing_only) [[unlikely]] {
+		bool outside = false;
+		if (ReadsTrap(vaddr, size, &outside) || !TryReadBacking(vaddr, data, size)) {
+			EXIT("guest memory cannot be read ahead\n");
+		}
+		return;
+	}
 	Graphics::PerfDiag::ScopedWaitReasonIfUnknown scope(
 	    Graphics::PerfDiag::WaitReason::ReadGuestMemory);
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||

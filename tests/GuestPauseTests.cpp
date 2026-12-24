@@ -59,6 +59,7 @@ TEST(GuestPause, OnlyALongCompilePauses) {
 	uint64_t     now = 10'000 * MS;
 	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
 	stall.Begin(now);
+	EXPECT_TRUE(stall.IsNew());
 	EXPECT_EQ(stall.NextChange(false), now + CompileStall::THRESHOLD_NS);
 	stall.End(now + 100 * MS);
 	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
@@ -74,6 +75,7 @@ TEST(GuestPause, BackToBackCompilesAreOneStall) {
 	uint64_t     now = 10'000 * MS;
 	for (int i = 0; i < 3; i++) {
 		stall.Begin(now);
+		EXPECT_EQ(stall.IsNew(), i == 0);
 		stall.End(now + 60 * MS);
 		now += 70 * MS;
 	}

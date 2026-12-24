@@ -255,6 +255,7 @@ bool BufferCache::LogGpuWrites() {
 	const auto tick = m_scheduler.CurrentTick();
 	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
 		m_hot_pages.NoteWrite(begin, end - begin, tick);
+		m_write_ticks.Note(begin, end - begin, tick);
 	});
 	if (m_write_log.empty() || m_write_log.back().tick != tick) {
 		m_write_log.push_back({tick, std::exchange(m_unstamped_writes, {})});
@@ -602,6 +603,10 @@ bool BufferCache::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) 
 	});
 }
 
+bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
+	return m_scheduler.IsFree(m_write_ticks.Latest(vaddr));
+}
+
 void BufferCache::CopyHostStores() {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
@@ -893,11 +898,52 @@ BufferCache::~BufferCache() {
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	m_memory_tracker.InvalidateRegion(vaddr, size, [this, vaddr, size] {
-		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::ReadbackGuestWrite);
-		ReadMemory(vaddr, size, true);
+	InvalidateRange(vaddr, size, [this, vaddr, size](bool) { QueueBdaSync(vaddr, size); });
+}
+
+template <typename Queue>
+void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) {
+	bool flushed = false;
+	// Queued before the pages open: another thread could store to an open page and submit work
+	// before this one goes on. And after a readback, which only queues it on the GPU thread.
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size,
+	    [this, vaddr, size, &flushed] {
+		    PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::ReadbackGuestWrite);
+		    ReadMemory(vaddr, size, true);
+		    flushed = true;
+	    },
+	    queue);
+	queue(flushed);
+}
+
+void BufferCache::HandleWriteFault(uint64_t vaddr) {
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	InvalidateRange(vaddr, 1, [this, page](bool in_buffer) {
+		std::lock_guard lock(m_bda_sync_mutex);
+		m_bda_sync.Add(page, TRACKER_PAGE_SIZE);
+		if (in_buffer) {
+			m_faulted_pages.Add(page, TRACKER_PAGE_SIZE);
+		}
 	});
+}
+
+RangeSet BufferCache::TakeFaultedPages() {
+	std::lock_guard lock(m_bda_sync_mutex);
+	return std::exchange(m_faulted_pages, {});
+}
+
+void BufferCache::CloseAhead(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.CloseCpuModified(vaddr, size);
+}
+
+void BufferCache::NoteOwnStore(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.MarkRegionAsStored(vaddr, size);
 	QueueBdaSync(vaddr, size);
+}
+
+void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {

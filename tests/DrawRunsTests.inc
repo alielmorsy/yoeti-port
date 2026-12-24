@@ -1,0 +1,223 @@
+// Draws that other threads prepare. The packets change the scissor of some draws and the color
+// table of all, a write in the middle changes tables that draws on both sides of it use, and there
+// are more draws than one run holds. Every pixel must show the last draw over it.
+void CheckDrawRuns(VulkanHarness &vulkan) {
+  constexpr const char *name = "DrawRuns";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
+  constexpr uint64_t lists = base + 0x10000, tables = base + 0x80000, target = base + 0x100000;
+  constexpr u32 side = 16, count = 300, colors = 170, write_at = 160, rewritten = 40;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+
+  // A triangle over the whole target.
+  static const auto vertex = [] {
+    std::vector<u32> code;
+    AppendVMovLiteral(&code, 1, 0xbf800000u);
+    AppendVMovLiteral(&code, 2, 0x40400000u);
+    code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&code, 0, 0);
+    AppendVMovLiteral(&code, 6, 0x3f800000u);
+    code.push_back(EncodeExp0(0x0c, 0xf));
+    code.push_back(EncodeExp1(3, 4, 0, 6));
+    AppendEnd(&code);
+    return code;
+  }();
+  // s_load_dwordx4 s[4:7], s[0:1]; exports the four words.
+  static const std::vector<u32> pixel{
+      EncodeSmem0(0x02, 4, 0),  EncodeSmem1(0, 125),      EncodeVop1(0x01, 0, 4),
+      EncodeVop1(0x01, 1, 5),   EncodeVop1(0x01, 2, 6),   EncodeVop1(0x01, 3, 7),
+      EncodeExp0(0x00, 0xf),    EncodeExp1(0, 1, 2, 3),   EncodeSopp(0x01)};
+  static ShaderUserData vertex_user_data{};
+  // The packets hold bits 8 and up of an address.
+  const auto store = [&](const std::vector<u32> &code, uint64_t offset) {
+    std::memcpy(reinterpret_cast<void *>(base + offset), code.data(), code.size() * sizeof(u32));
+    return base + offset;
+  };
+  const auto vertex_address = store(vertex, 0), pixel_address = store(pixel, 0x1000);
+  ShaderMapUserData(vertex_address, {.type = Prospero::ShaderBinaryType::kGs,
+                                     .user_data = &vertex_user_data,
+                                     .code_size_bytes = static_cast<u32>(vertex.size() * sizeof(u32))});
+  ShaderMapUserData(pixel_address, {.type = Prospero::ShaderBinaryType::kPs,
+                                    .code_size_bytes = static_cast<u32>(pixel.size() * sizeof(u32))});
+
+  const auto color = [](u32 table, bool after) {
+    std::array<u32, 4> words{};
+    for (u32 i = 0; i < 4; ++i) words[i] = std::bit_cast<u32>(static_cast<float>(table * 8 + i + (after ? 5000 : 1)));
+    return words;
+  };
+  const auto table_of = [](u32 draw) { return draw % colors; };
+  static_assert(rewritten < write_at && rewritten + colors < count);
+  std::vector<u32> list;
+  std::vector<size_t> draw_at;
+  const auto shader = [&](u32 lo, u32 rsrc2, uint64_t address, u32 user_sgprs) {
+    list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), lo, static_cast<u32>(address >> 8u),
+                             static_cast<u32>(address >> 40u),
+                             KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), rsrc2, user_sgprs << 1u});
+  };
+  shader(Pm4::SPI_SHADER_PGM_LO_ES, Pm4::SPI_SHADER_PGM_RSRC2_GS, vertex_address, 0);
+  shader(Pm4::SPI_SHADER_PGM_LO_PS, Pm4::SPI_SHADER_PGM_RSRC2_PS, pixel_address, 2);
+  std::array<std::array<u32, 4>, side * side> expected{};
+  u32 left = 0, top = 0;
+  for (u32 i = 0; i < count; ++i) {
+    if (i == write_at) {
+      const auto address = tables + rewritten * step;
+      list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_WRITE_DATA, 0), 0, static_cast<u32>(address),
+                               static_cast<u32>(address >> 32u)});
+      const auto words = color(rewritten, true);
+      list.insert(list.end(), words.begin(), words.end());
+    }
+    if (i % 4 == 0) {
+      left = i % side, top = i / side % side;
+      list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_CONTEXT_REG, 0), Pm4::PA_SC_GENERIC_SCISSOR_TL,
+                               left | top << 16u | 0x80000000u, side | side << 16u});
+    }
+    const auto table = tables + table_of(i) * step;
+    list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_USER_DATA_PS_0,
+                             static_cast<u32>(table), static_cast<u32>(table >> 32u)});
+    draw_at.push_back(list.size());
+    list.insert(list.end(), {KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2});
+    // Draws up to the write use the old words of the table, draws behind it the new ones.
+    const auto drawn = color(table_of(i), table_of(i) == rewritten && i >= write_at);
+    for (u32 y = top; y < side; ++y) {
+      for (u32 x = left; x < side; ++x) expected[y * side + x] = drawn;
+    }
+  }
+  std::memcpy(reinterpret_cast<void *>(lists), list.data(), list.size() * sizeof(u32));
+
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares draws");
+  uint64_t by_threads = 0;
+  constexpr u32 rounds = 40;
+  for (u32 round = 0; round < rounds; ++round) {
+    for (u32 table = 0; table < colors; ++table) {
+      const auto words = color(table, false);
+      context.GetGpu().SendCommandSync([&] {
+        std::memcpy(reinterpret_cast<void *>(tables + table * step), words.data(), sizeof(words));
+      });
+    }
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      auto &registers = processor.GetCtx();
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, side / 2, side / 2, side / 2, side / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, side, side);
+      registers.SetWindowScissor(0, 0, side, side, false);
+      registers.SetGenericScissor(0, 0, side, side, false);
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetTargetOutputMode(0, 4);
+      registers.SetPsInputEna(2);
+      registers.SetPsInputAddr(2);
+      registers.SetPsInControl(1);
+      registers.SetColorBase(0, {.addr = target});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                                 .channel_type = Prospero::ChannelType::kFloat,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+
+      const std::span commands{reinterpret_cast<const u32 *>(lists), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      // Every other round the helper may still be reading.
+      const auto start = std::chrono::steady_clock::now();
+      while (round % 2 == 0 && ahead->TakeCounts().lists == 0 &&
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        std::this_thread::yield();
+      }
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets");
+      ahead->End(true);
+      Require(name, "run end", runs->Empty(), "a list ended with draws that were not recorded");
+      (void)ahead->TakeCounts();
+      runs->CollectCounts();
+      by_threads += ahead->TakeCounts().used;
+
+      RenderColorInfo resolved{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(
+          context.GetRenderExecutor(), context.GetCommandScheduler().Current(), resolved, 0);
+      const auto pixels = vulkan.ReadCachedTexel(name, context, resolved.image_id, {}, {side, side, 1});
+      Require(name, "pixels", std::memcmp(pixels.data(), expected.data(), sizeof(expected)) == 0,
+              "a draw was lost, out of order, or used other registers or tables than its own");
+      if (round + 1 != rounds) return;
+
+      // A page the guest writes after a draw was prepared from it outdates the draw. Stores to it
+      // are only seen while a buffer holds it, which a small range does not get.
+      (void)context.GetBufferCache().ObtainBuffer(tables, 0x10000, false);
+      const auto again = ahead->Submit(0, commands);
+      while (ahead->TakeCounts().lists == 0) std::this_thread::yield();
+      ahead->Begin(again.get());
+      processor.GetShCtx().SetPsUserSgpr(0, static_cast<u32>(tables));
+      processor.GetShCtx().SetPsUserSgpr(1, static_cast<u32>(tables >> 32u));
+      constexpr u32 noted = 16; // Enough to wake a thread. Only the first is at its place.
+      for (u32 i = 0; i < noted; ++i) {
+        runs->Add(DrawAutoArgs{.vertex_count = 3, .instance_count = 1},
+                  {again.get(), commands.data() + draw_at[i]}, Pm4::IT_DRAW_INDEX_AUTO,
+                  {processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx()}, i == 0);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      auto &pipelines = context.GetPipelineCache();
+      for (u32 i = 0; i < noted; ++i) {
+        auto &draw = runs->Next();
+        Require(name, "own place", draw.ready == (i == 0), "a draw took the tables of another one");
+        if (i == 0) {
+          const bool before = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          *reinterpret_cast<u32 *>(tables + 0x3000) = 1; // Beside what the draw read.
+          const bool beside = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          *reinterpret_cast<u32 *>(tables + 4) = 1;
+          const bool after = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          Require(name, "current", before && beside, "a draw was outdated though nothing it read changed");
+          Require(name, "outdated", !after,
+                  "a table written after a draw was prepared from it was not noticed");
+        }
+        runs->Done();
+      }
+      ahead->End(true);
+    });
+  }
+  std::printf("%s: other threads prepared %llu of %u stages\n", name,
+              static_cast<unsigned long long>(by_threads), rounds * count * 2);
+  Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
+
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}

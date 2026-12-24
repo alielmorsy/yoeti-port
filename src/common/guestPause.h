@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #if defined(_M_X64) || defined(__x86_64__)
@@ -105,6 +106,9 @@ public:
 		}
 	}
 
+	// Whether the compile that just began is the first of a stall.
+	[[nodiscard]] bool IsNew() const { return m_active == 1 && m_busy == 0; }
+
 	// When a running guest is to be paused, or a paused one resumed; UINT64_MAX for not yet known.
 	[[nodiscard]] uint64_t NextChange(bool paused) const {
 		if (paused) {
@@ -136,6 +140,8 @@ struct Lifecycle {
 
 void BeginCompile();
 void EndCompile();
+// Names a compile that is about to end in the line of its pause.
+void NoteCompile(std::string_view work, uint32_t ms);
 
 // Only threads marked here ever wait in WaitWhilePaused().
 void MarkGuestThread();

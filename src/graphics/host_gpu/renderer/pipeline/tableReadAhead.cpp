@@ -143,16 +143,12 @@ struct TableReadAhead::Result {
 	};
 	std::vector<Heap> heaps;
 
-	struct Range {
-		uint64_t address = 0;
-		uint32_t count   = 0; // Words, within one page if there is a stamp.
-		uint32_t stamp   = 0; // Of the page, from before the words were read.
-	};
 	std::vector<Range>    ranges; // In the order read.
 	std::vector<uint32_t> words;
 	uint32_t              mappings = 0; // From before the first word.
 	Snapshot              resources;
 	Specialization        specialization;
+	uint64_t              specialization_hash = 0;
 };
 
 // The shader registers of a queue as its packets set them, and three context registers that tell
@@ -261,11 +257,11 @@ struct TableReadAhead::Log {
 	}
 };
 
-TableReadAhead::TableReadAhead(const Memory& memory, bool check)
+TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers)
     : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
       m_results(std::make_unique<Result[]>(ResultSlots)),
-      m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)),
+      m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)), m_readers(readers),
       m_registers(std::make_unique<Registers[]>(QueueCount)),
       m_log(std::make_unique<Log>(m_memory)) {
 	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
@@ -380,10 +376,22 @@ void TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
 	}
 }
 
+TableReadAhead::Place TableReadAhead::Here() const {
+	return {m_list, m_list != nullptr ? m_list->packet : nullptr};
+}
+
+void TableReadAhead::GoTo(const Place& place) {
+	EXIT_IF(place.list != m_list);
+	if (m_list != nullptr) {
+		m_list->packet = place.packet;
+	}
+}
+
 void TableReadAhead::NextBuffer(bool beside_gpu_written, bool gpu_written) {
-	m_counts.buffers++;
-	m_counts.buffers_beside_gpu += beside_gpu_written ? 1u : 0u;
-	m_counts.buffers_gpu_written += gpu_written ? 1u : 0u;
+	auto& counts = m_taker.counts;
+	counts.buffers++;
+	counts.buffers_beside_gpu += beside_gpu_written ? 1u : 0u;
+	counts.buffers_gpu_written += gpu_written ? 1u : 0u;
 }
 
 TableReadAhead::Shader* TableReadAhead::FindShader(uint64_t base, bool insert) {
@@ -401,7 +409,8 @@ TableReadAhead::Shader* TableReadAhead::FindShader(uint64_t base, bool insert) {
 }
 
 void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) {
-	if (std::exchange(m_known_plan, nullptr) == &plan && m_known_base == runtime.shader_base) [[likely]] {
+	if (std::exchange(m_taker.known_plan, nullptr) == &plan &&
+	    m_taker.known_base == runtime.shader_base) [[likely]] {
 		return;
 	}
 	auto* shader = runtime.shader_base != 0 ? FindShader(runtime.shader_base, true) : nullptr;
@@ -412,9 +421,12 @@ void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) 
 	const bool back_half = count >= 2u && (runtime.user_data[0] | runtime.user_data[1]) != 0u;
 	const auto* known    = shader->plan.load(std::memory_order_relaxed);
 	if (known != nullptr && known != &plan) {
-		const auto [same, added] = m_same_plan.try_emplace(&plan, &plan);
-		if (added && IR::SaveResourcePlan(*known) == IR::SaveResourcePlan(plan)) {
-			same->second = known;
+		auto same = m_same_plan.find(&plan);
+		if (same == m_same_plan.end()) [[unlikely]] {
+			const auto* like = IR::SaveResourcePlan(*known) == IR::SaveResourcePlan(plan) ? known : &plan;
+			const auto  lock = m_readers != nullptr ? std::unique_lock {*m_readers}
+			                                        : std::unique_lock<std::shared_mutex> {};
+			same             = m_same_plan.emplace(&plan, like).first;
 		}
 		if (same->second == known) known = &plan;
 	}
@@ -431,11 +443,41 @@ void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) 
 }
 
 bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
-                          Specialization& specialization) {
-	if (m_list == nullptr) [[unlikely]] {
+                          Specialization& specialization, uint64_t* hash) {
+	return TakeResult<true>(Here(), m_taker, plan, runtime, resources, specialization, nullptr, hash);
+}
+
+bool TableReadAhead::TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
+                               const SrtRuntime& runtime, Snapshot& resources,
+                               Specialization& specialization, Origin& read, uint64_t* hash) {
+	return !m_check &&
+	       TakeResult<false>(place, taker, plan, runtime, resources, specialization, &read, hash);
+}
+
+bool TableReadAhead::Holds(const Origin& read) const {
+	if (read.mappings != m_memory.mappings() || !std::ranges::all_of(read.held, [&](const Range& range) {
+		    return m_memory.holds(range.address, range.stamp);
+	    })) [[unlikely]] {
 		return false;
 	}
-	const auto key  = ResultKey(m_list->packet, plan.stage, m_list->serial);
+	std::span<const uint32_t> words {read.open_words};
+	return std::ranges::all_of(read.open, [&](const Range& range) {
+		const auto part = words.first(range.count);
+		words           = words.subspan(range.count);
+		return m_memory.compare(range.address, part) == Words::Same;
+	});
+}
+
+template <bool GpuThread>
+bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const ResourcePlan& plan,
+                                const SrtRuntime& runtime, Snapshot& resources,
+                                Specialization& specialization, Origin* read, uint64_t* hash) {
+	auto* const list   = place.list;
+	auto&       counts = taker.counts;
+	if (list == nullptr) [[unlikely]] {
+		return false;
+	}
+	const auto key  = ResultKey(place.packet, plan.stage, list->serial);
 	uint32_t   slot = ResultSlots;
 	for (uint32_t probe = 0; probe < ResultProbes && slot == ResultSlots; ++probe) {
 		const auto at       = static_cast<uint32_t>((key + probe) % ResultSlots);
@@ -446,40 +488,69 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		}
 	}
 	if (slot == ResultSlots) [[unlikely]] {
-		const bool ahead = m_list->seen.load(std::memory_order_relaxed) >=
-		                   m_list->current.load(std::memory_order_relaxed);
-		(ahead ? m_counts.unread : m_counts.overtaken)++;
+		// The GPU thread looks for it again and counts it.
+		if constexpr (GpuThread) {
+			const bool ahead = list->seen.load(std::memory_order_relaxed) >=
+			                   list->current.load(std::memory_order_relaxed);
+			(ahead ? counts.unread : counts.overtaken)++;
+		}
 		return false;
 	}
 	auto* const result = &m_results[slot];
-	const auto  compare = [&] {
+	if constexpr (!GpuThread) {
+		if (!result->heaps.empty()) {
+			m_keys[slot].store(key, std::memory_order_release);
+			return false;
+		}
+		read->Clear();
+	}
+	const auto  mappings = m_memory.mappings();
+	const auto  compare  = [&] {
 		const std::span words {result->words};
 		size_t          first = 0, compared = 0;
 		auto            now    = Words::Same;
 		const bool      mapped = result->mappings == m_memory.mappings();
 		for (const auto& range: result->ranges) {
-			const auto read = words.subspan(first, range.count);
+			const auto known = words.subspan(first, range.count);
 			first += range.count;
 			bool holds = mapped && range.stamp != 0 && m_memory.holds(range.address, range.stamp);
 			if (holds) {
+				if constexpr (!GpuThread) read->held.push_back(range);
 				continue;
 			}
 			compared += range.count;
-			now = m_memory.compare(range.address, read);
+			// From before the comparison. Tells of later changes, so only for words of one page.
+			uint32_t stamp = 0;
+			if constexpr (!GpuThread) {
+				const auto last = range.address + uint64_t {range.count} * 4u - 1u;
+				if (range.address / TRACKER_PAGE_SIZE == last / TRACKER_PAGE_SIZE) {
+					stamp = m_memory.stamp(range.address);
+				}
+			}
+			now = m_memory.compare(range.address, known);
+			if constexpr (!GpuThread) {
+				if (now == Words::GpuWritten) {
+					read->open.push_back(range);
+					read->open_words.insert(read->open_words.end(), known.begin(), known.end());
+					now = Words::Same;
+				} else if (stamp != 0) {
+					read->held.push_back({range.address, range.count, stamp});
+				}
+			}
 			if (now != Words::Same) [[unlikely]] {
 				break;
 			}
 		}
-		m_counts.words += compared;
-		m_counts.words_held += first - compared;
+		counts.words += compared;
+		counts.words_held += first - compared;
 		return now;
 	};
-	const bool  timed  = m_tick_taken++ % TimedInterval == 0;
+	const bool  timed  = taker.taken++ % TimedInterval == 0;
 	const auto  start  = timed ? Clock::now() : Clock::time_point {};
 	const bool taken = [&] {
 		const auto same = result->plan != &plan ? m_same_plan.find(&plan) : m_same_plan.end();
 		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) [[unlikely]] {
-			m_counts.other_program++;
+			counts.other_program++;
 			return false;
 		}
 		const auto user_data = std::span(result->user_data).first(result->user_data_count);
@@ -488,24 +559,31 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		    result->indirect_args_address != runtime.indirect_args_address ||
 		    !std::ranges::equal(user_data, runtime.user_data) ||
 		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) [[unlikely]] {
-			m_counts.other_inputs++;
+			counts.other_inputs++;
 			return false;
 		}
 		const auto now = compare();
 		if (now != Words::Same) [[unlikely]] {
-			(now == Words::Changed ? m_counts.changed : m_counts.gpu_written)++;
+			(now == Words::Changed ? counts.changed : counts.gpu_written)++;
 		}
 		return now == Words::Same;
 	}();
 	if (timed) [[unlikely]] {
-		m_counts.compare_ns += ElapsedNs(start) * TimedInterval;
+		counts.compare_ns += ElapsedNs(start) * TimedInterval;
+	}
+	if constexpr (!GpuThread) {
+		if (!taken) [[unlikely]] {
+			// The GPU thread comes to the same end, and counts it.
+			m_keys[slot].store(key, std::memory_order_release);
+			return false;
+		}
 	}
 	bool good = taken;
-	if (taken && !AcquireHeaps(*result, plan, runtime)) [[unlikely]] {
-		m_counts.other_heap++;
+	if (GpuThread && taken && !AcquireHeaps(*result, plan, runtime)) [[unlikely]] {
+		counts.other_heap++;
 		good = false;
 	}
-	if (good && m_check) [[unlikely]] {
+	if (GpuThread && good && m_check) [[unlikely]] {
 		const auto& a = result->resources;
 		const auto& b = m_check_resources;
 		good = IR::MaterializeResources(plan, runtime, m_check_resources, m_check_specialization) &&
@@ -513,11 +591,12 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		       a.samplers == b.samplers && a.flattened_srt == b.flattened_srt &&
 		       a.gpu_srt_words == b.gpu_srt_words && a.user_data == b.user_data &&
 		       a.specialization_reads == b.specialization_reads && a.uniform_fill == b.uniform_fill &&
-		       result->specialization == m_check_specialization;
+		       result->specialization == m_check_specialization &&
+		       result->specialization_hash == IR::HashSpecialization(m_check_specialization);
 		// The guest may have changed a word since the comparison; then the two may differ.
 		if (!good && compare() != Words::Same) {
-			m_counts.changed++;
-		} else if (!good && m_counts.wrong++ == 0) {
+			counts.changed++;
+		} else if (!good && counts.wrong++ == 0) {
 			std::fprintf(stderr, "TableReadAhead: wrong result, shader 0x%016llx\n",
 			             static_cast<unsigned long long>(plan.shader_hash));
 		}
@@ -525,12 +604,18 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 	if (good) [[likely]] {
 		std::swap(resources, result->resources);
 		std::swap(specialization, result->specialization);
+		if (hash != nullptr) {
+			*hash = result->specialization_hash;
+		}
+		if constexpr (!GpuThread) {
+			read->mappings = mappings;
+		}
 		IR::SetLastWalk(plan);
-		m_counts.used++;
-		m_counts.used_heaps += result->heaps.empty() ? 0u : 1u;
+		counts.used++;
+		counts.used_heaps += result->heaps.empty() ? 0u : 1u;
 		result->shader->Hit();
-		m_known_plan = &plan;
-		m_known_base = runtime.shader_base;
+		taker.known_plan = &plan;
+		taker.known_base = runtime.shader_base;
 	} else {
 		result->shader->Missed();
 	}
@@ -546,8 +631,17 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 	return good;
 }
 
+void TableReadAhead::AddCounts(Taker& taker) {
+	const auto from = std::exchange(taker.counts, {});
+	auto&      to   = m_taker.counts;
+	to.used += from.used;
+	to.words += from.words;
+	to.words_held += from.words_held;
+	to.compare_ns += from.compare_ns;
+}
+
 TableReadAhead::Counts TableReadAhead::TakeCounts() {
-	auto       counts = std::exchange(m_counts, {});
+	auto       counts = std::exchange(m_taker.counts, {});
 	const auto take   = [&](HelperCount what) {
 		return m_helper_counts[what].exchange(0, std::memory_order_relaxed);
 	};
@@ -618,6 +712,16 @@ void TableReadAhead::Run(const std::stop_token& stop) {
 			m_lists.pop_front();
 		}
 		const auto start     = Clock::now();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// At this thread's own priority the GPU thread could wait for a lock while this one is off its
+		// core. Pages not closed here are closed by their upload.
+		if (Common::Thread::SetCurrentPriorityHighest()) [[likely]] {
+			m_memory.close_written();
+			Common::Thread::SetCurrentPriorityBelowNormal();
+		}
+#else
+		m_memory.close_written();
+#endif
 		auto&      registers = m_registers[list->queue];
 		bool       complete  = false;
 		try {
@@ -946,6 +1050,7 @@ bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
 		scratch.srt_scratch.assign(plan.srt_scratch.size(), 0u);
 		scratch.selector_keys.resize(std::max(scratch.selector_keys.size(), plan.selector_keys.size()));
 		const bool good = IR::MaterializeResources(plan, runtime, result.resources, result.specialization);
+		result.specialization_hash = good ? IR::HashSpecialization(result.specialization) : 0u;
 		Count(FailedChecks, m_log->check_failed ? 1u : 0u);
 		return good && !m_log->failed;
 	} catch (const Common::CheckFailed&) {

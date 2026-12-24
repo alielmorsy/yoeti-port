@@ -5,6 +5,8 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace Libs::Graphics {
@@ -141,6 +143,22 @@ int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+// Copies aligned 4 and 8 bytes in a single access: a guest thread can reset a label as soon as it
+// sees it, and a memcpy may write its target twice.
+inline void StoreOnce(void* target, const void* data, uint64_t size) {
+	const auto address = reinterpret_cast<uintptr_t>(target);
+	if (size == sizeof(uint32_t) && address % sizeof(uint32_t) == 0) {
+		uint32_t value = 0;
+		std::memcpy(&value, data, sizeof(value));
+		*static_cast<volatile uint32_t*>(target) = value;
+	} else if (size == sizeof(uint64_t) && address % sizeof(uint64_t) == 0) {
+		uint64_t value = 0;
+		std::memcpy(&value, data, sizeof(value));
+		*static_cast<volatile uint64_t*>(target) = value;
+	} else {
+		std::memcpy(target, data, size);
+	}
+}
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
@@ -153,19 +171,24 @@ const void*            PageWatchers();
 // readback; GPU-written bytes are left to the GPU where the walker allows it, else read back.
 uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr);
 enum class TableWords { Same, Changed, GpuWritten };
-// GPU thread: how the words an SRT walker would load at the address now compare with those another
-// thread read there with TryReadBacking.
+// How the words an SRT walker would load at the address now compare with those another thread read
+// there with TryReadBacking. Only the GPU thread can tell which bytes of a page the GPU wrote; for
+// others the whole page is GpuWritten.
 TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words);
 // Any thread. A number that lasts as long as nothing changes the page at the address, or 0 when a
 // change could go unnoticed: stores do not trap, the GPU wrote to it, or another address maps the same
 // memory. Take it before reading the page. Mapping and unmapping change MappingEpoch instead.
 uint32_t               WatchedPageStamp(uint64_t vaddr);
 bool                   HasPageStamp(uint64_t vaddr, uint32_t stamp);
+void                   CloseWrittenPages();
 uint32_t               MappingEpoch();
 // Whether binding the range to a shader that may not touch it changes nothing the guest can see:
 // it is mapped, and a written range holds no image or metadata.
 bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
+// Set on a thread the GPU thread may wait for: ReadGuestMemory then neither faults nor waits there,
+// and a check fails if the range is not mapped or may hold bytes the GPU wrote.
+inline thread_local bool t_reads_backing_only = false;
 // Whether stores to the whole range succeed, also where the page tracker first has to open a page. The
 // address comes from the guest and may be anything, host memory included.
 [[nodiscard]] bool     CanGuestWrite(uint64_t vaddr, uint64_t size);

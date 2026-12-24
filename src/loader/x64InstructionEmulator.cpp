@@ -1083,9 +1083,9 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateCpuExtensions(context);
 }
 
-void CompleteLoad(void* native_context, size_t length, uint32_t value) {
+void CompleteLoad(void* native_context, size_t length, uint32_t value, uint8_t gpr) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
-	context.Gpr(0) = value;
+	context.Gpr(gpr) = value;
 	context.Advance(length);
 }
 

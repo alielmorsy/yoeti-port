@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -945,9 +946,17 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 }
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
-                                            DrawRenderState& state) {
+                                            DrawRenderState& state, NotedDraw* noted) {
 	m_context.GetImageHeap().BeginDraw();
-	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	auto& pipelines = m_context.GetPipelineCache();
+	auto* tables    = noted != nullptr ? &noted->tables : nullptr;
+	if (noted == nullptr || !noted->ready) {
+		pipelines.GetGraphicsPrograms(buffer, state, tables);
+	} else if (!pipelines.FinishGraphicsPrograms(*tables, state)) [[unlikely]] {
+		state = {.topology                 = state.topology,
+		         .primitive_restart_enable = state.primitive_restart_enable};
+		pipelines.GetGraphicsPrograms(buffer, state, tables);
+	}
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
@@ -1474,7 +1483,19 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	     mode.cull_front, mode.cull_back, mode.face);
 }
 
-bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+// The state of the noted draw, or a new one for a draw nobody prepared.
+static DrawRenderState& DrawState(NotedDraw* noted, std::optional<DrawRenderState>& own,
+                                  const DrawIndirectArgs& indirect) {
+	if (noted != nullptr && noted->ready) {
+		noted->state.primitive_restart_enable = false;
+		return noted->state;
+	}
+	return own.emplace(DrawRenderState {.indirect_offsets = indirect.offsets,
+	                                    .indirect_draw    = indirect.address != 0});
+}
+
+bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
+                               NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -1518,8 +1539,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	hw_check(buffer);
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	std::optional<DrawRenderState> own_state;
+	auto& state = DrawState(noted, own_state, args.indirect);
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
@@ -1550,7 +1571,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	if (!PrepareDrawRenderState(buffer, draw, state)) {
+	if (!PrepareDrawRenderState(buffer, draw, state, noted)) {
 		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
 		ResetBindings();
 		return true;
@@ -1581,7 +1602,8 @@ static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
+                              NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -1628,14 +1650,14 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	std::optional<DrawRenderState> own_state;
+	auto& state = DrawState(noted, own_state, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
 		ResetBindings();
 		return true;
 	}
-	if (!PrepareDrawRenderState(buffer, draw, state)) {
+	if (!PrepareDrawRenderState(buffer, draw, state, noted)) {
 		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
 		ResetBindings();
 		return true;

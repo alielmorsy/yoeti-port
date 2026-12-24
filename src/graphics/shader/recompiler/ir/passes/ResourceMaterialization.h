@@ -55,6 +55,9 @@ struct ResourceSpecialization {
 	bool operator==(const ResourceSpecialization&) const = default;
 };
 
+// Equal for equal specializations, and for no others that ever meet.
+uint64_t HashSpecialization(const ResourceSpecialization& specialization);
+
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
@@ -96,7 +99,8 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 // is bound as both. The module serves the original either way.
 // With stand_ins, the game is known to bind something else in place of what a draw lacks, so images
 // that the program samples as 3D are bound as both before a second variant asks, and the stride of a
-// stand-in buffer is taken at runtime.
+// stand-in buffer is taken at runtime. Its materials index tables of the textures that are near, so
+// tables that are read alike get the same kinds of images, and more room to grow.
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,

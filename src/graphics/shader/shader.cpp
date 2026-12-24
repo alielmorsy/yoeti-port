@@ -58,14 +58,13 @@ static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_ma
 static std::mutex                                                      g_shader_map_mutex;
 static std::atomic<uint64_t>                                           g_shader_map_version {1};
 
-// Entries looked up before, by address. Only used while programs are prepared, which the renderer
-// serializes.
+// Entries this thread looked up before, by address.
 struct KnownShader {
 	uint64_t       addr    = 0;
 	uint64_t       version = 0;
 	ShaderMapEntry entry {};
 };
-static std::array<KnownShader, 256> g_known_shaders;
+static thread_local std::array<KnownShader, 256> t_known_shaders;
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
@@ -120,7 +119,7 @@ static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
 
 	// Programs start at multiples of 256 bytes.
-	auto& known = g_known_shaders[(addr >> 8u) % g_known_shaders.size()];
+	auto& known = t_known_shaders[(addr >> 8u) % t_known_shaders.size()];
 	// Read before the entry, so that a shader mapped meanwhile outdates it.
 	const auto version = ShaderMapVersion();
 	bool       current = known.addr == addr && known.version == version;

@@ -3,12 +3,14 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -91,9 +93,40 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 	return result;
 }
 
+// Whether a load or atomic can follow a store. A wave sees its own stores, other subgroups need not.
+// shortcut: any two accesses count as the same memory, compare resources if a costly shader needs it.
+bool LoadFollowsStore(const IR::BlockList& blocks) {
+	std::unordered_set<const IR::Block*> stored; // Blocks a store can come before.
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (const auto* block: blocks) {
+			bool open = stored.contains(block);
+			for (const auto& inst: *block) {
+				const auto op      = inst.GetOpcode();
+				const auto buffer  = IR::BufferAccessOf(op);
+				const auto address = IR::AddressOpcodeInfoOf(op).access;
+				const auto image   = IR::ImageOpcodeInfoOf(op).access;
+				const bool atomic =
+				    buffer == IR::BufferAccess::Atomic || image == IR::ImageAccess::Atomic;
+				if (open &&
+				    (atomic || buffer == IR::BufferAccess::Read ||
+				     address == IR::AddressAccess::Read || image == IR::ImageAccess::Read ||
+				     op == IR::ValueOpcode::BvhIntersect || op == IR::ValueOpcode::Bvh8Intersect)) {
+					return true;
+				}
+				open |= atomic || buffer == IR::BufferAccess::Write ||
+				        address == IR::AddressAccess::Write || image == IR::ImageAccess::Write;
+			}
+			if (!open) continue;
+			for (const auto* next: block->ImmSuccessors()) changed |= stored.insert(next).second;
+		}
+	}
+	return false;
+}
+
 // Whether the halves of each wave can run as subgroups of their own with the same result: no lane may
-// depend on another. Any vote of a branch refuses, because code behind a branch on EXEC can restore EXEC
-// or set scalar values for all lanes, and then a half without a live lane would miss it.
+// depend on another. LanesIgnoreGrouping judges the branches, as code behind a branch on EXEC can restore
+// EXEC or set scalar values for all lanes, and then a half without a live lane would miss it.
 bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
 	if (!SplitsWaves() || program.stage != ShaderType::Compute || program.wave_size != 64u ||
 	    workgroup == nullptr || workgroup->host_subgroup_size != 32u ||
@@ -114,14 +147,9 @@ bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo*
 		return false;
 	}
 	using Op = IR::ValueOpcode;
-	// Without votes the blocks run in order. A wave sees its own stores, other subgroups need not.
-	bool stored = false;
 	for (const auto* block: program.blocks) {
-		if (block->terminator.kind == CFG::TerminatorKind::IndirectBranch) return false;
 		for (const auto& inst: *block) {
-			const auto op = inst.GetOpcode();
-			switch (op) {
-				case Op::ConditionRef:
+			switch (inst.GetOpcode()) {
 				case Op::Barrier:
 				case Op::Ballot:
 				case Op::LiveMask:
@@ -141,20 +169,9 @@ bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo*
 				case Op::MeshAllocate: return false;
 				default: break;
 			}
-			const auto buffer  = IR::BufferAccessOf(op);
-			const auto address = IR::AddressOpcodeInfoOf(op).access;
-			const auto image   = IR::ImageOpcodeInfoOf(op).access;
-			const bool atomic =
-			    buffer == IR::BufferAccess::Atomic || image == IR::ImageAccess::Atomic;
-			if (stored && (atomic || buffer == IR::BufferAccess::Read ||
-			               address == IR::AddressAccess::Read || image == IR::ImageAccess::Read)) {
-				return false;
-			}
-			stored |= atomic || buffer == IR::BufferAccess::Write ||
-			          address == IR::AddressAccess::Write || image == IR::ImageAccess::Write;
 		}
 	}
-	return true;
+	return !LoadFollowsStore(program.blocks) && IR::LanesIgnoreGrouping(program.blocks);
 }
 
 } // namespace

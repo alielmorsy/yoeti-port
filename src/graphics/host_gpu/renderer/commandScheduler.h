@@ -89,6 +89,12 @@ public:
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
+	// Changes which registers the current buffer refers to, until the next Begin.
+	void           BindRegisters(HW::Context& registers, HW::UserConfig& user_config,
+	                             HW::Shader& shaders) {
+		CheckActive();
+		m_command.Bind(registers, user_config, shaders);
+	}
 	void           EndRendering() { m_command.EndRendering(); }
 	void           Flush();
 	void           Flush(SubmitInfo& submit);

@@ -26,9 +26,18 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Any thread: closes the CPU-modified pages to stores before their upload is due. Leaves out
+	// those of a region that is busy, since the upload closes them anyway.
+	void               CloseCpuModified(uint64_t vaddr, uint64_t size);
+	// The caller stored to pages without GPU-modified bytes past their protection.
+	void               MarkRegionAsStored(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
-	template <typename Flush>
-	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+	// on_dirty(watched) runs per region before its pages open, so no store can land that it does not
+	// know of; on_flush takes care of its own. watched: the region had closed one of the pages, so a
+	// buffer holds it. Otherwise only others watch them.
+	template <typename Flush, typename Dirty = void (*)(bool)>
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
+	                      Dirty&& on_dirty = [](bool) {}) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
@@ -39,7 +48,7 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
 				return false;
 			}();
 			if (should_flush) {

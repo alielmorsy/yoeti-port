@@ -45,7 +45,7 @@ struct Guest {
 	static inline std::atomic_bool      hold {false}; // A read of Slow lasts until this ends.
 	static inline std::array<std::atomic<uint32_t>, GuestSize / 0x1000u> stamps {};
 	static inline std::atomic<uint32_t> mappings {0};
-	static inline uint32_t              compared        = 0; // Calls of Compare.
+	static inline std::atomic<uint32_t> compared {0}; // Calls of Compare.
 	static inline uint64_t              written_on_read = 0; // Changes right after it was read.
 
 	static void Reset() {
@@ -249,7 +249,10 @@ bool Take(TableReadAhead& ahead, const IR::ResourcePlan& plan, uint64_t shader, 
 	constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
 	auto runtime = DirectRuntime(user_data, shader);
 	if (plan.stage == ShaderType::Compute) runtime.workgroup_counts = groups;
-	return ahead.Take(plan, runtime, taken.resources, taken.specialization);
+	uint64_t   hash = 0;
+	const bool used = ahead.Take(plan, runtime, taken.resources, taken.specialization, &hash);
+	Check(!used || hash == IR::HashSpecialization(taken.specialization), "a result has another variant's hash");
+	return used;
 }
 
 void Learn(TableReadAhead& ahead, const IR::ResourcePlan& plan, uint64_t shader) {
@@ -691,6 +694,122 @@ void TestStampedPages(bool check) {
 	Check(ahead.TakeCounts().wrong == 0u, "a stamped page gave a wrong result");
 }
 
+// Several threads take the results of one list at once, each by its place. Every result goes to one
+// of them, equal to what the GPU thread would have found, and one that no longer holds to nobody.
+// The ranges tell of a later write.
+void TestTakenAhead() {
+	Guest::Reset();
+	for (auto& stamp: Guest::stamps) stamp = 1;
+	constexpr uint32_t count = 60;
+	StoreTables();
+	const auto        plan = TablePlan(ShaderType::Compute), other = TablePlan(ShaderType::Compute);
+	std::shared_mutex readers;
+	TableReadAhead    ahead(StampedMemory, false, &readers);
+	Learn(ahead, plan, ShaderA);
+	Learn(ahead, other, ShaderA); // The same plan, known by another name.
+	const auto commands = Dispatches(count);
+	const auto stored   = commands.Store();
+	uint32_t   open     = 0; // Results with words nobody could compare yet.
+	for (uint32_t round = 0; round < 50u; ++round) {
+		const auto list = ahead.Submit(0, stored);
+		Check(Await(ahead).read == count, "a table was not read");
+		Guest::Write(Table(9) + 8u, std::array {0x500u + round});
+		Guest::StampOf(Table(9)) += 2u;
+		// The GPU wrote words of table 20, whose page also lost its stamps.
+		Guest::StampOf(Table(20)) = 0u;
+		Guest::gpu_written        = Table(20) + 4u;
+		ahead.Begin(list.get());
+		ahead.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+		const auto                             here = ahead.Here();
+		std::array<TableReadAhead::Origin, count> reads;
+		std::array<std::atomic<uint32_t>, count> taken {};
+		std::array<Taken, count>                 results;
+		std::array<uint64_t, count>              hashes {};
+		std::array<TableReadAhead::Taker, 3>     takers;
+		{
+			std::vector<std::jthread> threads;
+			for (auto& taker: takers) {
+				threads.emplace_back([&] {
+					const std::shared_lock lock {readers};
+					for (uint32_t i = 0; i < count; ++i) {
+						const std::array user_data {static_cast<uint32_t>(Table(i)), static_cast<uint32_t>(Table(i) >> 32u)};
+						constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+						auto runtime             = DirectRuntime(user_data, ShaderA);
+						runtime.workgroup_counts = groups;
+						Taken                              mine;
+						TableReadAhead::Origin             read;
+						uint64_t                           hash = 0;
+						if (!ahead.TakeAhead({here.list, commands.work[i]}, taker, i % 2u == 0 ? plan : other,
+						                     runtime, mine.resources, mine.specialization, read, &hash)) {
+							continue;
+						}
+						if (taken[i]++ == 0) {
+							results[i] = std::move(mine);
+							reads[i]   = std::move(read);
+							hashes[i]  = hash;
+						}
+					}
+				});
+			}
+		}
+		for (uint32_t i = 0; i < count; ++i) {
+			Check(taken[i] == (i == 9u ? 0u : 1u), "a result was lost, taken twice or outdated");
+			Check(i == 9u || SameAsDirect(plan, ShaderA, Table(i), results[i]), "a thread took a wrong result");
+			if (i == 9u) continue;
+			Check(hashes[i] == IR::HashSpecialization(results[i].specialization), "a thread got another variant's hash");
+			auto& read = reads[i];
+			Check(ahead.Holds(read) == (i != 20u), "GPU-written words held, or others did not");
+			Check(read.open.empty() == (i != 20u), "the words the GPU may have written were not kept apart");
+			if (i == 20u) {
+				open++;
+				Guest::gpu_written = 0; // Another word of the page only.
+				Check(ahead.Holds(read), "a page with other GPU-written words outdated a result");
+				const auto word = read.open_words[2];
+				read.open_words[2] ^= 1u;
+				Check(!ahead.Holds(read), "changed words on a GPU-written page were not noticed");
+				read.open_words[2] = word;
+				++Guest::mappings;
+				Check(!ahead.Holds(read), "a mapping changed since and nothing noticed");
+				--Guest::mappings;
+			} else if (Guest::Stamp(Table(i)) != 0) {
+				Check(!read.held.empty(), "a page with a stamp was not kept");
+				auto& stamp = Guest::StampOf(Table(i));
+				stamp += 2u;
+				Check(!ahead.Holds(read), "a page written since was not noticed");
+				stamp -= 2u;
+			}
+		}
+		// The result nobody could use is still there for the GPU thread, which counts why.
+		ahead.NextPacket(commands.work[9], Pm4::IT_DISPATCH_DIRECT);
+		Taken outdated;
+		Check(!Take(ahead, plan, ShaderA, Table(9), outdated), "an outdated result was used");
+		Guest::StampOf(Table(20)) = 1u;
+		for (auto& taker: takers) ahead.AddCounts(taker);
+		const auto counts = ahead.TakeCounts();
+		Check(counts.used == count - 1u && counts.changed == 1u && counts.unread == 0u && counts.overtaken == 0u,
+		      "the threads' results were not counted, or one they could not use was gone");
+		ahead.End(true);
+	}
+	Check(open == 50u, "no result had words on a GPU-written page");
+
+	// Check mode compares on the GPU thread, so it leaves everything to it.
+	TableReadAhead checked(StampedMemory, true);
+	Learn(checked, plan, ShaderA);
+	const auto list = checked.Submit(0, stored);
+	Await(checked);
+	checked.Begin(list.get());
+	checked.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+	TableReadAhead::Taker taker;
+	TableReadAhead::Origin read;
+	Taken                 mine;
+	const std::array user_data {static_cast<uint32_t>(Table(0)), static_cast<uint32_t>(Table(0) >> 32u)};
+	Check(!checked.TakeAhead(checked.Here(), taker, plan, DirectRuntime(user_data, ShaderA), mine.resources,
+	                         mine.specialization, read) &&
+	          Take(checked, plan, ShaderA, Table(0), mine),
+	      "a result was taken unchecked in check mode");
+	checked.End(true);
+}
+
 // In a list the GPU thread is already working on, the next few dispatches are left to it.
 void TestLead() {
 	Guest::Reset();
@@ -829,6 +948,28 @@ void TestImageHeaps(bool check) {
 	}, count);
 	Check(changed == (all & ~(1u << 5u | 1u << 8u)), "a changed heap was accepted, or an unchanged one not");
 	const auto counts = ahead.TakeCounts();
+	// Other threads leave stages with heaps to the GPU thread, whose result stays.
+	{
+		const auto list = ahead.Submit(0, stored);
+		Await(ahead);
+		ahead.Begin(list.get());
+		ahead.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+		const std::array user_data {static_cast<uint32_t>(Table(0)), static_cast<uint32_t>(Table(0) >> 32u)};
+		constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+		auto runtime             = DirectRuntime(user_data, ShaderA);
+		runtime.workgroup_counts = groups;
+		runtime.image_heap       = ahead.Observe(&heaps);
+		TableReadAhead::Taker taker;
+		TableReadAhead::Origin read;
+		Taken                 taken;
+		heaps.acquired = 0;
+		Check(!ahead.TakeAhead(ahead.Here(), taker, plan, runtime, taken.resources, taken.specialization, read) &&
+		          heaps.acquired == 0 &&
+		          ahead.Take(plan, runtime, taken.resources, taken.specialization),
+		      "a stage with a heap was not left to the GPU thread");
+		ahead.End(true);
+		ahead.TakeCounts();
+	}
 	Check(counts.other_heap == 2u && counts.used_heaps == count - 2u && counts.wrong == 0u,
 	      "changed heaps were not counted");
 	heaps.declined = UINT32_MAX;
@@ -948,6 +1089,7 @@ int main() {
 	TestPackets();
 	TestStopAndOvertaking();
 	TestLead();
+	TestTakenAhead();
 	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestRoom();

@@ -110,9 +110,13 @@ struct Stats {
 	// Write faults on pages with GPU-written bytes, by what became of them.
 	std::atomic<uint64_t>                           host_store_faults {0};
 	std::atomic<uint64_t>                           host_stores {0};       // Stored in place.
-	std::atomic<uint64_t>                           host_store_bulk {0};   // Too many in a row.
+	// Stores over the limit: read back without a wait, waited for the GPU, still made in place.
+	std::atomic<uint64_t>                           host_store_finished {0};
+	std::atomic<uint64_t>                           host_store_waits {0};
+	std::atomic<uint64_t>                           host_store_kept {0};
 	std::atomic<uint64_t>                           host_store_copies {0}; // Into cached buffers.
 	std::atomic<uint64_t>                           host_store_reads {0};  // Later reads that wait.
+	std::atomic<uint64_t>                           cpu_only_loads {0};    // See CpuOnlyLoads.
 	std::atomic<uint64_t>                           texture_upload_bytes {0};
 	std::atomic<uint64_t>                           gc_calls {0};
 	std::atomic<uint64_t>                           idle_submits {0};
@@ -498,7 +502,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	{
 		const auto faults = s.host_store_faults.exchange(0, std::memory_order_relaxed);
 		const auto stored = s.host_stores.exchange(0, std::memory_order_relaxed);
-		const auto bulk   = s.host_store_bulk.exchange(0, std::memory_order_relaxed);
+		const auto done   = s.host_store_finished.exchange(0, std::memory_order_relaxed);
+		const auto waits  = s.host_store_waits.exchange(0, std::memory_order_relaxed);
+		const auto bulk   = done + waits;
 		std::fprintf(out,
 		             "  STORES_IN_PLACE: %.1f/s of %.1f/s write faults on GPU data (bulk %.1f/s, other "
 		             "%.1f/s) | buffer copies %.1f/s | same page read back later %.1f/s\n",
@@ -506,6 +512,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             static_cast<double>(faults - std::min(faults, stored + bulk)) / seconds,
 		             s.host_store_copies.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.host_store_reads.exchange(0, std::memory_order_relaxed) / seconds);
+		std::fprintf(out,
+		             "    over the limit: GPU finished %.1f/s, waited for it %.1f/s, kept in place "
+		             "%.1f/s | loads of CPU-written bytes without a wait %.1f/s\n",
+		             done / seconds, waits / seconds,
+		             s.host_store_kept.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.cpu_only_loads.exchange(0, std::memory_order_relaxed) / seconds);
 		std::vector<std::pair<uint32_t, uint64_t>> top;
 		for (const auto& [block, count]: HostStoreSites()) {
 			top.emplace_back(count.first + count.second, block);

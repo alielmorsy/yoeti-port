@@ -61,6 +61,15 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	void                   HandleWriteFault(uint64_t vaddr);
+	// Any thread: the pages a buffer holds that faulted since the last call.
+	[[nodiscard]] RangeSet TakeFaultedPages();
+	// Any thread: closes such pages before their upload is due.
+	void                   CloseAhead(uint64_t vaddr, uint64_t size);
+	// GPU thread: it stored to closed pages past their protection.
+	void                   NoteOwnStore(uint64_t vaddr, uint64_t size);
+	// The range is no longer mapped. Leaves none of its pages closed.
+	void                   ForgetClosedPages(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.
@@ -145,6 +154,8 @@ public:
 	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
 	// them. False, with nothing stored, if older bytes could still land on top of them.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
+	// Any thread: whether the GPU is done with its latest writes around the address, as far as known.
+	[[nodiscard]] bool GpuWritesFinished(uint64_t vaddr);
 	// Between guest GPU packets: gives the cached buffers the bytes stored since the last call.
 	// Within one draw window the guest cannot tell which draws its stores precede.
 	void               ApplyHostStores() {
@@ -158,6 +169,11 @@ public:
 
 private:
 	friend struct BufferCacheTestAccess;
+
+	// Opens the range to stores, after a readback of GPU-written bytes. queue(in_buffer) makes the
+	// pages known to the upload pass; in_buffer: a buffer holds them for certain.
+	template <typename Queue>
+	void InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue);
 
 	bool IsBufferInvalid(BufferId id) const { return !id || m_slot_buffers[id].is_deleted; }
 
@@ -316,6 +332,7 @@ private:
 	RangeSet                                          m_gpu_modified_ranges;
 	RangeSet                                          m_unstamped_writes;
 	HostStores                                        m_host_stores;
+	GpuWriteTicks                                     m_write_ticks;
 	uint64_t                                          m_stores_window = UINT64_MAX; // Last copied in.
 	RangeSet                                          m_stored_pages; // Diagnostics, since the last GC.
 	std::deque<WriteBatch>                            m_write_log; // Ascending ticks.
@@ -337,6 +354,7 @@ private:
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
+	RangeSet                                          m_faulted_pages; // Not yet closed again.
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;

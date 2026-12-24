@@ -11,10 +11,14 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <deque>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
 #include <unordered_set>
+#include <vector>
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -2173,7 +2177,94 @@ uint32_t TableCapacity(size_t count) {
 	return static_cast<uint32_t>((count + step - 1u) / step * step);
 }
 
+// The same with steps of a power of two, for tables that grow all the time.
+uint32_t RoomyCapacity(size_t count) {
+	return static_cast<uint32_t>(std::bit_ceil(std::max(count, size_t {16})));
+}
+
+// Image tables of one size that a program reads alike, such as those that its materials index, hold
+// each other's kinds sooner or later. Gives every one of them all the kinds that fit it and the
+// largest count of each. False, and nothing changes, if that binds too much. shapes keeps the new kinds.
+bool ShareKinds(const ResourcePlan& program, const ResourceSpecialization& merged,
+                const std::vector<TableKeys>&                             keys,
+                std::vector<std::vector<ChildKind<ResourceSpecialization::Image>>>& kinds,
+                std::deque<ResourceSpecialization::Image>&                shapes) {
+	constexpr size_t MaxShared = 2048;
+	const auto       words     = [&](uint32_t root) {
+		const auto* table = FindTable(keys, {.kind = 1u, .root = root});
+		return TableCapacity(table == nullptr || table->length == NoRoot ? 1u : table->length);
+	};
+	const auto alike = [&](uint32_t lhs, uint32_t rhs) {
+		const auto &a = program.info.images[lhs], &b = program.info.images[rhs];
+		return a.resource_class == b.resource_class && a.dimension == b.dimension &&
+		       a.mip_mode == b.mip_mode && a.r128 == b.r128 && a.depth_compare == b.depth_compare &&
+		       a.unfiltered_access_only == b.unfiltered_access_only && words(lhs) == words(rhs);
+	};
+	// What BuildResourceSpecialization asks of the entries of one table: they may differ in their
+	// numeric class, but not in how a texel is unpacked or in the layout of the coordinates.
+	const auto fits = [&](const ResourceSpecialization::Image& kind, uint32_t root) {
+		const auto& own   = merged.images[root];
+		const auto  is_2d = [](const ResourceSpecialization::Image& image) {
+			return !image.cube && (image.dimension == Decoder::ImageDimension::Dim2D ||
+			                       image.dimension == Decoder::ImageDimension::Dim2DArray);
+		};
+		return kind.conversion_format == own.conversion_format && kind.shader_swizzle == own.shader_swizzle &&
+		       kind.srgb_decode == own.srgb_decode && kind.mip_count == own.mip_count && !kind.fmask &&
+		       !kind.heap && ((kind.dimension == own.dimension && kind.cube == own.cube) ||
+		                      (is_2d(kind) && is_2d(own)));
+	};
+	const auto is_table = [&](uint32_t root) {
+		return merged.images[root].indirect_root == root && CanPad(merged.images[root]) &&
+		       program.info.images[root].resource_class == ImageResourceClass::Sampled;
+	};
+	auto   shared = kinds;
+	size_t total  = 0;
+	for (uint32_t root = 0; root < kinds.size(); ++root) {
+		for (uint32_t other = 0; other < kinds.size(); ++other) {
+			if (other == root || !is_table(root) || !is_table(other) || !alike(root, other)) continue;
+			for (const auto& kind: kinds[other]) {
+				if (!fits(*kind.shape, root)) continue;
+				auto& shape         = shapes.emplace_back(*kind.shape);
+				shape.indirect_root = root;
+				auto& mine          = KindOf(shared[root], shape);
+				mine.count          = std::max(mine.count, kind.count);
+			}
+		}
+		for (const auto& kind: shared[root]) total += RoomyCapacity(kind.count);
+	}
+	if (total > MaxShared) return false;
+	kinds = std::move(shared);
+	return true;
+}
+
 } // namespace
+
+uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
+	const auto& [buffers, images, samplers] = specialization;
+	constexpr size_t BufferWords = 8, ImageWords = 10, SamplerWords = 4;
+
+	static thread_local std::vector<uint32_t> words;
+	words.resize(3u + buffers.size() * BufferWords + images.size() * ImageWords +
+	             samplers.size() * SamplerWords);
+	auto*      next = words.data();
+	const auto put  = [&](auto... values) { ((*next++ = static_cast<uint32_t>(values)), ...); };
+	put(buffers.size(), images.size(), samplers.size());
+	// Field by field: padding differs, and a new field does not compile here.
+	for (const auto& [stride, format, swizzle, zero_stride, empty, root, offset, iterations]: buffers) {
+		put(stride, format, swizzle, zero_stride, empty, root, offset, iterations);
+	}
+	for (const auto& [numeric_class, dimension, mips, conversion, swizzle, srgb, root, offset, iterations,
+	                  cube, skip_degamma, fmask, heap]: images) {
+		put(numeric_class, dimension, mips, conversion, swizzle, srgb, root, offset, iterations,
+		    uint32_t {cube} | uint32_t {skip_degamma} << 1u | uint32_t {fmask} << 2u |
+		        uint32_t {heap} << 3u);
+	}
+	for (const auto& [root, offset, iterations, unnormalized]: samplers) {
+		put(root, offset, iterations, unnormalized);
+	}
+	EXIT_IF(next != words.data() + words.size());
+	return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+}
 
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
                           const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot) {
@@ -2379,7 +2470,10 @@ void MergeSpecializations(const ResourcePlan& program,
 		image.indirect_search_iterations = ImageResource::EitherDimension;
 	}
 	if (known.empty() && merged == specialization) return;
-	const auto pad = [](auto& ours, const auto& kinds) {
+	std::deque<ResourceSpecialization::Image> shapes;
+	const bool roomy = stand_ins && ShareKinds(program, merged, keys, image_kinds, shapes);
+	const auto pad = [&](auto& ours, const auto& kinds) {
+		constexpr bool images = std::is_same_v<decltype(ours), std::vector<ResourceSpecialization::Image>&>;
 		ours.resize(kinds.size());
 		for (uint32_t root = 0; root < kinds.size(); ++root) {
 			if constexpr (requires { ours[root].heap; }) {
@@ -2391,8 +2485,10 @@ void MergeSpecializations(const ResourcePlan& program,
 					continue;
 				}
 			}
-			for (const auto& kind: kinds[root])
-				ours.insert(ours.end(), CanPad(ours[root]) ? TableCapacity(kind.count) : kind.count, *kind.shape);
+			for (const auto& kind: kinds[root]) {
+				const auto room = images && roomy ? RoomyCapacity(kind.count) : TableCapacity(kind.count);
+				ours.insert(ours.end(), CanPad(ours[root]) ? room : kind.count, *kind.shape);
+			}
 		}
 	};
 	pad(merged.buffers, buffer_kinds);

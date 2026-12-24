@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -139,6 +140,13 @@ public:
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
+	// What the GPU thread does between two packets, or two draws of a run.
+	void ProcessBetweenPackets();
+	// Notes the draw for other threads to prepare, or returns false: then it has to be done now, with
+	// no draw left noted.
+	bool NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args);
+	// Records the noted draws. Anything but register packets has to call it first.
+	void RecordNotedDraws();
 	void SuspendPm4();
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
 	template <typename Dispatch>
@@ -179,6 +187,7 @@ private:
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
 	bool           m_needs_flush                 = false;
+	bool           m_context_changed             = true; // Since the last noted draw.
 };
 
 } // namespace Libs::Graphics

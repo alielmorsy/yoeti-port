@@ -7,6 +7,7 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
+#include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/runtimeLinker.h"
@@ -5990,6 +5991,71 @@ void TestStoreEmulation() {
 	}
 	std::printf("[host]    %-48s ok (%.2f us a store)\n", test, cost.count() / rounds);
 }
+
+Loader::CpuOnlyLoads g_loads;
+
+LONG CALLBACK LoadHandler(EXCEPTION_POINTERS* exception) {
+	const auto& record = *exception->ExceptionRecord;
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+	    !g_loads.Contains(exception->ContextRecord->Rip)) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	// As the exception handler of the linker does, with the address in place of the value.
+	Loader::X64InstructionEmulator::CompleteLoad(
+	    exception->ContextRecord, Loader::CpuOnlyLoads::LoadLength,
+	    static_cast<uint32_t>(record.ExceptionInformation[1]), 2);
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// Only the known code of the known version is found, and its load ends with the value in edx.
+void TestCpuOnlyLoads() {
+	const char*        test = "CpuOnlyLoads";
+	using Loads             = Loader::CpuOnlyLoads;
+	constexpr uint64_t size = 0x11de000, load = 0x11ddb62;
+	auto*              code = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+	auto* closed = static_cast<uint8_t*>(
+	    VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+	Check(test, code != nullptr && closed != nullptr, "failed to allocate the fixture");
+	std::ranges::copy(Loads::Store, code + 0x11dc04a);
+	std::ranges::copy(Loads::Load0, code + 0x11ddb3c);
+	std::ranges::copy(Loads::Load1, code + 0x11ddeef);
+	const auto base  = reinterpret_cast<uint64_t>(code);
+	const auto finds = [&](const char* title, const char* version, uint64_t bytes) {
+		Loads loads;
+		const bool found = loads.Find(title, version, code, bytes);
+		Check(test, found == loads.Contains(base + load), "the result");
+		Check(test, loads.Contains(base + load) == loads.Contains(base + 0x11ddf07), "both or none");
+		Check(test, !loads.Contains(base + load + 3) && !loads.Contains(base), "another address");
+		return loads.Contains(base + load);
+	};
+	Check(test, finds("PPSA26344", "01.512.000", size), "the known version");
+	Check(test, !finds("PPSA26344", "01.511.000", size), "another version");
+	Check(test, !finds("PPSA00001", "01.512.000", size), "another game");
+	Check(test, !finds("PPSA26344", "01.512.000", 0x11ddf09), "a program that ends too early");
+	for (const uint64_t changed: {0x11dc04d, 0x11ddb3c, 0x11ddb64, 0x11ddeef, 0x11ddf09}) {
+		code[changed] ^= 1;
+		Check(test, !finds("PPSA26344", "01.512.000", size), "changed code");
+		code[changed] ^= 1;
+	}
+
+	Check(test, g_loads.Find("PPSA26344", "01.512.000", code, size), "found again");
+	auto* handler = AddVectoredExceptionHandler(1, LoadHandler);
+	Check(test, handler != nullptr, "failed to install the load handler");
+	// uint64_t(record) in the host's calling convention around the load at its real address.
+	const std::array<uint8_t, 10> before {0x48, 0x89, 0xc8, 0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff};
+	const std::array<uint8_t, 4>  after {0x48, 0x89, 0xd0, 0xc3}; // mov rax, rdx; ret
+	std::ranges::copy(before, code + load - before.size());       // mov rax, rcx; mov rdx, -1
+	std::ranges::copy(after, code + load + Loads::LoadLength);
+	const auto run  = reinterpret_cast<uint64_t (*)(const uint8_t*)>(code + load - before.size());
+	const auto edx  = run(closed + 0x40);
+	const auto want = static_cast<uint32_t>(reinterpret_cast<uint64_t>(closed) + 0x70);
+	RemoveVectoredExceptionHandler(handler);
+	Check(test, edx == want, "the load's value, zero-extended");
+	VirtualFree(code, 0, MEM_RELEASE);
+	VirtualFree(closed, 0, MEM_RELEASE);
+	std::printf("[host]    %-48s ok\n", test);
+}
 #endif
 
 void TestCpuExtensionPatches() {
@@ -6697,6 +6763,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
 		RunTest(TestStoreEmulation);
+		RunTest(TestCpuOnlyLoads);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 #endif
@@ -6721,6 +6788,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestStoreEmulation);
+	RunTest(TestCpuOnlyLoads);
 #endif
 	RunTest(TestPackedReciprocalSquareRoot);
 	RunTest(TestPackedBitFieldExtract);

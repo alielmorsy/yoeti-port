@@ -1723,6 +1723,74 @@ Libs::Graphics::ShaderRecompiler::IR::DescriptorValue BufferDescriptor(uint32_t 
   return {.dwords = {0x1000u, stride << 16u, records, 0u}, .dword_count = 4u};
 }
 
+// Every field of a variant counts towards its hash, and nothing else does.
+void TestSpecializationHash() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourceSpecialization base;
+  base.buffers.resize(2);
+  base.images.resize(2);
+  base.samplers.resize(2);
+  std::vector<uint64_t> hashes{HashSpecialization(base), HashSpecialization({})};
+  const auto differs = [&](const char *what, auto &&change) {
+    auto other = base;
+    change(other);
+    Check(other != base, what);
+    hashes.push_back(HashSpecialization(other));
+  };
+  const auto fields = [&](const char *what, auto list) {
+    // In both entries, so that the place counts as well.
+    for (const size_t at : {size_t{0}, size_t{1}}) {
+      const auto each = [&](auto field) {
+        differs(what, [&](auto &other) {
+          auto &value = (other.*list)[at].*field;
+          using T = std::remove_reference_t<decltype(value)>;
+          value = static_cast<T>(static_cast<uint32_t>(value) ^ 1u);
+        });
+      };
+      if constexpr (std::is_same_v<decltype(list), decltype(&ResourceSpecialization::buffers)>) {
+        using B = ResourceSpecialization::Buffer;
+        each(&B::packed_stride), each(&B::descriptor_format), each(&B::descriptor_swizzle);
+        each(&B::zero_stride_oob), each(&B::scalar_empty), each(&B::indirect_root);
+        each(&B::indirect_mapping_offset), each(&B::indirect_search_iterations);
+      } else if constexpr (std::is_same_v<decltype(list), decltype(&ResourceSpecialization::images)>) {
+        using I = ResourceSpecialization::Image;
+        each(&I::numeric_class), each(&I::dimension), each(&I::mip_count);
+        each(&I::conversion_format), each(&I::shader_swizzle), each(&I::srgb_decode);
+        each(&I::indirect_root), each(&I::indirect_mapping_offset);
+        each(&I::indirect_search_iterations), each(&I::cube), each(&I::skip_degamma);
+        each(&I::fmask), each(&I::heap);
+      } else {
+        using S = ResourceSpecialization::Sampler;
+        each(&S::indirect_root), each(&S::indirect_mapping_offset);
+        each(&S::indirect_search_iterations), each(&S::force_unnormalized);
+      }
+    }
+  };
+  fields("buffer field", &ResourceSpecialization::buffers);
+  fields("image field", &ResourceSpecialization::images);
+  fields("sampler field", &ResourceSpecialization::samplers);
+  differs("buffer count", [](auto &other) { other.buffers.emplace_back(); });
+  differs("image count", [](auto &other) { other.images.pop_back(); });
+  differs("sampler count", [](auto &other) { other.samplers.clear(); });
+  std::ranges::sort(hashes);
+  Check(std::ranges::adjacent_find(hashes) == hashes.end(), "two variants have the same hash");
+
+  // Padding is not part of a variant.
+  auto copy = base;
+  for (auto &image : copy.images) {
+    const auto value = image;
+    std::memset(static_cast<void *>(&image), 0xa5, sizeof(image));
+    auto &[a, b, c, d, e, f, g, h, i, j, k, l, m] = image;
+    a = value.numeric_class, b = value.dimension, c = value.mip_count;
+    d = value.conversion_format, e = value.shader_swizzle, f = value.srgb_decode;
+    g = value.indirect_root, h = value.indirect_mapping_offset;
+    i = value.indirect_search_iterations, j = value.cube, k = value.skip_degamma;
+    l = value.fmask, m = value.heap;
+  }
+  Check(copy == base && HashSpecialization(copy) == HashSpecialization(base),
+        "padding changed the hash of a variant");
+}
+
 void TestEmptyBufferSharesModule() {
   using namespace Libs::Graphics;
   using namespace Libs::Graphics::ShaderRecompiler::IR;
@@ -2072,6 +2140,41 @@ void TestMixedTablesShareModule() {
       Check(snapshots[i].images.size() == merged.images.size() && read(merged, snapshots[i]) == wanted,
             "a key of a mixed table found another image");
     }
+    // With room for what other tables hold, a table may take over the kinds and size of its neighbor.
+    for (auto &image : plan.info.images) image.resource_class = ImageResourceClass::Sampled;
+    ResourceSnapshot few_snapshot, many_snapshot, next, larger;
+    const auto few = variant({"FF", "F"}, few_snapshot);
+    const auto many = variant({"UFFFFFFFFFFFFFFFFFFF", "FFFFFFFFFFFFFFFFFFFF"}, many_snapshot);
+    const auto swapped = variant({"FFFFFFFFFFFFFFFFFFFF", "UUUFFFFFFFFFFFFFFFFF"}, next);
+    const auto grown = variant({"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "F"}, larger);
+    auto roomy = many;
+    const std::array one{&few};
+    MergeSpecializations(plan, one, &many_snapshot, roomy, true);
+    // For both tables, 16 integer images and 32 float ones.
+    Check(roomy.images.size() == 2u + 2u * 48u && ServesSpecialization(plan, roomy, few, &few_snapshot) &&
+              ServesSpecialization(plan, roomy, many, &many_snapshot) &&
+              ServesSpecialization(plan, roomy, swapped, &next) && !ServesSpecialization(plan, roomy, grown, &larger),
+          "tables that are read alike did not get the same room");
+    const auto wanted = read(swapped, next);
+    FitSnapshot(plan, roomy, swapped, next);
+    Check(read(roomy, next) == wanted, "a key of a table with shared kinds found another image");
+    // Nor do tables take over what they could not hold themselves: texels that are unpacked in
+    // another way, or other coordinates.
+    for (const bool converted : {false, true}) {
+      auto mixed = many;
+      for (auto &image : mixed.images) {
+        if (image.indirect_root != 1u) continue;
+        if (converted) image.conversion_format = Prospero::BufferFormat::k5_6_5UNorm;
+        else image.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+      }
+      MergeSpecializations(plan, one, &many_snapshot, mixed, true);
+      Check(mixed.images.size() == 2u + 16u + 32u + 32u, "a table got a kind that does not fit it");
+    }
+    // Tables that the program reads in other ways keep to their own kinds.
+    plan.info.images[1].depth_compare = true;
+    auto apart = many;
+    MergeSpecializations(plan, one, &many_snapshot, apart, true);
+    Check(apart.images.size() == 2u + 16u + 32u + 32u, "tables that are read differently shared kinds");
   }
 }
 
@@ -2357,6 +2460,7 @@ int main() {
   TestSignedStorageSpecialization();
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
+  TestSpecializationHash();
   TestEmptyBufferSharesModule();
   TestRuntimeStrideSharesModule();
   TestTableCapacitySharesModule();

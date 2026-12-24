@@ -30,6 +30,7 @@ struct GraphicContext;
 struct DrawCallInfo;
 struct DrawEmitInfo;
 struct DrawIndexBufferSource;
+struct NotedDraw;
 class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
@@ -283,8 +284,9 @@ public:
 
 private:
 	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
-	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
-	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+	// noted is what other threads may have prepared of the draw.
+	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args, NotedDraw* noted = nullptr);
+	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args, NotedDraw* noted = nullptr);
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
@@ -300,7 +302,7 @@ private:
 	[[nodiscard]] bool CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                    const DrawEmitInfo& emit, const DrawRenderState& state);
 	[[nodiscard]] bool PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
-	                                          DrawRenderState& state);
+	                                          DrawRenderState& state, NotedDraw* noted);
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);

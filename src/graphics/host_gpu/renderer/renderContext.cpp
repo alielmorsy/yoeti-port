@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -44,6 +46,13 @@ void RenderContext::WarmUpShaders(std::stop_token stop) {
 	log_heap("after");
 }
 
+// Threads that prepare draws beside the GPU thread. The game keeps the other cores busy.
+// Temporary, for measuring: KYTY_DRAW_THREADS=<n>, 0 for none.
+static uint32_t DrawThreads() {
+	const char* env = std::getenv("KYTY_DRAW_THREADS");
+	return env != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(env), 0, 6)) : 3u;
+}
+
 RenderContext::~RenderContext() {
 	ShutdownGpu();
 	m_command_scheduler.Shutdown();
@@ -52,13 +61,18 @@ RenderContext::~RenderContext() {
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
-	m_gpu       = std::make_unique<GuestGpu>(*this);
+	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr &&
+	                                        !m_command_scheduler.ParallelCpEnabled()) {
+		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
+	}
+	m_gpu = std::make_unique<GuestGpu>(*this);
 }
 
 void RenderContext::ShutdownGpu() {
 	if (m_gpu != nullptr) {
 		m_gpu->Shutdown();
 		m_gpu.reset();
+		m_draw_runs.reset();
 	}
 	if (m_video_out != nullptr) {
 		if (m_command_scheduler.Active()) {
@@ -91,7 +105,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return true;
 	}
 	if (access == PageFaultAccess::Write) {
-		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
+		m_buffer_cache.HandleWriteFault(fault_vaddr);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
@@ -119,40 +133,24 @@ bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept 
 	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1)) {
 		return false;
 	}
-	// Each store faults, so many of them cost as much as one wait, which opens the page and its
-	// neighbours. An instruction that ran into the limit, as a copy loop does, waits at once for a
-	// while. The site table is only a hint, so its races do no harm.
-	constexpr uint32_t                  MaxStores = 512;
-	constexpr std::chrono::milliseconds Window {16};
-	constexpr std::chrono::seconds      Rest {2};
-	using Clock = std::chrono::steady_clock;
-	struct Site {
-		std::atomic<uint64_t>          pc {0};
-		std::atomic<Clock::time_point> until;
-	};
-	static std::array<Site, 256>   sites;
-	thread_local Clock::time_point start;
-	thread_local uint32_t          stores = 0;
-	auto&                          stats  = PerfDiag::GetStats();
-	auto&                          site   = sites[(pc ^ (pc >> 8u)) % sites.size()];
-	const auto                     now    = Clock::now();
+	static StoreLimit               limit;
+	thread_local StoreLimit::Thread thread;
+	auto&                           stats = PerfDiag::GetStats();
 	stats.host_store_faults.fetch_add(1, std::memory_order_relaxed);
-	if (now - start > Window) {
-		start  = now;
-		stores = 0;
+	switch (limit.Choose(thread, pc, StoreLimit::Clock::now(),
+	                     [&] { return m_buffer_cache.GpuWritesFinished(fault_vaddr); })) {
+		case StoreLimit::Way::InPlace: return true;
+		case StoreLimit::Way::KeptInPlace:
+			stats.host_store_kept.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		case StoreLimit::Way::ReadFinished:
+			stats.host_store_finished.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		case StoreLimit::Way::Wait:
+			stats.host_store_waits.fetch_add(1, std::memory_order_relaxed);
+			return false;
 	}
-	const bool resting = site.pc.load(std::memory_order_relaxed) == pc &&
-	                     now < site.until.load(std::memory_order_relaxed);
-	if (resting || ++stores > MaxStores) {
-		if (!resting) {
-			site.pc.store(pc, std::memory_order_relaxed);
-			site.until.store(now + Rest, std::memory_order_relaxed);
-		}
-		stores = 0;
-		stats.host_store_bulk.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-	return true;
+	return false;
 }
 
 bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
@@ -191,6 +189,40 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
 	return true;
+}
+
+bool RenderContext::ClosesPagesAhead() {
+	const char* env = std::getenv("KYTY_CLOSE_PAGES");
+	return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+void RenderContext::StoreOwn(uint64_t vaddr, const void* data, uint64_t size) {
+	// An odd stamp: stores to the page trap, and none of its bytes are GPU-written.
+	const bool closed = ((m_page_manager.Stamp(vaddr) | m_page_manager.Stamp(vaddr + size - 1u)) & 1u) != 0;
+	if (!closes_pages_ahead || !closed || !IsMapped(vaddr, size) || m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
+	    !LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
+		LibKernel::Memory::StoreOnce(reinterpret_cast<void*>(vaddr), data, size);
+		return;
+	}
+	// As for a write fault.
+	m_buffer_cache.NoteOwnStore(vaddr, size);
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	m_image_heap.InvalidateMemory(vaddr, size);
+}
+
+void RenderContext::CloseWrittenPages() {
+	const auto pages = m_buffer_cache.TakeFaultedPages();
+	if (!closes_pages_ahead) {
+		return;
+	}
+	pages.ForEach([this](uint64_t begin, uint64_t end) {
+		// Locked for one run at a time, so that mapping memory waits only briefly.
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.ForEachInRange(begin, end - begin, [this](uint64_t first, uint64_t last) {
+			m_buffer_cache.CloseAhead(first, last - first);
+		});
+	});
 }
 
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
@@ -243,6 +275,8 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
 		}
+		// The read-ahead helper can close a page as long as it counts as mapped.
+		m_buffer_cache.ForgetClosedPages(vaddr, size);
 		m_buffer_cache.DropHostStores(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
@@ -279,6 +313,7 @@ void RenderContext::RunGarbageCollector() {
 	}
 	double diag_sec = 0.0;
 	if (PerfDiag::TakePrintInterval(diag_sec)) {
+		if (m_draw_runs) m_draw_runs->CollectCounts();
 		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
 		CommandRecorder::Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
 		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);

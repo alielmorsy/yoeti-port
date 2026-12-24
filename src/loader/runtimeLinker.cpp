@@ -21,10 +21,12 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/symbolDatabase.h"
+#include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -36,6 +38,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <string>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -624,6 +627,8 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+static CpuOnlyLoads g_cpu_only_loads;
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -664,6 +669,19 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length,
 			                                             static_cast<uint32_t>(value));
 			return true;
+		}
+		if (access == GpuAccess::Read && g_cpu_only_loads.Contains(info->exception_address))
+		    [[unlikely]] {
+			uint32_t value = 0;
+			if (Libs::LibKernel::Memory::TryReadBacking(info->access_violation_vaddr, &value,
+			                                            sizeof(value))) [[likely]] {
+				Libs::Graphics::PerfDiag::GetStats().cpu_only_loads.fetch_add(
+				    1, std::memory_order_relaxed);
+				constexpr uint8_t edx = 2;
+				Loader::X64InstructionEmulator::CompleteLoad(
+				    info->native_context, CpuOnlyLoads::LoadLength, value, edx);
+				return true;
+			}
 		}
 		if (access == GpuAccess::Write &&
 		    Libs::LibKernel::Memory::CanStoreInPlace(info->exception_address,
@@ -1316,6 +1334,19 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		if (!GamePatch::Apply(game_patch, m_programs.empty() ? nullptr : m_programs.front(),
 		                      m_programs)) {
 			EXIT("Failed to apply game cheat\n");
+		}
+	}
+	// Off until a run has compared every value with the one a copy brings: KYTY_EMITTER_LOADS=1.
+	const char* emitter_loads = std::getenv("KYTY_EMITTER_LOADS");
+	if (std::string title_id, version;
+	    emitter_loads != nullptr && std::strcmp(emitter_loads, "0") != 0 && !m_programs.empty() &&
+	    SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    SystemContentParamSfoGetString("APP_VER", &version)) {
+		const auto* game = m_programs.front();
+		if (g_cpu_only_loads.Find(title_id, version,
+		                          reinterpret_cast<const uint8_t*>(game->base_vaddr),
+		                          game->mapped_size)) {
+			Log::WriteToConsoleAndLog("Game: reads its emitter table sizes without a wait.\n");
 		}
 	}
 	CreateThreadTls();

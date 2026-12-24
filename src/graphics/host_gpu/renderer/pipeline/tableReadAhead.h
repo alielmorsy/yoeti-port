@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -43,6 +44,9 @@ public:
 		uint32_t (*stamp)(uint64_t address)             = LibKernel::Memory::WatchedPageStamp;
 		bool (*holds)(uint64_t address, uint32_t stamp) = LibKernel::Memory::HasPageStamp;
 		uint32_t (*mappings)()                          = LibKernel::Memory::MappingEpoch;
+		// Helper, before it reads a list: closes the pages the guest wrote for it, so their stamps
+		// hold and the GPU thread finds them closed.
+		void (*close_written)()                         = LibKernel::Memory::CloseWrittenPages;
 	};
 
 	struct Counts {
@@ -62,8 +66,27 @@ public:
 
 	class List;
 
-	// check: the GPU thread also does the work itself and compares.
-	TableReadAhead(const Memory& memory, bool check);
+	// Where a draw or dispatch stands in the lists, which with the stage names its results.
+	struct Place {
+		List*           list   = nullptr;
+		const uint32_t* packet = nullptr;
+	};
+	struct Range {
+		uint64_t address = 0;
+		uint32_t count   = 0; // Words, within one page if there is a stamp.
+		uint32_t stamp   = 0; // Of the page, from before the words were read.
+	};
+	// What a thread that takes results keeps between them.
+	struct Taker {
+		Counts              counts;
+		uint32_t            taken      = 0;
+		const ResourcePlan* known_plan = nullptr; // Of the last result used, whose shader is known.
+		uint64_t            known_base = 0;
+	};
+
+	// check: the GPU thread also does the work itself and compares. Other threads that take results
+	// hold readers shared meanwhile.
+	TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers = nullptr);
 	~TableReadAhead();
 	KYTY_CLASS_NO_COPY(TableReadAhead);
 
@@ -76,11 +99,38 @@ public:
 	void Begin(List* list) { m_list = list; }
 	void End(bool complete);
 	void NextPacket(const uint32_t* packet, uint32_t opcode);
+	[[nodiscard]] Place Here() const;
+	// Goes back to a draw of the list whose packet was passed over, and forth again.
+	void GoTo(const Place& place);
 	void NextBuffer(bool beside_gpu_written, bool gpu_written);
 	// Fills resources and specialization as MaterializeResources would, or returns false.
 	// Acquires the image heaps of the stage from runtime.image_heap, as the materialization does.
+	// hash receives HashSpecialization of the specialization, which saves reading it to compare.
 	bool Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
-	          Specialization& specialization);
+	          Specialization& specialization, uint64_t* hash = nullptr);
+	// What was read for a result that another thread took.
+	struct Origin {
+		std::vector<Range> held; // On pages with a stamp, which was current when it was taken.
+		// On pages with GPU-written bytes. Only the GPU thread knows which bytes those are, so nobody
+		// compared these words yet.
+		std::vector<Range>    open;
+		std::vector<uint32_t> open_words;
+		uint32_t              mappings = 0; // As the stamps need it.
+
+		void Clear() {
+			held.clear();
+			open.clear();
+			open_words.clear();
+		}
+	};
+	// The same on any thread, for stages without image heaps. Without a result it could use, it
+	// changes nothing, and the GPU thread finds the result as it was.
+	bool TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
+	               const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
+	               Origin& read, uint64_t* hash = nullptr);
+	// GPU thread: false if what was read is known to have changed. Words on pages that have no stamp
+	// and that the GPU did not write were compared when the result was taken, and are not again.
+	[[nodiscard]] bool Holds(const Origin& read) const;
 	// The source to put between a materialization and the resident heaps, so that the helper learns
 	// what they are.
 	ShaderRecompiler::IR::ImageHeapSource* Observe(ShaderRecompiler::IR::ImageHeapSource* heaps) {
@@ -93,6 +143,8 @@ public:
 	[[nodiscard]] bool Checks() const { return m_check; }
 	// GPU thread: the counts since the last call.
 	Counts TakeCounts();
+	// GPU thread, while no other thread takes results: adds the counts of one that did.
+	void   AddCounts(Taker& taker);
 	void   DumpDiagStats(FILE* out, double seconds);
 
 private:
@@ -127,6 +179,11 @@ private:
 	static constexpr uint32_t ResultSlots = 1u << 15u, ResultProbes = 16;
 
 	void    Run(const std::stop_token& stop);
+	// AcquireHeaps for the GPU thread; without, a result with heaps is left alone.
+	template <bool GpuThread>
+	bool    TakeResult(const Place& place, Taker& taker, const ResourcePlan& plan,
+	                   const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
+	                   Origin* read, uint64_t* hash);
 	bool    ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
 	                   uint32_t depth, const std::stop_token& stop);
 	void    ReadStage(List& list, const Registers& registers, const uint32_t* packet,
@@ -158,15 +215,13 @@ private:
 	Observer              m_observer {*this};
 
 	List*          m_list = nullptr;
-	Counts         m_counts;
-	uint32_t       m_tick_taken = 0;
-	const ResourcePlan* m_known_plan = nullptr; // Of the last result used, whose shader is known.
-	uint64_t            m_known_base = 0;
+	Taker          m_taker;
 	Snapshot       m_check_resources;
 	Specialization m_check_specialization;
 	// Programs of one shader that differ in other state usually have the same plan: the plan the
-	// helper uses for it, or itself.
+	// helper uses for it, or itself. The GPU thread adds, with m_readers held.
 	std::unordered_map<const ResourcePlan*, const ResourcePlan*> m_same_plan;
+	std::shared_mutex* const                                     m_readers;
 	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
 
 	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue.

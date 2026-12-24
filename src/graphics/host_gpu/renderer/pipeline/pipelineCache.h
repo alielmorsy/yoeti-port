@@ -18,16 +18,19 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <stop_token>
 #include <thread>
@@ -134,6 +137,7 @@ struct ShaderModule {
 	mutable vk::ShaderModule                     module = nullptr;
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
+	uint64_t                                     specialization_hash = 0; // HashSpecialization
 	std::vector<uint32_t>                        function_code;
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
@@ -193,8 +197,21 @@ private:
 	std::jthread m_thread;
 };
 
-// The owning renderer serializes access, including saves while the GPU is running.
+// The registers a draw uses.
+struct DrawRegisters {
+	HW::Context&    context;
+	HW::UserConfig& user_config;
+	HW::Shader&     shaders;
+};
+
+// The owning renderer serializes access, including saves while the GPU is running. Only
+// FindGraphicsPrograms runs beside it.
 class PipelineCache {
+	struct Program;
+	struct ProgramKey;
+	// An entry of m_program_cache; it stays where it is.
+	using ProgramEntry = std::pair<const ProgramKey, Program>;
+
 public:
 	// Without a shader store or shader list path nothing is kept across runs.
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
@@ -254,8 +271,43 @@ public:
 		}
 	};
 
+	// What the stages of a draw read, for a state that FindGraphicsPrograms filled.
+	struct DrawTables {
+		struct Stage {
+			ShaderRecompiler::IR::ResourceSnapshot       resources;
+			ShaderRecompiler::IR::ResourceSpecialization specialization;
+			TableReadAhead::Origin                       read;
+			const ShaderModule*                          module = nullptr; // Null without the rest.
+		};
+		Stage    vertex, pixel;
+		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
+	};
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// Uses the pixel stage of the tables, if there are any and it still holds.
+	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+	                         DrawTables* tables = nullptr);
+
+	// What a thread keeps between its calls of FindGraphicsPrograms.
+	class Finder;
+	[[nodiscard]] std::unique_ptr<Finder> NewFinder() const;
+	// As GetGraphicsPrograms for the draw at the place, but on any thread and without changing
+	// anything shared. False if only GetGraphicsPrograms can do it, for which the tables may hold the
+	// pixel stage all the same. The caller holds Readers shared.
+	// The state must be new or filled by this function before.
+	[[nodiscard]] bool FindGraphicsPrograms(const DrawRegisters&         registers,
+	                                        const TableReadAhead::Place& place, Finder& finder,
+	                                        DrawTables& tables, DrawRenderState& state);
+	// GPU thread, before the draw is recorded: does what FindGraphicsPrograms had to leave out. False
+	// if TableReadAhead::Holds sees that the guest wrote to the tables since. The words that describe
+	// vertex attributes and buffers are not looked at again: nothing between the draws of a run tells
+	// the guest that it may rewrite what they read.
+	[[nodiscard]] bool FinishGraphicsPrograms(DrawTables& tables, const DrawRenderState& state) const;
+	// The same for one stage.
+	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
+	[[nodiscard]] std::shared_mutex& Readers() const { return m_readers; }
+	// GPU thread, while the finder is not in use.
+	void AddCounts(Finder& finder);
 	// Null skips the dispatch.
 	// With missing, a program known to need GPU-written words may return null and list them there,
 	// having changed nothing. The caller tries again once the host can read them.
@@ -280,13 +332,13 @@ private:
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		std::vector<ShaderModule>                    modules;
+		std::deque<ShaderModule>                     modules; // They stay where they are.
 		bool                                         skip_dispatch = false;
 		bool                                         needs_readbacks = false; // Seen to wait for them.
 		// A search for a module that serves another variant, everything it depended on, and the module
 		// it found. No module had the variant itself.
 		struct Served {
-			ShaderRecompiler::IR::ResourceSpecialization wanted;
+			uint64_t                                     wanted = 0; // HashSpecialization
 			std::vector<uint32_t>                        inputs; // ServingInputs
 			ShaderRecompiler::IR::PushData::Window       push_data;
 			size_t                                       modules = 0; // As many as there were.
@@ -297,14 +349,23 @@ private:
 		size_t                                       next_served = 0;
 		std::vector<uint32_t>                        serving_inputs; // Scratch.
 		size_t                                       last_module = 0; // Found last by its own variant.
+		// Any thread: the module for a specialization and its hash if that is known, with the snapshot
+		// made to fit it. inputs is scratch.
+		template <bool HasCalls>
+		const ShaderModule*
+		FindKnownModule(ShaderRecompiler::IR::PushData::Window                push_data,
+		                const ShaderRecompiler::IR::ResourceSpecialization&   wanted, uint64_t hash,
+		                ShaderRecompiler::IR::ResourceSnapshot& snapshot, size_t& last,
+		                std::vector<uint32_t>& inputs) const;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
-		// materialized: resources and specialization are current already.
-		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-		                         ShaderRecompiler::IR::PushData::Window  push_data,
-		                         bool                                    materialized = false);
+		// With a hash, resources and specialization are current already, and it is that of the latter.
+		const ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
+		                               ShaderRecompiler::IR::PushData::Window  push_data,
+		                               std::shared_mutex&                      readers,
+		                               std::optional<uint64_t>                 known_hash = {});
 		// Whether a module may serve other variants than its own.
 		[[nodiscard]] bool SharesModules() const;
 		// Makes a new variant's module serve later variants too.
@@ -319,9 +380,6 @@ private:
 
 		bool operator==(const ProgramKey&) const = default;
 	};
-
-	// An entry of m_program_cache; it stays where it is.
-	using ProgramEntry = std::pair<const ProgramKey, Program>;
 
 	// The pixel stage of the last draw that had one: the registers its input info follows from,
 	// compared and copied as bytes, and what they gave. Draws in a row mostly differ in user data.
@@ -350,6 +408,23 @@ private:
 		              ShaderPixelParameterMode mode);
 	};
 
+public:
+	class Finder {
+		friend class PipelineCache;
+
+		ProgramKey             key;
+		LastPixel              last_pixel;
+		std::vector<uint32_t>  serving_inputs;
+		TableReadAhead::Taker  taker;
+		// The module of a program found last by its own variant, in a slot picked by the program.
+		struct Last {
+			const Program* program = nullptr;
+			size_t         module  = 0;
+		};
+		std::array<Last, 1024> last;
+	};
+
+private:
 	// Variants of one source share a bucket; ProgramKey equality compares the state.
 	struct ProgramKeyHash {
 		std::size_t operator()(const ProgramKey& key) const { return key.hash; }
@@ -398,6 +473,9 @@ private:
 
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
+	// FindGraphicsPrograms reads the programs with this held shared. The GPU thread, which alone
+	// changes them, holds it while it adds a program, a module or a known variant.
+	mutable std::shared_mutex              m_readers;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
@@ -437,6 +515,16 @@ private:
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
+	// Fills the state from the registers and calls program(params, input info, push data, known) for
+	// each stage, which returns its module. False without all of them.
+	template <bool GpuThread, typename GetStageProgram>
+	bool PrepareGraphicsStages(const DrawRegisters& registers, DrawRenderState& state,
+	                           LastPixel& last_pixel, GetStageProgram&& program);
+	template <typename InputInfo>
+	const ShaderModule* FindProgram(const ShaderParams& params, InputInfo& input_info,
+	                                ShaderRecompiler::IR::PushData::Window& push_data,
+	                                ProgramEntry** known, const TableReadAhead::Place& place,
+	                                Finder& finder, DrawTables::Stage& tables);
 	// With known, *known is the entry of the same shader and static state, or null, which sets it.
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,

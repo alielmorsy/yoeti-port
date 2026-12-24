@@ -32,6 +32,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1768,6 +1769,7 @@ struct SharedModule {
   std::vector<const ShaderRecompiler::IR::ResourceSpecialization *> known;
   std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
   bool vertex = false; // By the rules of a vertex program.
+  bool stand_ins = false; // By those for Ghost of Yotei.
 };
 
 std::array<u32, 64> MakeNativeUserData(const std::array<u32, 64> *source) {
@@ -2115,7 +2117,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64,
     const auto wanted = specialization;
     if (shared->vertex) resource_plan.stage = ShaderType::Vertex;
     if (!shared->specialization) {
-      MergeSpecializations(resource_plan, shared->known, &resources, specialization);
+      MergeSpecializations(resource_plan, shared->known, &resources, specialization, shared->stand_ins);
       shared->specialization = specialization;
     }
     specialization = *shared->specialization;
@@ -8440,6 +8442,39 @@ public:
           "a write fault on a page the CPU keeps rewriting was not uploaded");
     }
     snapshot_of(cache.GetBuffer(low), 8, 8);
+
+    // A page the guest wrote is closed ahead of its upload, which still takes it.
+    const auto closed = [&] { return (context.GetPageManager().Stamp(base) & 1u) != 0; };
+    Require(name, "guest write",
+            context.HandleFault(PageFaultAccess::Write, base + 8) && !closed(),
+            "a write fault did not open its page");
+    context.closes_pages_ahead = true;
+    context.CloseWrittenPages();
+    Require(name, "closed ahead",
+            closed() && cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+            "a written page was not closed, or not kept for its upload");
+    context.PrepareBda();
+    Require(name, "upload of a closed page",
+            closed() && !cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+            "a page closed ahead was not uploaded, or opened");
+    // Unmapping must not leave a page closed.
+    Require(name, "second write", context.HandleFault(PageFaultAccess::Write, base + 8),
+            "a page closed ahead cannot be written again");
+    context.CloseWrittenPages();
+    context.UnmapMemory(base, page);
+    Require(name, "unmapped", !closed(), "unmapping left a page closed");
+    context.MapMemory(base, page);
+    context.PrepareBda();
+
+    // The GPU thread's own store leaves its page closed and is uploaded.
+    const u32 label = 0x600d1abeu;
+    context.StoreOwn(base + 12, &label, sizeof(label));
+    Require(name, "own store",
+            words[3] == label && closed() && cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+            "an own store was lost, opened its page or was not kept for the upload");
+    context.PrepareBda();
+    Require(name, "own store upload", !cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+            "an own store was not uploaded");
 
     vk::BufferMemoryBarrier barrier{};
     barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -51137,8 +51172,11 @@ void CheckSharedImageTables(VulkanHarness &vulkan) {
     std::vector<std::vector<u32>> results;
     SharedModule shared;
     std::vector<u32> shared_spirv;
-    for (const bool share : {false, true}) {
+    for (const u32 mode : {0u, 1u, 2u}) {
+      const bool share = mode != 0u;
       if (share) {
+        shared = {.stand_ins = mode == 2u};
+        shared_spirv.clear();
         // The table that starts the module is not the largest, and one variant is new to it.
         for (size_t i = 1; i + 1u < own.size(); ++i) shared.known.push_back(&own[i].specialization);
       }
@@ -55893,6 +55931,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 }
 
 #include "OptStateTests.inc"
+#include "DrawRunsTests.inc"
 
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
 // Float) share a vertex module; each draw's pipeline holds its own format.
@@ -56030,6 +56069,18 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     RenderContext context(vulkan.RuntimeContext(), store, true, list);
     auto &pipelines = context.GetPipelineCache();
     Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
+    // A lookup by a wrong hash still finds a module that serves the variant, only later.
+    const auto check_hashes = [&](const char *which) {
+      Require(name, which,
+              std::ranges::all_of(PipelineCacheTestAccess::Modules(pipelines),
+                                  [](const ShaderModule *module) {
+                                    return module->specialization_hash ==
+                                           ShaderRecompiler::IR::HashSpecialization(
+                                               module->specialization);
+                                  }),
+              "a module does not have the hash of its variant");
+    };
+    check_hashes("loaded variant hashes");
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
     context.GetGpu().SendCommandSync([&] {
@@ -56063,6 +56114,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     });
     context.ShutdownGpu();
     LibKernel::Memory::InstallGpuResources(nullptr);
+    check_hashes("variant hashes");
     session.compiled = PipelineCacheTestAccess::Compiled(pipelines);
     session.pipelines = PipelineCacheTestAccess::Pipelines(pipelines);
     return session;
@@ -63027,6 +63079,11 @@ int main(int argc, char **argv) {
     CheckSharedGraphicsModules(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
+    VulkanHarness vulkan;
+    CheckDrawRuns(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
     VulkanHarness vulkan;
     CheckDrawState(vulkan);
@@ -64475,6 +64532,7 @@ int main(int argc, char **argv) {
   CheckGraphicsPushDataModules(vulkan);
   CheckSharedGraphicsModules(vulkan);
   CheckDrawState(vulkan);
+  CheckDrawRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   vulkan.CheckOrderedDispatch();
