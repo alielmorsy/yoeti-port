@@ -251,6 +251,14 @@ TEST(DlssTest, CreationSetsTheModeAndFlags) {
 	EXPECT_EQ(values["VisibilityNodeMask"], Value(1u));
 	EXPECT_EQ(values["Width"], Value(2227u));
 	EXPECT_EQ(values["Height"], Value(1252u));
+	// Presets L and M, chosen or by default, take the largest size instead.
+	for (const auto& [mode, preset, width]:
+	     std::initializer_list<std::tuple<int, uint32_t, uint32_t>> {
+	         {2, 12, 2560}, {2, 13, 2560}, {0, 0, 2560}, {3, 0, 2560}, {2, 0, 2227}, {0, 11, 2227}}) {
+		Recorder other;
+		Dlss::SetCreation(other, {3840, 2160, 0, mode, 1707, 960, 2560, 1440, 2227, 1252}, preset);
+		EXPECT_EQ(other.values["Width"], Value(width)) << "mode " << mode << " preset " << preset;
+	}
 	EXPECT_EQ(values["OutWidth"], Value(3840u));
 	EXPECT_EQ(values["OutHeight"], Value(2160u));
 	EXPECT_EQ(values["PerfQualityValue"], Value(2));

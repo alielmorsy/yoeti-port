@@ -341,6 +341,9 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 	const auto  image     = [&](size_t index) { return resources.images[index].dwords.data(); };
 	switch (info.shader_hash) {
 		case Fsr3::PREPARE_INPUTS: {
+			// A request still here met no accumulate pass that DLSS replaces, such as the sharpening
+			// one, so FSR3 needs all of its passes again.
+			m_fsr3_replaced &= !m_fsr3_request.has_value();
 			m_fsr3_request.reset();
 			Fsr3::Constants constants;
 			const auto      address =
@@ -366,6 +369,9 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 			// Both passes read the color image, so their bindings are in the expected order.
 			if (request && std::equal(request->input, request->input + 8, image(6))) {
 				std::copy_n(image(9), 8, request->output);
+				if (!m_fsr3_replaced) {
+					request->flags |= Pssr::kReset; // DLSS missed at least the last frame.
+				}
 				buffer.EndRendering();
 				auto&      timer = m_context.GetCommandScheduler().GetGpuTimer();
 				const auto span  = timer.BeginSpan(info.shader_hash, true);

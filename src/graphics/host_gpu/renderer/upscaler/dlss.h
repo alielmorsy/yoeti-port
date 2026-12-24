@@ -71,7 +71,7 @@ struct Creation {
 	uint32_t min_height;
 	uint32_t max_width;
 	uint32_t max_height;
-	// The mode's optimal size, which a DLSS feature is created with. FSR has none.
+	// The mode's optimal size, which most DLSS presets are created with. FSR has none.
 	uint32_t optimal_width  = 0;
 	uint32_t optimal_height = 0;
 

@@ -32,7 +32,12 @@ constexpr int         ENGINE_CUSTOM  = 0;
 constexpr int         SUPER_SAMPLING = 1;
 constexpr const char* PROJECT_ID     = "a10e2777-9818-4681-b625-25d71ae45d72";
 
-constexpr int DLAA = 5; // the last quality mode; it renders at the output size
+constexpr int PERFORMANCE       = 0;
+constexpr int ULTRA_PERFORMANCE = 3;
+constexpr int DLAA              = 5; // the last quality mode; it renders at the output size
+
+constexpr uint32_t PRESET_L = 12;
+constexpr uint32_t PRESET_M = 13;
 
 // Feature creation flags.
 constexpr int IS_HDR         = 1 << 0;
@@ -227,8 +232,13 @@ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t prese
 	}
 	parameters.Set("CreationNodeMask", 1u);
 	parameters.Set("VisibilityNodeMask", 1u);
-	parameters.Set("Width", creation.optimal_width);
-	parameters.Set("Height", creation.optimal_height);
+	// Presets L and M, the defaults of (Ultra) Performance, reallocate and stall when a frame is
+	// larger than the creation size (guide 3.2.2.1). The others want the optimal size (3.2.2).
+	const bool largest = preset == PRESET_L || preset == PRESET_M ||
+	                     (preset == 0 && (creation.mode == PERFORMANCE ||
+	                                      creation.mode == ULTRA_PERFORMANCE));
+	parameters.Set("Width", largest ? creation.max_width : creation.optimal_width);
+	parameters.Set("Height", largest ? creation.max_height : creation.optimal_height);
 	parameters.Set("OutWidth", creation.output_width);
 	parameters.Set("OutHeight", creation.output_height);
 	parameters.Set("PerfQualityValue", creation.mode);
