@@ -27,6 +27,25 @@
 
 namespace Libs::Graphics {
 
+// Every VkDeviceMemory in a device-local type gets the highest priority. At the default 0.5, one
+// allocated while the card is full stays in system memory, although textures of the host heap that
+// the driver placed on the card could make room. VMA cannot do this: its shared blocks have 0.5.
+static uint32_t g_device_local_types = 0;
+
+static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice                     device,
+                                                           const VkMemoryAllocateInfo*  info,
+                                                           const VkAllocationCallbacks* callbacks,
+                                                           VkDeviceMemory*              memory) {
+	const bool local = (g_device_local_types >> info->memoryTypeIndex & 1u) != 0;
+	const VkMemoryPriorityAllocateInfoEXT priority {
+	    .sType    = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+	    .pNext    = info->pNext,
+	    .priority = local ? 1.0f : 0.5f};
+	auto prioritized  = *info;
+	prioritized.pNext = &priority;
+	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
+}
+
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
@@ -35,6 +54,13 @@ bool GraphicContext::CreateAllocator() {
 	VmaVulkanFunctions functions {};
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	if (memory_priority_enabled) {
+		g_device_local_types = 0;
+		for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
+			g_device_local_types |= static_cast<uint32_t>(IsDeviceLocal(type)) << type;
+		}
+		functions.vkAllocateMemory = AllocateWithPriority;
+	}
 
 	VmaAllocatorCreateInfo info {};
 	info.instance         = instance;

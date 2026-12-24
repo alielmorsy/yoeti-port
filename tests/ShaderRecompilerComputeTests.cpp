@@ -59815,7 +59815,8 @@ void CheckPm4IndirectControlFlow(RenderContext &renderer) {
 // limits the GPU gives.
 void CheckDeviceCreation() {
   constexpr const char *name = "DeviceCreation";
-  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Config::Load({.vulkan_validation_enabled = true,
+                .printf_direction = Config::LogDirection::Silent});
   Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
   WindowContext window;
   window.graphic_ctx.screen_width = 64;
@@ -59856,7 +59857,8 @@ void CheckDeviceCreation() {
                   has(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) &&
               command("vkCmdDrawMeshTasksEXT") == has(VK_EXT_MESH_SHADER_EXTENSION_NAME) &&
               command("vkCmdSetAttachmentFeedbackLoopEnableEXT") == feedback &&
-              graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME),
+              graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) &&
+              graphics.memory_priority_enabled == has(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME),
           "an optional extension the GPU has was not enabled");
   Require(name, "features",
           matches(graphics.maintenance8_enabled, VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
@@ -59894,6 +59896,21 @@ void CheckDeviceCreation() {
                              .maxMeshOutputVertices
                        : 0u),
           "device properties were not recorded");
+  // A shared block and memory of its own, on the card and in system memory, with priorities.
+  vk::ImageCreateInfo create{};
+  create.imageType = vk::ImageType::e2D;
+  create.format = vk::Format::eBc7UnormBlock;
+  create.mipLevels = create.arrayLayers = 1;
+  create.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+  for (const uint32_t side : {16u, 1024u}) {
+    for (const bool texture : {false, true}) {
+      create.extent = {side, side, 1};
+      VulkanImage image;
+      Require(name, "image", window.graphic_ctx.CreateImage(create, image, texture),
+              "could not allocate an image");
+      window.graphic_ctx.DeleteImage(image);
+    }
+  }
   std::printf("[host]    %-32s ok\n", name);
 }
 
