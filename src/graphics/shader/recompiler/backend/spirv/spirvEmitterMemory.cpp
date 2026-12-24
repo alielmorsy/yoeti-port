@@ -1631,8 +1631,17 @@ void DefineGetBdaPointer(EmitterState& state) {
 	const auto address         = state.builder.AllocateId();
 	const auto entry_label     = state.builder.AllocateId();
 	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
+	// Inlining makes the code of a few loads smaller, but NVIDIA compiles the shaders with hundreds
+	// of them twice as long and to 40 % more code.
+	size_t loads = 0;
+	for (const auto* block: state.program.blocks) {
+		loads += std::ranges::count_if(*block, [](const auto& inst) {
+			return IR::AddressOpcodeInfoOf(inst.GetOpcode()).access == IR::AddressAccess::Read;
+		});
+	}
 	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
-	                          spv::FunctionControlDontInlineMask, function_type);
+	                          loads <= 32u ? spv::FunctionControlMaskNone
+	                                       : spv::FunctionControlDontInlineMask, function_type);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
 	EmitLabel(state, entry_label);
 

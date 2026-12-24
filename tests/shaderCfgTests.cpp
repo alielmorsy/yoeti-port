@@ -13075,6 +13075,19 @@ void TestFlatLoadShortD16HiCompilesAndValidates() {
             result.ir_dump.find("BitFieldInsert") != std::string::npos,
         "GLOBAL_LOAD_SHORT_D16_HI did not become a 16-bit load merged into the old register");
   CheckSpirvBinaryValidates(result.spirv);
+
+  // The driver may inline the page lookup where a shader has few global loads, not where it has many.
+  std::vector<uint32_t> many;
+  for (uint32_t i = 0; i < 33; ++i) {
+    many.insert(many.end(), {EncodeFlat0(0x0c, 2, i * 4), EncodeFlat1(1, 0, 0, 0),
+                             EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 12, 0)});
+  }
+  many.push_back(EncodeSopp(0x01));
+  const auto few_loads = DisassembleSpirvBinary(result.spirv);
+  const auto many_loads = DisassembleSpirvBinary(RecompileForTest(many, options).spirv);
+  Check(few_loads.find("%get_bda_pointer = OpFunction %ulong None") != std::string::npos &&
+            many_loads.find("%get_bda_pointer = OpFunction %ulong DontInline") != std::string::npos,
+        "get_bda_pointer has the wrong inlining hint");
 }
 
 void TestFlatLoadShortD16HiAddressFields() {
