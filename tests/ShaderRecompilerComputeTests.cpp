@@ -7694,7 +7694,31 @@ public:
       left += BufferCacheTestAccess::PageOwner(cache, base + i * page) ? 1 : 0;
     }
     Require(name, "limit", left <= pages / 2, "memory read by address grew without a limit");
+    // A shader may read a null pointer. Its page has no buffer, and the null buffer is in no list.
+    cache.KeepForAddressReads(0, page);
+    Require(name, "null page", !cache.GetBuffer(NULL_BUFFER_ID).read_by_address,
+            "the null buffer counts as read by address");
+    // Memory in constant use takes nothing from the limit of what only its age would evict.
+    const auto owned = [&](u32 first, u32 count) {
+      u32 found = 0;
+      for (u32 i = first; i < first + count; i++) {
+        found += BufferCacheTestAccess::PageOwner(cache, base + i * page) ? 1 : 0;
+      }
+      return found;
+    };
+    BufferCacheTestAccess::SetAddressReadLimit(cache, 4 * page);
+    for (u32 i = 0; i < 4; i++) cache.KeepForAddressReads(base + i * page, page);
+    for (u32 tick = 0; tick < 400; tick++) {
+      for (u32 i = 4; i < 32; i++) cache.KeepForAddressReads(base + i * page, page);
+      cache.RunGarbageCollector();
+    }
+    Require(name, "limit beside used memory", owned(0, 32) == 32,
+            "memory in use pushed out what shaders read by address");
+    // What the guest gave back ages like any other memory.
+    BufferCacheTestAccess::SetAddressReadLimit(cache, mapped_pages * page);
     context.UnmapMemory(base, mapped_pages * page);
+    for (u32 tick = 0; tick < 400; tick++) cache.RunGarbageCollector();
+    Require(name, "unmapped memory", owned(0, pages) == 0, "unmapped memory was kept for good");
     scheduler.Finish();
     Require(name, "release",
             LibKernel::Memory::KernelMunmap(base, mapped_pages * page) == 0 &&

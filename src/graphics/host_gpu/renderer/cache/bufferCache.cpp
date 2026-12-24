@@ -145,7 +145,6 @@ void BufferCache::ChangeRegister(BufferId id) {
 	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
-		m_address_read_bytes -= buffer.read_by_address ? buffer.Size() : 0;
 		m_lru_cache.Free(buffer.lru_id);
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
@@ -1155,10 +1154,23 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 }
 
 void BufferCache::KeepForAddressReads(uint64_t vaddr, uint64_t size) {
-	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
-	m_address_read_bytes += buffer.read_by_address ? 0 : buffer.Size();
+	const auto id = FindBuffer(vaddr, size);
+	if (id == NULL_BUFFER_ID) {
+		return; // A null pointer. The null buffer has no place in the LRU list.
+	}
+	auto& buffer           = m_slot_buffers[id];
 	buffer.read_by_address = true;
 	TouchBuffer(buffer);
+}
+
+void BufferCache::ForgetAddressReads(uint64_t vaddr, uint64_t size) {
+	for (auto it = m_buffers.lower_bound(vaddr); it != m_buffers.end() && it->first < vaddr + size;
+	     ++it) {
+		auto& buffer = m_slot_buffers[it->second];
+		if (buffer.CpuAddress() + buffer.Size() <= vaddr + size) {
+			buffer.read_by_address = false;
+		}
+	}
 }
 
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
@@ -1167,10 +1179,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
-	if (overlap.read_by_address && !new_buffer.read_by_address) {
-		new_buffer.read_by_address = true;
-		m_address_read_bytes += new_buffer.Size();
-	}
+	new_buffer.read_by_address |= overlap.read_by_address;
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	{
@@ -1592,9 +1601,14 @@ void BufferCache::RunGarbageCollector() {
 
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;
+	uint64_t              address_read_bytes = 0; // Of the buffers old enough to go.
+	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
+		const auto& buffer = m_slot_buffers[id];
+		address_read_bytes += buffer.read_by_address ? buffer.Size() : 0;
+	});
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
-		if (buffer.read_by_address && m_address_read_bytes <= m_max_address_read_bytes) {
+		if (buffer.read_by_address && address_read_bytes <= m_max_address_read_bytes) {
 			// Its age says nothing: a buffer read in every frame would go, and be read as zero until
 			// the fault handler has brought it back.
 			// shortcut: past the limit the oldest go, used or not; if a game reaches it, note uses in
@@ -1607,6 +1621,7 @@ void BufferCache::RunGarbageCollector() {
 		if (dirty && !aggressive) {
 			return false;
 		}
+		address_read_bytes -= buffer.read_by_address ? buffer.Size() : 0;
 		if (dirty) {
 			EXIT_NOT_IMPLEMENTED(!DownloadBufferMemory<DownloadMode::Async>(
 			    buffer, buffer.CpuAddress(), buffer.Size()));
