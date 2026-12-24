@@ -7897,17 +7897,28 @@ public:
     AppendSMovLiteral(&gds_code, 124, 4);
     gds_code.insert(gds_code.end(), {EncodeDs0(0x3e, 0, true), EncodeDs1(2, 0, 0)});
     gds_code.insert(gds_code.end(), code.begin(), code.end());
-    // The same, after a loop that keeps one wave busy.
-    std::vector<u32> long_code{code.begin(), code.begin() + 3}; // Up to the load.
-    long_code.push_back(EncodeSMovB32(20, InlineU32(0)));
-    const auto loop = long_code.size();
-    AppendVop3(&long_code, 0x169, 1, Vgpr(1), InlineU32(61)); // v_mul_lo_u32
-    long_code.insert(long_code.end(), {EncodeVop2(0x25, 1, InlineU32(17), 1),
-                                       EncodeSop2(0x00, 20, 20, InlineU32(1)),
-                                       EncodeSopc(0x0a, 20, 255u), 200000u});
-    long_code.push_back(EncodeSopp(0x05, static_cast<u32>(loop - long_code.size() - 1u)));
-    long_code.insert(long_code.end(), code.begin() + 3, code.end());
-    for (const auto *shader : {&code, &address_code, &gds_code, &long_code}) {
+    // The same, after a walk whose every load waits for the one before it, as in the game's long
+    // one-group shaders. The constant makes each a pipeline of its own.
+    std::vector<std::vector<u32>> walks;
+    for (u32 index = 0; index < 8; ++index) {
+      auto &walk = walks.emplace_back(std::vector<u32>{EncodeVop2(0x1a, 20, InlineU32(2), 0),
+                                                       EncodeSMovB32(20, InlineU32(0))});
+      AppendVMovU32(&walk, 1, index + 1);
+      const auto loop = walk.size();
+      AppendVop3(&walk, 0x169, 1, Vgpr(1), InlineU32(61)); // v_mul_lo_u32 v1, v1, 61
+      walk.insert(walk.end(), {EncodeVop2(0x25, 1, InlineU32(17 + index), 1),
+                               EncodeVop2(0x1b, 2, 255u, 1), 0x7ffcu, // v_and_b32 v2, 0x7ffc, v1
+                               EncodeMubuf0(0x0c), EncodeMubuf1(3, 2, 2),
+                               EncodeVop2(0x25, 1, Vgpr(3), 1),
+                               EncodeSop2(0x00, 20, 20, InlineU32(1)),
+                               EncodeSopc(0x0a, 20, 255u), 14000u});
+      walk.push_back(EncodeSopp(0x05, static_cast<u32>(loop - walk.size() - 1u)));
+      walk.insert(walk.end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)});
+      AppendEnd(&walk);
+    }
+    std::vector<const std::vector<u32> *> all{&code, &address_code, &gds_code};
+    for (const auto &walk : walks) all.push_back(&walk);
+    for (const auto *shader : all) {
       ShaderMapUserData(reinterpret_cast<uint64_t>(shader->data()),
                         {.type = Prospero::ShaderBinaryType::kCs,
                          .code_size_bytes = static_cast<u32>(shader->size() * sizeof(u32))});
@@ -8089,24 +8100,75 @@ public:
       LibKernel::Memory::TryReadBacking(base + 12 * block, &counted, sizeof(counted));
       Require(name, "GDS counter", counted == 8u * 256u * 32u,
               "overlapping dispatches lost GDS counts: " + std::to_string(counted));
-      // Whether the driver really runs them side by side; a serialized set takes 8 times as long.
-      use(long_code);
-      listed(1, 10, 1); // Builds the pipeline.
-      std::array<double, 2> times{};
-      for (const bool ordered : {true, false}) {
-        context.GetCommandScheduler().Finish();
-        flush();
-        for (u32 i = 0; i < 8; ++i) {
-          listed(1, 10, 1);
-          if (ordered) flush();
-        }
-        const auto start = std::chrono::steady_clock::now();
-        context.GetCommandScheduler().Finish();
-        times[ordered] = std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - start).count();
+      // What the emulator itself records between dispatches of one window keeps its place: an upload
+      // reaches only the dispatch after it, a fill of GDS divides the counts.
+      const auto &upload_barriers = PerfDiag::GetStats().compute_barriers[static_cast<size_t>(
+          PerfDiag::ComputeBarrier::Upload)];
+      const auto uploads = upload_barriers.load();
+      auto *const input = reinterpret_cast<volatile u32 *>(base + 20 * block);
+      use(code);
+      *input = 60;
+      flush();
+      listed(20, 8);
+      Require(name, "upload between", count([&] {
+                *input = 70;
+                listed(20, 14);
+              }) == 0 && upload_barriers.load() == uploads + 1,
+              "an upload did not end the group of dispatches");
+      Require(name, "upload order", first_word(8) == 61 && first_word(14) == 71,
+              "an upload overtook an earlier dispatch or missed the next one");
+      flush();
+      use(gds_code);
+      listed(1, 10);
+      cache.FillBuffer(0, sizeof(u32), 100, true);
+      listed(1, 10);
+      flush();
+      cache.CopyBuffer(base + 3 * block, 0, sizeof(u32), false, true);
+      Require(name, "GDS fill between", first_word(3) == 100u + 256u * 32u,
+              "a GDS fill overtook a dispatch or one overtook the fill");
+      // Small CPU-written ranges come from the stream ring, unless the caller wants video memory or
+      // a reader by address already had their pages uploaded.
+      const auto *stream = &cache.GetUtilityBuffer(MemoryUsage::Stream);
+      const auto source = [&](auto... rest) {
+        return cache.ObtainBuffer(base + 20 * block, 256, false, rest...).first;
+      };
+      *input = 80;
+      const bool streamed = source() == stream;
+      flush();
+      context.PrepareBda();
+      Require(name, "after BDA uploads", streamed && source() != stream,
+              "a range PrepareBda uploaded was read from the stream ring");
+
+      // Whether the driver runs them side by side: in order against overlapped, by wall time of a
+      // submission that waits for nothing else.
+      for (const auto &walk : walks) { // Builds the pipelines.
+        use(walk);
+        listed(1, 10, 1);
       }
-      std::printf("[gpu]     %-32s 8 one-group dispatches: %.2f ms in order, %.2f ms overlapped\n",
-                  name, times[1], times[0]);
+      const auto measure = [&](u32 dispatches, bool same, bool ordered) {
+        std::array<double, 9> runs{};
+        for (auto &time : runs) {
+          flush();
+          context.GetCommandScheduler().Finish();
+          for (u32 i = 0; i < dispatches; ++i) {
+            use(walks[same ? 0 : i]);
+            listed(1, 10, 1);
+            if (ordered) flush();
+          }
+          const auto start = std::chrono::steady_clock::now();
+          context.GetCommandScheduler().Finish();
+          time = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                     .count();
+        }
+        std::ranges::sort(runs);
+        return runs[runs.size() / 2];
+      };
+      std::printf("[gpu]     %-32s one one-group dispatch: %.2f ms\n", name, measure(1, true, true));
+      for (const bool same : {true, false}) {
+        const auto ordered = measure(8, same, true), overlapped = measure(8, same, false);
+        std::printf("[gpu]     %-32s 8 of %s: %.2f ms in order, %.2f ms overlapped, %.2f:1\n", name,
+                    same ? "one pipeline" : "8 pipelines", ordered, overlapped, ordered / overlapped);
+      }
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
     });
