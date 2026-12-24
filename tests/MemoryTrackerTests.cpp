@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "loader/x64InstructionEmulator.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -310,6 +311,114 @@ void TestRangeSet() {
             intersections[0].second == 0x1040 &&
             intersections[1].first == 0x1220 && intersections[1].second == 0x1240,
         "range set subtraction did not preserve both exact tails");
+}
+
+// A RangeSet, and the same set as one flag per address of a small window.
+struct RangeSetModel {
+  static constexpr uint64_t Window = 4096;
+  using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+  uint64_t base = 0;
+  RangeSet set;
+  std::vector<uint8_t> flags = std::vector<uint8_t>(Window);
+
+  void Change(bool add, uint64_t begin, uint64_t end) {
+    if (add) {
+      set.Add(base + begin, end - begin);
+    } else {
+      set.Subtract(base + begin, end - begin);
+    }
+    std::fill(flags.begin() + begin, flags.begin() + end, static_cast<uint8_t>(add));
+  }
+
+  Ranges Runs(uint64_t begin, uint64_t end) const {
+    Ranges runs;
+    for (auto at = begin; at < end; ++at) {
+      if (flags[at] == 0) {
+        continue;
+      }
+      if (at == begin || flags[at - 1] == 0) {
+        runs.emplace_back(base + at, base + at);
+      }
+      runs.back().second = base + at + 1;
+    }
+    return runs;
+  }
+
+  // Compares the whole set and every query of [begin, end). Returns the number of intervals.
+  size_t Compare(uint64_t begin, uint64_t end) const {
+    Ranges all;
+    Ranges part;
+    set.ForEach([&](uint64_t first, uint64_t last) { all.emplace_back(first, last); });
+    set.ForEachInRange(base + begin, end - begin, [&](uint64_t first, uint64_t last) {
+      part.emplace_back(first, last);
+    });
+    const auto runs = Runs(begin, end);
+    Check(all == Runs(0, Window), "range set differs from its model");
+    Check(set.Empty() == all.empty(), "range set emptiness differs from its model");
+    Check(part == runs, "range set iteration differs from its model");
+    Check(set.Intersects(base + begin, end - begin) == !runs.empty(),
+          "range set intersection differs from its model");
+    Check(set.Contains(base + begin, end - begin) ==
+              (runs == Ranges{{base + begin, base + end}}),
+          "range set containment differs from its model");
+    return all.size();
+  }
+};
+
+void TestRangeSetModel() {
+  constexpr uint64_t Window = RangeSetModel::Window;
+  // The last base puts the end of the window at the largest address a range can end at.
+  for (const uint64_t base : {uint64_t{0}, uint64_t{0x1234567000}, UINT64_MAX - Window}) {
+    // Changes at every interval of sets whose sizes lie around those of the inline storage (8), a
+    // split (128) and a join (64).
+    for (const uint64_t count : {0, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 130, 193, 300}) {
+      RangeSetModel model{.base = base};
+      for (uint64_t i = 0; i < count; ++i) {
+        model.Change(true, 3 + 6 * i, 6 + 6 * i);
+      }
+      Check(model.Compare(0, Window) == count, "range set lost intervals while it grew");
+      for (uint64_t i = 0; i <= count; ++i) {
+        const auto begin = 3 + 6 * i;
+        for (const auto &[first, last] : RangeSetModel::Ranges{
+                 {begin, begin + 3}, {begin, begin + 1}, {begin + 1, begin + 2},
+                 {begin + 2, begin + 3}, {begin - 1, begin}, {begin + 3, begin + 4},
+                 {begin + 3, begin + 6}, {begin - 3, begin + 6}, {begin + 1, begin + 6 * 70},
+                 {begin, begin + 6 * 128}, {0, begin + 2}, {begin + 1, Window}}) {
+          for (const bool add : {true, false}) {
+            auto changed = model;
+            changed.Change(add, first, last);
+            changed.Compare(first, last);
+          }
+        }
+      }
+    }
+
+    // Mostly adding and mostly subtracting in turn takes the set through all sizes.
+    std::mt19937_64 random(base + 1);
+    RangeSetModel model{.base = base};
+    size_t most = 0;
+    for (uint32_t step = 0; step < 40000; ++step) {
+      const auto pick = [&](uint64_t longest) {
+        const auto begin = random() % Window;
+        return std::pair{begin, std::min(begin + 1 + random() % longest, Window)};
+      };
+      const bool filling = step / 4000 % 2 == 0;
+      const bool wide = random() % 256 == 0;
+      const auto [begin, end] = pick(wide ? Window / 4 : 3);
+      model.Change(wide ? random() % 2 == 0 : (random() % 8 != 0) == filling, begin, end);
+      const auto [first, last] = pick(random() % 2 == 0 ? 4 : Window);
+      most = std::max(most, model.Compare(first, last));
+      if (random() % 4096 == 0) {
+        // As the buffer cache takes its sets.
+        const RangeSetModel taken{base, std::exchange(model.set, {}), model.flags};
+        taken.Compare(first, last);
+        std::ranges::fill(model.flags, uint8_t{0});
+        model.Compare(first, last);
+      }
+    }
+    Check(most > 200, "range set model never needed several blocks");
+  }
 }
 
 void TestGuestRange() {
@@ -1542,6 +1651,7 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestRangeSetModel();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
