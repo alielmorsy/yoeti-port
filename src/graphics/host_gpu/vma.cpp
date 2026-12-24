@@ -46,6 +46,24 @@ bool GraphicContext::CreateAllocator() {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
 
+	// Counted here because the caches ask on every collection, and VMA's own statistics by memory
+	// type walk every allocation.
+	VmaDeviceMemoryCallbacks callbacks {};
+	callbacks.pUserData   = this;
+	callbacks.pfnAllocate = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
+		auto& context = *static_cast<GraphicContext*>(data);
+		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
+			context.m_hidden_host_blocks += size;
+		}
+	};
+	callbacks.pfnFree = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
+		auto& context = *static_cast<GraphicContext*>(data);
+		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
+			context.m_hidden_host_blocks -= size;
+		}
+	};
+	info.pDeviceMemoryCallbacks = &callbacks;
+
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
@@ -95,6 +113,11 @@ void GraphicContext::LogMemoryBudget() const {
 	}
 }
 
+static bool DisabledByEnvironment(const char* name) {
+	const auto* value = std::getenv(name);
+	return value != nullptr && value[0] == '0';
+}
+
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 	if (!CanReportMemoryUsage() || allocator == nullptr) {
 		return 0;
@@ -115,6 +138,56 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 	return usage;
 }
 
+// System-memory blocks the driver charges to the card instead: usage missing from the host heap that
+// the device heap shows beyond its own blocks. Past the host heap's budget they cannot leave the
+// card, so they count again.
+// Only blocks the host cannot map (`hidden`) are ever charged so.
+static constexpr uint64_t MischargedHostBytes(const VmaBudget& host, const VmaBudget& device,
+                                              uint64_t hidden) {
+	const auto below = [](uint64_t value, uint64_t limit) {
+		return limit > value ? limit - value : uint64_t {0};
+	};
+	return host.statistics.blockBytes > host.budget
+	           ? 0
+	           : std::min({below(host.usage, host.statistics.blockBytes),
+	                       below(device.statistics.blockBytes, device.usage), hidden});
+}
+// In MB: an RTX 3070 Ti, a driver that charges each heap its own blocks, one that reports no host
+// usage, system memory over its budget, and few blocks the host cannot map.
+static_assert(MischargedHostBytes({{0, 0, 4256}, 573, 15556}, {{0, 0, 3659}, 8314, 7009}, 3808) == 3683);
+static_assert(MischargedHostBytes({{0, 0, 4256}, 4500, 15556}, {{0, 0, 3659}, 4500, 7009}, 3808) == 0);
+static_assert(MischargedHostBytes({{0, 0, 4256}, 0, 15556}, {{0, 0, 3659}, 3800, 7009}, 3808) == 141);
+static_assert(MischargedHostBytes({{0, 0, 4256}, 573, 4000}, {{0, 0, 3659}, 8314, 7009}, 3808) == 0);
+static_assert(MischargedHostBytes({{0, 0, 4256}, 0, 15556}, {{0, 0, 3659}, 8314, 7009}, 500) == 500);
+
+uint64_t GraphicContext::GetCacheMemoryUsage() const {
+	if (!CanReportMemoryUsage() || allocator == nullptr || DisabledByEnvironment("KYTY_CACHE_BUDGET_FIX") ||
+	    physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+		return GetDeviceMemoryUsage();
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	VmaBudget host {};
+	uint32_t  device = 0; // The card's largest heap, which the driver charges.
+	uint64_t  usage  = 0;
+	uint64_t  size   = 0;
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
+		if (properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			usage += budgets[heap].usage;
+			if (properties.size > size) {
+				size   = properties.size;
+				device = heap;
+			}
+			continue;
+		}
+		host.statistics.blockBytes += budgets[heap].statistics.blockBytes;
+		host.usage += budgets[heap].usage;
+		host.budget += budgets[heap].budget;
+	}
+	return usage - MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
+}
+
 uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
 	if (allocator == nullptr) {
 		return 0;
@@ -133,11 +206,6 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 		                                                 vk::MemoryHeapFlagBits::eDeviceLocal)};
 	}
 	return count;
-}
-
-static bool DisabledByEnvironment(const char* name) {
-	const auto* value = std::getenv(name);
-	return value != nullptr && value[0] == '0';
 }
 
 uint32_t GraphicContext::FindTransferQueueFamily(vk::PhysicalDevice device) {
@@ -174,18 +242,6 @@ bool GraphicContext::SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t f
 	       (families[family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
 	       features.sparseBinding && features.sparseResidencyBuffer &&
 	       device.getProperties().sparseProperties.residencyNonResidentStrict;
-}
-
-uint64_t GraphicContext::GetHiddenHostBlocks() const {
-	VmaTotalStatistics statistics {};
-	vmaCalculateStatistics(allocator, &statistics);
-	uint64_t bytes = 0;
-	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
-		if (!physical_device_memory_properties.memoryTypes[type].propertyFlags) {
-			bytes += statistics.memoryType[type].statistics.blockBytes;
-		}
-	}
-	return bytes;
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {

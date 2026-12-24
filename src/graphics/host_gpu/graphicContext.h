@@ -121,12 +121,15 @@ struct GraphicContext {
 	void               LogMemoryBudget() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
+	// What the caches compare with their budget: GetDeviceMemoryUsage without the system-memory
+	// blocks the driver charges to the card, while system memory has room for them.
+	[[nodiscard]] uint64_t GetCacheMemoryUsage() const;
 	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
 	[[nodiscard]] static bool     FinishedCopiesFirst();
 	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
 	// Bytes of host-heap blocks the host cannot map. NVIDIA charges them to the device heap.
-	[[nodiscard]] uint64_t GetHiddenHostBlocks() const;
+	[[nodiscard]] uint64_t GetHiddenHostBlocks() const noexcept { return m_hidden_host_blocks; }
 	// The first copy-only queue family, or -1. KYTY_TRANSFER_READBACK=0 hides it.
 	[[nodiscard]] static uint32_t FindTransferQueueFamily(vk::PhysicalDevice device);
 	// Whether `family` can bind sparse buffers whose unbound ranges read zero.
@@ -158,6 +161,7 @@ struct GraphicContext {
 private:
 	uint64_t              m_texture_device_limit = UINT64_MAX;
 	std::atomic<uint64_t> m_texture_device_bytes {0};
+	std::atomic<uint64_t> m_hidden_host_blocks {0};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

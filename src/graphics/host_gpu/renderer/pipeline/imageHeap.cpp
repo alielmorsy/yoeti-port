@@ -684,7 +684,7 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 void ImageHeap::RunGarbageCollector() {
 	const auto& graphics    = m_context.GetGraphics();
 	const auto  idle_frames = graphics.CanReportMemoryUsage() &&
-	                                 graphics.GetDeviceMemoryUsage() > graphics.GetTotalMemoryBudget()
+	                                 graphics.GetCacheMemoryUsage() > graphics.GetTotalMemoryBudget()
 	                              ? PressedTableIdleFrames
 	                              : LargeTableIdleFrames;
 	std::scoped_lock lock {m_mutex};

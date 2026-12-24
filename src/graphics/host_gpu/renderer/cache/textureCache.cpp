@@ -2627,7 +2627,7 @@ void TextureCache::RunGarbageCollector() {
 	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
-		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
