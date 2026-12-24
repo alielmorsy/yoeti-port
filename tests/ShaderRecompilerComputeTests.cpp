@@ -8005,6 +8005,155 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Dispatches of a list whose tables a helper thread read ahead: its results are used and right,
+  // and those the host or the GPU has changed since are not.
+  void CheckTableReadAhead(const char *mode) {
+    constexpr const char *name = "TableReadAhead";
+    constexpr uint64_t base = 0x0000000207b00000ull, size = 0x100000, step = 0x200;
+    constexpr uint64_t lists = base + 0x10000, tables = base + 0x40000, nested = base + 0x60000,
+                       outputs = base + 0x80000;
+    constexpr u32 count = 32, lead = 4;
+#if defined(_WIN32)
+    _putenv_s("KYTY_READ_AHEAD", mode);
+#else
+    setenv("KYTY_READ_AHEAD", mode, 1);
+#endif
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct,
+                                                         0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    // As in CheckGpuSrtWords: stores the dword at table + 0x10 and the one at [table + 0x20] + 8.
+    std::vector<u32> code{
+        EncodeSmem0(0x00, 20, 0), EncodeSmem1(0x10, 125),
+        EncodeSmem0(0x01, 22, 0), EncodeSmem1(0x20, 125),
+        EncodeSmem0(0x00, 24, 11), EncodeSmem1(0x8, 125),
+        EncodeVop2(0x1a, 20, InlineU32(3), 0),
+        EncodeVop1(0x01, 1, 20), EncodeVop1(0x01, 2, 24),
+        EncodeMubuf0(0x1d), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&code);
+    std::memcpy(mapped, code.data(), code.size() * sizeof(u32));
+    ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                             .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    std::vector<u32> list{
+        KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO, static_cast<u32>(base >> 8u),
+        static_cast<u32>(base >> 40u),
+        KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_NUM_THREAD_X, 32, 1, 1,
+        KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 16u << 1u};
+    for (u32 i = 0; i < count; ++i) {
+      const uint64_t table = tables + i * step;
+      *reinterpret_cast<u32 *>(table + 0x10) = 100 + i;
+      *reinterpret_cast<uint64_t *>(table + 0x20) = nested + i * step;
+      *reinterpret_cast<u32 *>(nested + i * step + 8) = 200 + i;
+      ShaderBufferResource target{};
+      target.UpdateAddress48(outputs + i * step);
+      target.fields[2] = 32u * 8u;
+      target.fields[3] = DstSel(4, 5, 6, 7) |
+                         (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      list.insert(list.end(), {KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
+                               static_cast<u32>(table), static_cast<u32>(table >> 32u)});
+      list.insert(list.end(), 10, 0u);
+      list.insert(list.end(), std::begin(target.fields), std::end(target.fields));
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1,
+                               0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT});
+    }
+    std::memcpy(reinterpret_cast<void *>(lists), list.data(), list.size() * sizeof(u32));
+    auto &gpu = context.GetGpu();
+    auto &cache = context.GetBufferCache();
+    auto *ahead = context.GetPipelineCache().GetReadAhead();
+    Require(name, "helper", ahead != nullptr, "KYTY_READ_AHEAD started no helper");
+    gpu.SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+    });
+    std::array<std::array<u32, 2>, count> expected{};
+    for (u32 i = 0; i < count; ++i) expected[i] = {100 + i, 200 + i};
+    // Holds the GPU thread until the helper is through with the list, then changes the tables.
+    const auto run = [&](auto &&change) {
+      std::atomic_bool through{false};
+      gpu.SendCommand([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        const auto start = std::chrono::steady_clock::now();
+        uint64_t seen = 0;
+        while (seen == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
+          seen += ahead->TakeCounts().lists;
+        }
+        change();
+        through = seen == 1;
+      });
+      gpu.Submit({reinterpret_cast<const u32 *>(lists), list.size()});
+      gpu.WaitForIdle();
+      TableReadAhead::Counts counts;
+      gpu.SendCommandSync([&] {
+        counts = ahead->TakeCounts();
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        for (u32 i = 0; i < count; ++i) {
+          std::array<u32, 2> words{};
+          cache.ReadMemory(outputs + i * step, sizeof(words));
+          LibKernel::Memory::TryReadBacking(outputs + i * step, words.data(), sizeof(words));
+          Require(name, "output", words == expected[i],
+                  "a dispatch used a table that was read too early, or none");
+        }
+      });
+      Require(name, "helper list", through, "the helper did not read the list");
+      return counts;
+    };
+    Require(name, "first use", run([] {}).used == 0, "a program was used before it existed");
+    auto counts = run([] {});
+    Require(name, "results used",
+            counts.used == count - lead && counts.unread == lead && counts.wrong == 0,
+            "results of the helper were not used, or wrong");
+    counts = run([&] {
+      const auto write = [&](uint64_t address, u32 value) {
+        (void)cache.ObtainBuffer(address, 4, true);
+        cache.FillBuffer(address, 4, value, false);
+      };
+      *reinterpret_cast<u32 *>(tables + 7 * step + 0x10) = 777;
+      write(tables + 9 * step + 0x20, static_cast<u32>(nested + 20 * step));
+      write(tables + 11 * step + 0x10, 1111);
+      expected[7][0] = 777;
+      expected[9][1] = 220;
+      expected[11][0] = 1111;
+    });
+    // Words beside the GPU-written ones, on the same pages, stay valid. The wait for the pointer can
+    // bring the other word along, which then counts as changed.
+    Require(name, "results rejected",
+            counts.used == count - lead - 3u && counts.changed != 0 && counts.gpu_written != 0 &&
+                counts.changed + counts.gpu_written == 3 && counts.wrong == 0,
+            "a changed table was not noticed, or one beside it was rejected");
+    gpu.SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+#if defined(_WIN32)
+    _putenv_s("KYTY_READ_AHEAD", "");
+#else
+    unsetenv("KYTY_READ_AHEAD");
+#endif
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Dispatches share a barrier while their accesses do not conflict or the guest does not order
   // them, and anything recorded between them ends the group. Each adds one to the words it reads.
   void CheckComputeOverlap() {
@@ -61822,6 +61971,11 @@ int main(int argc, char **argv) {
     vulkan.CheckNativeIndirectDispatch();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--read-ahead-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto *mode : {"1", "2"}) vulkan.CheckTableReadAhead(mode);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckOrderedDispatch();
@@ -61869,6 +62023,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckTransferReadback();
     vulkan.CheckGpuSrtWords();
+    for (const auto *mode : {"1", "2"}) vulkan.CheckTableReadAhead(mode);
     vulkan.CheckComputeOverlap();
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     return 0;
