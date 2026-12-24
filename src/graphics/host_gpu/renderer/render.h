@@ -164,7 +164,8 @@ public:
 		if (m_compute_pending) {
 			FlushCompute(cause);
 		}
-		m_synced = false;
+		m_synced     = false;
+		m_bda_window = NoWindow;
 		return m_buffer;
 	}
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
@@ -180,6 +181,10 @@ public:
 	[[nodiscard]] bool JoinsCompute(const ComputeAccess* access, bool storage_writes) const {
 		return m_compute_pending && !ComputeBarrierCause(access, storage_writes);
 	}
+	// Uploads CPU-written memory for a dispatch that reads by address, once per draw window: the
+	// guest wrote what its dispatches read before the window began. Any other command, such as the
+	// page table update of a new buffer, makes the next dispatch look again.
+	void PrepareComputeBda() const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -211,6 +216,9 @@ private:
 	mutable bool          m_compute_writes  = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
+	static constexpr uint64_t NoWindow      = UINT64_MAX;
+	// The draw window PrepareComputeBda last uploaded for, if nothing else was recorded since.
+	mutable uint64_t          m_bda_window  = NoWindow;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

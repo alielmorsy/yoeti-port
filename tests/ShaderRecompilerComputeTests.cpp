@@ -8047,6 +8047,34 @@ public:
               }) == 1, "a read by address did not wait for a write, or an unordered one waited");
       check(15, 6, "read by address after a write");
       check(11, 2, "unordered read by address");
+      // Within one window the CPU's later stores wait: the guest cannot tell which dispatches they
+      // precede. A page of a buffer made in the window is uploaded all the same.
+      constexpr u32 stored = 18, unseen = 26;
+      *reinterpret_cast<volatile u32 *>(base + stored * block) = 40;
+      *reinterpret_cast<volatile u32 *>(base + unseen * block) = 50;
+      (void)cache.FindBuffer(base + stored * block, 4);
+      auto &reused = PerfDiag::GetStats().compute_bda_reused;
+      const auto reused_before = reused.load();
+      flush();
+      listed(stored, 2);
+      Require(name, "store within a window", count([&] {
+                *reinterpret_cast<volatile u32 *>(base + stored * block) = 41;
+                listed(1, 3);
+              }) == 1 && reused.load() == reused_before + 1,
+              "a CPU store within a window put a barrier between its dispatches");
+      listed(unseen, 4);
+      const auto first_word = [&](u32 slot) {
+        u32 value = 0;
+        cache.ReadMemory(base + slot * block, sizeof(value));
+        LibKernel::Memory::TryReadBacking(base + slot * block, &value, sizeof(value));
+        return value;
+      };
+      Require(name, "buffer made within a window", first_word(4) == 51,
+              "a dispatch read a new buffer before its upload");
+      flush();
+      listed(stored, 7);
+      Require(name, "store before a window", first_word(2) == 41 && first_word(7) == 42,
+              "a CPU store was uploaded too early or missed");
       // GDS counters stay exact when the dispatches that use them overlap.
       cache.FillBuffer(0, sizeof(u32), 0, true);
       flush();

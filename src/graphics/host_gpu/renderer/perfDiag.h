@@ -135,6 +135,7 @@ struct Stats {
 	std::atomic<uint64_t>                           compute_guest_overlaps {0}; // Only thanks to it.
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	std::atomic<uint64_t>                           compute_image_barriers {0};
+	std::atomic<uint64_t>                           compute_bda_reused {0}; // Of the same window.
 	std::atomic<uint64_t>                           upload_frame_peak {0};
 	std::atomic<uint64_t>                           lds_peak {0};
 	std::atomic<uint64_t>                           scratch_peak {0};
@@ -605,7 +606,10 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
 		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
 	}
-	std::fprintf(out, "\n  ADDRESS_READERS per frame, and the barriers after them:");
+	std::fprintf(out,
+	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f, and the "
+	             "barriers after them:",
+	             s.compute_bda_reused.exchange(0, std::memory_order_relaxed) / frames);
 	for (const auto& [shader, reader]: history.address_readers) {
 		std::fprintf(out, " [%016llx x%.1f overlapped %.1f;", static_cast<unsigned long long>(shader),
 		             reader.count / frames, reader.overlapped / frames);

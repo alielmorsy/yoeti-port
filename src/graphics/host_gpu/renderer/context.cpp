@@ -156,6 +156,16 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 	}
 }
 
+void CommandBuffer::PrepareComputeBda() const {
+	const auto window = m_context.GetBufferCache().DrawWindow();
+	if (m_bda_window == window) {
+		PerfDiag::GetStats().compute_bda_reused.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	m_context.PrepareBda();
+	m_bda_window = window;
+}
+
 void CommandBuffer::End() const {
 	EndRendering();
 	auto buffer = Handle(PerfDiag::ComputeBarrier::Submit);
