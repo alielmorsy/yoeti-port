@@ -28,6 +28,7 @@
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -1728,21 +1729,27 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				result = {};
 			}
 		}
+		std::optional<ImageInfo> whole;
 		if (result && m_slot_images[result].backing.first_level != 0) {
 			auto&      partial = m_slot_images[result];
 			const auto base    = view_mip >= 0 ? static_cast<uint32_t>(view_mip) : desc.view_info.base_level;
 			if (desc.info.all_levels ||
 			    base + desc.view_info.level_count <= partial.backing.first_level) {
 				partial.binding.needs_rebind |= partial.binding.is_bound;
+				// The same texture, not just what is asked for: a view of one level would otherwise
+				// take turns with the texture it belongs to, each lookup freeing the other.
+				whole             = partial.info;
+				whole->all_levels = true;
 				FreeImage(result);
-				result   = {};
-				view_mip = view_layer = -1;
-				desc.info.all_levels  = true;
+				result = {};
 			}
 		}
 		m_diag_lookup = nullptr;
 		if (!result) {
-			result         = InsertImage(desc.info);
+			// A view of nothing but levels that would be left out needs them.
+			desc.info.all_levels |= desc.view_info.base_level + desc.view_info.level_count <=
+			                        m_graphics.skipped_texture_levels;
+			result         = InsertImage(whole ? *whole : desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {

@@ -14586,7 +14586,7 @@ public:
   void CheckSkippedTextureLevels() {
     constexpr const char *name = "SkippedTextureLevels";
     constexpr uintptr_t base = 0x0000000206000000ull;
-    constexpr uint64_t allocation_size = 0x800000;
+    constexpr uint64_t allocation_size = 0xc00000;
     EnsureRuntimeContext();
     if (!m_sparse_images) {
       std::printf("[host]    %-32s skipped: no sparse images\n", name);
@@ -14707,6 +14707,17 @@ public:
       clamped.dwords[1] |= (3u * 256u) << 8u;
       Require(name, "descriptor clamp", check("clamp to level 3", sampled_only, clamped, 1, 3) == partial,
               "a clamped view made a second texture");
+      // LAST_LEVEL 0: the view holds the finest level only.
+      const auto finest_of = [](auto value) {
+        value.dwords[3] &= ~(0xfu << 16u);
+        return value;
+      };
+      const auto finest = check("view of level 0 only", sampled_only, finest_of(large), 0, 0);
+      Require(name, "texture of a finest view", finest != partial &&
+                  check("texture after its finest view", sampled_only, large, 0, 0) == finest &&
+                  check("finest view again", sampled_only, finest_of(large), 0, 0) == finest,
+              "a view of level 0 and its texture take turns");
+      (void)check("new texture, level 0 only", sampled_only, finest_of(describe(0x800000, 2048, 0, 12)), 0, 0);
       const auto full = check("fetched texture", fetched, large, 0, 0);
       Require(name, "every level", full != partial, "a fetch got the texture without level 0");
       Require(name, "one texture for both", check("sampled again", sampled_only, large, 0, 0) == full,
