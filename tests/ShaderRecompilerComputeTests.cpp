@@ -65,11 +65,13 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/eventQueue.h"
+#include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
+#include "libs/network.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 #include "spirv-tools/libspirv.hpp"
@@ -98,6 +100,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -113,6 +117,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <xxhash.h>
@@ -595,6 +600,23 @@ struct RenderExecutorTestAccess {
     return executor.DrawAuto(command, args);
   }
 
+  // Makes these the targets of the last draw.
+  static void RememberTargets(RenderExecutor &executor, const HW::Context &registers,
+                              const RenderColorInfo &color, const RenderDepthInfo &depth) {
+    executor.RememberTargets(registers, 1u);
+    executor.m_targets.colors[0] = color;
+    executor.m_targets.color_count = 1;
+    executor.m_targets.depth = depth;
+  }
+
+  static bool KeepTargets(RenderExecutor &executor, const HW::Context &registers, uint32_t mask) {
+    return executor.KeepTargets(registers, mask);
+  }
+
+  static bool ContinuesPass(RenderExecutor &executor, const CommandBuffer &command) {
+    return executor.ContinuesPass(command);
+  }
+
   static uint32_t ColorTargetCount(const RenderExecutor &executor) {
     return executor.m_targets.color_count;
   }
@@ -870,6 +892,8 @@ struct PipelineCacheTestAccess {
   }
 
   static const auto &TessLayouts(const PipelineCache &cache) { return cache.m_tess_layouts; }
+
+  static auto &LastPixel(PipelineCache &cache) { return cache.m_last_pixel; }
 
   static std::array<size_t, 2> Pipelines(const PipelineCache &cache) {
     return {cache.m_graphics_pipelines.size(), cache.m_compute_pipelines.size()};
@@ -3444,11 +3468,23 @@ public:
       TextureCacheTestAccess::DeleteImage(cache, other);
       Require(name, "unregister", !resolve_cache.Reuse(id, refound),
           "an unregistered image kept the stamp current");
+      const auto before_distant = find(rgba).second;
+      const auto distant = TextureCacheTestAccess::InsertImage(
+          cache, linear(0x200000, vk::Format::eR8G8B8A8Unorm,
+                        Prospero::BufferFormat::k8_8_8_8UNorm).info);
+      TextureCacheTestAccess::DeleteImage(cache, distant);
+      Require(name, "distant image", resolve_cache.Reuse(id, before_distant),
+          "an image at other pages outdated the stamp");
       const auto overlap = TextureCacheTestAccess::InsertImage(
           cache, linear(0x10000, vk::Format::eR32Sfloat, Prospero::BufferFormat::k32Float).info);
-      Require(name, "two candidates", !find(rgba).second.epoch,
-          "a lookup of two images at the range was stamped");
+      // Both formats share a view class, so both images match and the later one is found.
+      const auto among_two = find(rgba);
+      Require(name, "two candidates", among_two.first == overlap && among_two.second.epoch &&
+          resolve_cache.Reuse(overlap, among_two.second) && find(rgba).first == overlap,
+          "a lookup that matched one of two images at the range was not kept");
       TextureCacheTestAccess::DeleteImage(cache, overlap);
+      Require(name, "one of two gone", !resolve_cache.Reuse(id, among_two.second) &&
+          find(rgba).first == id, "a lookup was kept after an image at the range went away");
 
       // Textures: the T# and the module.
       ShaderModule module;
@@ -3493,6 +3529,41 @@ public:
       Require(name, "texture image set", !texture_kept(),
           "a slot was kept after an image registered");
       TextureCacheTestAccess::DeleteImage(cache, texture_other);
+      // A result comes back after another one used the slot.
+      RenderExecutorTestAccess::ResetBindings(executor);
+      executor.PrepareBindings(runtime, bindings);
+      auto planted = bindings.images[0];
+      planted.desc.stamp.window = kept;
+      resolve_cache.SetTexture(resource, value, planted);
+      const auto texture_returns = [&] {
+        const auto words = value.dwords;
+        value.dwords[3] ^= DstSel(4, 5, 6, 7) ^ DstSel(5, 4, 6, 7);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        executor.PrepareBindings(runtime, bindings);
+        const bool other = bindings.images[0].desc.stamp.window != kept;
+        value.dwords = words;
+        RenderExecutorTestAccess::ResetBindings(executor);
+        executor.PrepareBindings(runtime, bindings);
+        return other && bindings.images[0].desc.stamp.window == kept;
+      };
+      Require(name, "texture table", texture_returns(), "a texture was not kept beside another one");
+      TextureCacheTestAccess::DeleteImage(cache, unrelated());
+      Require(name, "texture table image set", !texture_returns(),
+          "a texture was kept in the table after the images at its page changed");
+      // Its view: known after the first use, also for a binding that comes from the table.
+      Require(name, "unknown view", !cache.AccessTextures(bindings.images),
+          "a texture without a view needed nothing");
+      executor.RebindImages(bindings);
+      const auto view = bindings.images[0].image_view;
+      Require(name, "known view", view != nullptr && cache.AccessTextures(bindings.images),
+          "a clean texture with a view was looked up again");
+      cache.GetImage(bindings.images[0].image_id).MarkCpuDirty();
+      Require(name, "written texture", !cache.AccessTextures(bindings.images),
+          "a texture that the CPU wrote needed nothing");
+      executor.RebindImages(bindings);
+      (void)texture_returns();
+      Require(name, "view from the table", bindings.images[0].image_view == view &&
+          cache.AccessTextures(bindings.images), "a kept texture lost its view");
 
       // Color targets: the registers and exact_format.
       constexpr uint64_t color = base + 0x20000;
@@ -3607,6 +3678,32 @@ public:
           "a depth target was kept after an image registered");
       TextureCacheTestAccess::DeleteImage(cache, depth_other);
 
+      // Both together, as the targets of consecutive draws.
+      resolve_color();
+      resolve_depth();
+      RenderExecutorTestAccess::RememberTargets(executor, registers, target, depth);
+      const auto targets_kept = [&](uint32_t mask = 1u) {
+        RenderExecutorTestAccess::ResetBindings(executor);
+        return RenderExecutorTestAccess::KeepTargets(executor, registers, mask);
+      };
+      Require(name, "targets hit", targets_kept() &&
+          cache.GetImage(target.image_id).binding.is_target &&
+          cache.GetImage(depth_id).binding.is_target,
+          "the targets of the last draw were not kept or not bound");
+      Require(name, "target set", !targets_kept(3u), "another set of targets kept the last ones");
+      registers.SetRenderTargetMask(0x07);
+      Require(name, "target mask", !targets_kept(), "another target mask kept the targets");
+      registers.SetRenderTargetMask(0x0f);
+      depth_control.z_write_enable = false;
+      registers.SetDepthControl(depth_control);
+      Require(name, "target depth control", !targets_kept(), "another depth state kept the targets");
+      depth_control.z_write_enable = true;
+      registers.SetDepthControl(depth_control);
+      Require(name, "targets again", targets_kept(), "unchanged registers did not keep the targets");
+      TextureCacheTestAccess::DeleteImage(cache, unrelated());
+      Require(name, "target image set", !targets_kept(),
+          "targets were kept after the images at their page changed");
+
       resolve_depth();
       const auto adopted = depth.desc.stamp;
       TextureCacheTestAccess::AssociateStencil(cache, depth_id, depth.desc.info.stencil);
@@ -3618,9 +3715,13 @@ public:
       TextureCacheTestAccess::AssociateStencil(cache, depth_id, depth.desc.info.stencil);
       Require(name, "plane repeat", resolve_cache.Reuse(depth_id, associated),
           "an unchanged stencil association changed the image set");
+      const auto color_keys = resolve_cache.Stamp(keyed, 1, id);
+      Require(name, "color metadata", resolve_cache.Reuse(id, color_keys),
+          "a clear-key result did not last in its draw window");
       (void)cache.FindDepthTarget(depth_id, depth.desc);
-      Require(name, "metadata insert", !resolve_cache.Reuse(depth_id, associated),
-          "new HTile metadata kept the stamp current");
+      Require(name, "metadata insert", !resolve_cache.Reuse(id, color_keys) &&
+          resolve_cache.Reuse(depth_id, associated),
+          "new HTile metadata kept a clear-key result, or outdated a depth target");
       resolve_depth();
       const auto described = depth.desc.stamp;
       (void)cache.FindDepthTarget(depth_id, depth.desc);
@@ -25093,6 +25194,39 @@ public:
       }
       registers.SetRenderControl({});
 
+      // An HTile fill between two draws of one pass records nothing, so the pass stays open. The
+      // next draw must still clear the depth image.
+      {
+        shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(null_pixels[0].data()));
+        const auto htile = stencil_target.htile_data_base_addr;
+        const auto draw_again = [&] {
+          RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        };
+        const auto goes_on = [&] {
+          return RenderExecutorTestAccess::ContinuesPass(executor, scheduler.Current());
+        };
+        draw_again();
+        vk::ClearValue zero{};
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1}, zero);
+        draw_again();
+        const auto pass = scheduler.Current().OpenPass();
+        draw_again();
+        Require(name, "same pass", pass != 0 && scheduler.Current().OpenPass() == pass && goes_on(),
+                "consecutive draws with the same targets did not go on in one pass");
+        (void)cache.NoteMetaFill(htile, depth.desc.info.metadata.range.size, 0, false);
+        Require(name, "fill in the pass", scheduler.Current().OpenPass() == pass &&
+                cache.IsMetaCleared(htile, 0) && !goes_on(),
+                "an HTile fill ended the pass, or the pass went on over its clear");
+        draw_again();
+        const auto cleared = ReadCachedTexel(name, context, depth.image_id, {}, {extent, extent, 1});
+        Require(name, "clear in the pass", !cache.IsMetaCleared(htile, 0) &&
+                std::ranges::all_of(cleared, [](u32 v) { return v == 0x3f800000u; }),
+                "a draw went on in the pass and lost the HTile clear before it");
+      }
+
       // A depth-only draw retains the previous PS address and write masks, but
       // SPI_SHADER_COL_FORMAT disables its exports. Compiling this stale PS
       // with the new zero-input metadata would fail before the depth draw.
@@ -27613,6 +27747,9 @@ public:
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
+#include "GuestInputGpuTests.inc"
+#include "OptHeapTests.inc"
+#include "OptBufferTests.inc"
 
 private:
   bool m_rasterization_supported = true;
@@ -54998,6 +55135,8 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+#include "OptStateTests.inc"
+
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
 // Float) share a vertex module; each draw's pipeline holds its own format.
 void CheckVertexFormatModules(VulkanHarness &vulkan) {
@@ -62120,6 +62259,11 @@ int main(int argc, char **argv) {
     CheckSharedGraphicsModules(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
+    VulkanHarness vulkan;
+    CheckDrawState(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
     VulkanHarness vulkan;
     CheckComputeLdsLimit(vulkan);
@@ -62751,6 +62895,12 @@ int main(int argc, char **argv) {
     CheckPm4Predication(vulkan.RuntimeRenderer());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-heap-changes-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckResidentImageHeap();
+    vulkan.CheckImageHeapChanges();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--descriptor-heap-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDescriptorHeapLargeSet();
@@ -62849,6 +62999,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--stream-window-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckStreamCopyWindow();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-lookup-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBufferLookups();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--resolve-cache-only") == 0) {
@@ -63211,6 +63366,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--read-ahead-only") == 0) {
     VulkanHarness vulkan;
     for (const auto *mode : {"1", "2"}) vulkan.CheckTableReadAhead(mode);
+    vulkan.CheckGuestInput();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
@@ -63506,6 +63662,7 @@ int main(int argc, char **argv) {
   CheckGuardedRecordImageTable(vulkan);
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
+  vulkan.CheckImageHeapChanges();
   CheckDynamicSampleOffsets(vulkan, 32u);
   CheckDynamicSampleOffsets(vulkan, 64u);
   CheckFiniteFirstLaneImageChoice(vulkan);
@@ -63521,6 +63678,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
+  vulkan.CheckBufferLookups();
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
@@ -63530,6 +63688,7 @@ int main(int argc, char **argv) {
   CheckComputeQueueModules(vulkan);
   CheckGraphicsPushDataModules(vulkan);
   CheckSharedGraphicsModules(vulkan);
+  CheckDrawState(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   vulkan.CheckOrderedDispatch();
@@ -63538,6 +63697,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckGuestInput();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

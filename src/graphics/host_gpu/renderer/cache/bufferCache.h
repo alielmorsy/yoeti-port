@@ -187,6 +187,16 @@ private:
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
+	// The buffer around a page, noted when a lookup accessed it, in a slot picked by the page.
+	// Unregister forgets it.
+	struct PageLookup {
+		uint64_t page = UINT64_MAX;
+		uint64_t end  = 0; // Of the buffer.
+		uint64_t tick = 0; // Of the collector at that access.
+		BufferId id;
+	};
+	static constexpr size_t PAGE_LOOKUPS = 4096;
+
 	// Bytes GPU work of one scheduler tick writes, or a later tick than the write's own.
 	struct WriteBatch {
 		uint64_t tick;
@@ -202,6 +212,8 @@ private:
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
 	void TouchBuffer(const Buffer& buffer);
+	// The noted lookup of a registered buffer that holds the range, or null.
+	[[nodiscard]] const PageLookup* FindPageLookup(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] uint64_t CurrentTick() const;
 	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
 	// that would have to wait for the GPU itself is not worth a place in the queue.
@@ -330,6 +342,8 @@ private:
 	StreamBuffer                                      m_download_buffer;
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
+	std::vector<PageLookup>                           m_page_lookups =
+	    std::vector<PageLookup>(PAGE_LOOKUPS);
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;

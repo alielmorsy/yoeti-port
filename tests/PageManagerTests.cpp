@@ -168,6 +168,8 @@ struct ProtectionCall {
 };
 std::vector<ProtectionCall> g_protection_ranges;
 std::mutex g_protection_log_mutex;
+const PageManager *g_stamped = nullptr; // Its stamps while a protection changes.
+std::vector<uint32_t> g_stamps_seen;
 
 bool ProtectAddressSpace(uint64_t vaddr, uint64_t size,
                          Common::VirtualMemory::Mode mode) {
@@ -182,6 +184,9 @@ bool ProtectAddressSpace(uint64_t vaddr, uint64_t size,
     std::lock_guard lock(g_protection_log_mutex);
     g_protection_calls++;
     g_protection_ranges.push_back({vaddr, size});
+    if (g_stamped != nullptr) {
+      g_stamps_seen.push_back(g_stamped->Stamp(vaddr));
+    }
   }
   return VirtualProtect(reinterpret_cast<void *>(vaddr), size, protection,
                         &old_protection) != 0;
@@ -301,6 +306,48 @@ void TestHotPages() {
   Check(copy(61, 6) == 1 && copied[0] == std::pair {page * 6, uint64_t {60}} && hot.AnyWritten() &&
             copy(62, 6) == 1 && copied[0] == std::pair {page * 4, uint64_t {61}} && !hot.AnyWritten(),
         "an unfinished page held up a finished one or was forgotten");
+
+  // Pages found in any order are copied in address order, also after a stop and after some left.
+  constexpr uint64_t count = Libs::Graphics::HotPages::MaxPages;
+  constexpr uint64_t step = 613; // Has no common factor with count, so every page comes up once.
+  Libs::Graphics::HotPages many;
+  std::vector<std::pair<uint64_t, uint64_t>> pages;
+  const auto copy_many = [&](uint64_t tick, uint64_t frame, size_t limit) {
+    pages.clear();
+    many.ForEachSubmitted(tick, frame, [&](uint64_t address, uint64_t written) {
+      if (pages.size() == limit) return false;
+      pages.emplace_back(address, written);
+      return true;
+    });
+  };
+  // The pages [first, count), of which only the even ones are left if asked for, in order.
+  const auto copied_from = [&](uint64_t first, uint64_t limit, bool even, uint64_t tick) {
+    size_t at = 0;
+    for (uint64_t i = first; i < count && at < limit; ++i) {
+      if (even && i % 2 != 0) continue;
+      if (at == pages.size() || pages[at++] != std::pair{page * 2 * i, tick}) return false;
+    }
+    return at == pages.size();
+  };
+  for (uint64_t frame = 1; frame <= 2; ++frame)
+    for (uint64_t i = 0; i < count; ++i) many.NoteWait(page * 2 * (i * step % count), frame);
+  many.NoteWait(page, 2);
+  many.NoteWait(page, 3);
+  Check(many.Size() == count, "the page limit was not kept");
+  for (uint64_t i = 0; i < count; ++i) many.NoteWrite(page * 2 * (i * step % count) + 8, 8, 70);
+  many.NoteWrite(page, page, 71);
+  copy_many(71, 3, 100);
+  Check(copied_from(0, 100, false, 70), "hot pages were not copied in address order");
+  copy_many(71, 3, count);
+  Check(copied_from(100, count, false, 70) && !many.AnyWritten(),
+        "a stop lost or repeated hot pages");
+  constexpr uint64_t later = 3 + Libs::Graphics::HotPages::IdleFrames;
+  for (uint64_t i = 0; i < count; i += 2) many.NoteWait(page * 2 * i, later);
+  many.NoteWrite(0, page * 2 * count, 80);
+  many.Forget(later);
+  copy_many(81, later, count);
+  Check(many.Size() == count / 2 && copied_from(0, count, true, 80) && !many.AnyWritten(),
+        "forgetting idle pages mixed up the ones left");
 }
 
 void TestSharedWatcherCounts() {
@@ -339,6 +386,57 @@ void TestWatcherTable() {
         "the table does not show which page traps reads");
   manager.UpdatePageWatchers<false, true>(address, page_size);
   Check(!traps_reads(address), "the table kept a released read watcher");
+  manager.UpdatePageWatchers<false>(address, page_size * 2);
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
+// A stamp is odd only while every store traps, and never comes back once a store could get through.
+void TestStamps() {
+  PageManager manager;
+  constexpr auto page_size = TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(page_size * 3);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto odd = [&](uint64_t page = 0) {
+    return manager.Stamp(address + page * page_size) % 2 != 0;
+  };
+  Check(!odd(), "a page nobody watches has an odd stamp");
+  g_stamps_seen.clear();
+  g_stamped = &manager;
+  manager.UpdatePageWatchers<true>(address, page_size * 2);
+  Check(g_stamps_seen.size() == 1 && g_stamps_seen[0] % 2 == 0 && odd() && odd(1) && !odd(2),
+        "a stamp was odd before stores trapped, or not afterwards");
+  auto stamp = manager.Stamp(address);
+  manager.UpdatePageWatchers<true>(address, page_size);
+  manager.UpdatePageWatchers<false>(address, page_size);
+  Check(manager.Stamp(address + 100) == stamp, "a second watcher changed the stamp");
+
+  manager.UpdatePageWatchers<false>(address, page_size);
+  Check(g_stamps_seen.size() == 2 && g_stamps_seen[1] % 2 == 0 && !odd() && odd(1),
+        "a stamp was still odd when stores got through");
+  manager.UpdatePageWatchers<true>(address, page_size);
+  Check(odd() && manager.Stamp(address) != stamp, "a page that was open got its old stamp back");
+
+  // A page that traps reads may hold GPU-written bytes.
+  stamp = manager.Stamp(address);
+  manager.UpdatePageWatchers<true, true>(address, page_size);
+  Check(!odd(), "a page that traps reads has an odd stamp");
+  manager.UpdatePageWatchers<false, true>(address, page_size);
+  Check(odd() && manager.Stamp(address) != stamp, "a page the GPU wrote got its old stamp back");
+
+  stamp = manager.Stamp(address);
+  const auto next = manager.Stamp(address + page_size);
+  manager.NoteWrite(address + page_size - 4, 8);
+  Check(odd() && odd(1) && manager.Stamp(address) != stamp && manager.Stamp(address + page_size) != next,
+        "a write past the protection kept a stamp");
+  manager.ForgetStamps(address, page_size);
+  Check(!odd() && odd(1), "a page that may be open has an odd stamp, or its neighbour has none");
+  manager.NoteWrite(address, 4);
+  Check(!odd(), "a write made a forgotten stamp odd");
+  manager.UpdatePageWatchers<false>(address, page_size);
+  Check(!odd(), "a stamp turned odd when stores got through");
+  manager.UpdatePageWatchers<true>(address, page_size);
+  Check(odd(), "a page watched again has no stamp");
+  g_stamped = nullptr;
   manager.UpdatePageWatchers<false>(address, page_size * 2);
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
@@ -780,6 +878,7 @@ int main(int argc, char **argv) {
   TestWatchAndUnwatch(Libs::LibKernel::Memory::kExtendedMemoryBase);
   TestSharedWatcherCounts();
   TestWatcherTable();
+  TestStamps();
   TestCrossRegionRange();
   TestHotPages();
   TestBatchedWatcherRanges();

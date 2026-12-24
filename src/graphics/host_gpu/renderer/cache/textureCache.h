@@ -20,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <source_location>
+#include <span>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -34,6 +35,7 @@ class CommandScheduler;
 class RenderExecutor;
 class ResolveCache;
 class TextureCache;
+struct TextureBinding;
 struct TextureCacheTestAccess;
 
 namespace BcAlias {
@@ -106,6 +108,9 @@ public:
 	// Takes the pending HTile clears of a depth bind. True if every bound layer has one, so that the
 	// attachment can load them as its clear; if only some have, this clears those layers.
 	[[nodiscard]] bool TakeMetaClears(ImageId id, const ImageDesc& desc);
+	// Accesses sampled textures whose views are known. False if FindTexture would do more for one of
+	// them; the caller then calls it for all.
+	[[nodiscard]] bool AccessTextures(std::span<const TextureBinding> textures);
 	// Whether the range is whole known HTile slices, the first of them at the start of a surface.
 	[[nodiscard]] bool IsWholeMeta(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);

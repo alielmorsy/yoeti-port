@@ -130,10 +130,30 @@ struct PageManager::Impl {
 	              offsetof(PageState, access_watchers) == TRACKER_PAGE_ACCESS_OFFSET);
 
 	struct Region {
-		std::array<PageState, REGION_PAGES> pages;
-		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
+		std::array<PageState, REGION_PAGES>             pages;
+		std::atomic_flag                                lock = ATOMIC_FLAG_INIT;
+		std::array<std::atomic<uint32_t>, REGION_PAGES> stamps {};
 	};
 	static_assert(offsetof(Region, pages) == 0);
+
+	// Other threads may count a write meanwhile.
+	static void SetOdd(std::atomic<uint32_t>& stamp, bool odd) noexcept {
+		auto value = stamp.load(std::memory_order_relaxed);
+		while (((value & 1u) != 0) != odd && !stamp.compare_exchange_weak(value, value + 1u)) {
+		}
+	}
+
+	template <typename Fn>
+	void ForEachStamp(uint64_t vaddr, uint64_t size, Fn&& fn) const noexcept {
+		if (size == 0 || vaddr >= ADDRESS_SIZE || size > ADDRESS_SIZE - vaddr) [[unlikely]] {
+			return;
+		}
+		for (auto page = vaddr / PAGE_SIZE; page <= (vaddr + size - 1u) / PAGE_SIZE; ++page) {
+			if (auto* region = FindRegion(page * PAGE_SIZE); region != nullptr) [[likely]] {
+				fn(region->stamps[page % REGION_PAGES]);
+			}
+		}
+	}
 
 	Impl() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -207,6 +227,12 @@ struct PageManager::Impl {
 		const auto release_pending = [&] {
 			if (range_bytes != 0) {
 				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				if (perms == Common::VirtualMemory::Mode::Read) {
+					// Only now does every store trap.
+					for (auto page = range_begin; page < range_begin + range_bytes / PAGE_SIZE; ++page) {
+						SetOdd(region.stamps[page], true);
+					}
+				}
 				range_bytes           = 0;
 				potential_range_bytes = 0;
 			}
@@ -222,6 +248,10 @@ struct PageManager::Impl {
 			const auto new_count = update ? page.AddDelta<delta, is_read>(address)
 			                              : page.AddDelta<0, is_read>(address);
 			const auto new_perms = page.Perms();
+			if (old_perms == Common::VirtualMemory::Mode::Read && new_perms != old_perms) {
+				// Before the first store can get through.
+				SetOdd(region.stamps[page_index], false);
+			}
 
 			if (new_perms != perms) [[unlikely]] {
 				release_pending();
@@ -280,6 +310,25 @@ PageManager::~PageManager() = default;
 
 const void* PageManager::Watchers() const noexcept {
 	return m_impl->regions.get();
+}
+
+uint32_t PageManager::Stamp(uint64_t vaddr) const noexcept {
+	if (vaddr >= ADDRESS_SIZE) [[unlikely]] {
+		return 0;
+	}
+	const auto* region = m_impl->FindRegion(vaddr);
+	if (region == nullptr) [[unlikely]] {
+		return 0;
+	}
+	return region->stamps[vaddr / PAGE_SIZE % REGION_PAGES].load(std::memory_order_acquire);
+}
+
+void PageManager::NoteWrite(uint64_t vaddr, uint64_t size) const noexcept {
+	m_impl->ForEachStamp(vaddr, size, [](std::atomic<uint32_t>& stamp) { stamp.fetch_add(2u); });
+}
+
+void PageManager::ForgetStamps(uint64_t vaddr, uint64_t size) const noexcept {
+	m_impl->ForEachStamp(vaddr, size, [](std::atomic<uint32_t>& stamp) { Impl::SetOdd(stamp, false); });
 }
 
 template <bool track, bool is_read>

@@ -836,7 +836,6 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shared_memory = {};
 	prepared.images.resize(program.info.images.size());
 	prepared.image_sources.resize(program.info.images.size());
-	prepared.samplers.clear();
 	prepared.shader_data.clear();
 	auto& resolve_cache = m_context.GetResolveCache();
 	PerfDiag::g_image_shader = program.shader_hash;
@@ -851,18 +850,33 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		if (m_lod_stats || source.module != runtime.module->id ||
 		    source.value != snapshot.images[i] ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-			source       = {snapshot.images[i], runtime.module->id};
-			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
-			binding.mip_views.swap(image.mip_views);
-			binding.mip_views.clear();
-			image = std::move(binding);
+			const auto& resource = program.info.images[i];
+			source               = {snapshot.images[i], runtime.module->id};
+			const auto* known =
+			    m_lod_stats ? nullptr : resolve_cache.FindTexture(resource, snapshot.images[i]);
+			if (known != nullptr) {
+				image = *known;
+			} else {
+				auto binding = ResolveTexture(resource, snapshot.images[i]);
+				binding.mip_views.swap(image.mip_views);
+				binding.mip_views.clear();
+				image = std::move(binding);
+				resolve_cache.SetTexture(resource, snapshot.images[i], image);
+			}
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
-	prepared.samplers.reserve(program.info.samplers.size());
-	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(
-		    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+	// The sampler cache keeps every sampler it made.
+	if (prepared.sampler_module != runtime.module->id ||
+	    prepared.sampler_values != snapshot.samplers) {
+		prepared.sampler_module = runtime.module->id;
+		prepared.sampler_values = snapshot.samplers;
+		prepared.samplers.clear();
+		prepared.samplers.reserve(program.info.samplers.size());
+		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+			prepared.samplers.push_back(NativeSampler(
+			    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+		}
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.info.user_data_registers) {
@@ -987,6 +1001,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
 	PerfDiag::g_image_shader  = program.shader_hash;
+	// A binding that PrepareBindings kept has the views of its last use.
+	if (texture_cache.AccessTextures(images)) {
+		return;
+	}
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
@@ -1014,7 +1032,12 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else {
+			const bool unknown = binding.image_view == nullptr;
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			if (unknown) {
+				m_context.GetResolveCache().SetTextureView(resource, snapshot.images[i],
+				                                           binding.image_id, binding.image_view);
+			}
 		}
 	}
 }
@@ -1047,6 +1070,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			target.desc.view_info.base_layer = target.guest_array_layer;
 			target.image_id = cache.FindImage(target.desc);
 			BindRenderTarget(target.image_id);
+			m_target_registers.known = false;
+			m_pass.number            = 0;
 		}
 	}
 	// A sampled view can grow the depth image into a larger one at the same address.
@@ -1056,6 +1081,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			old_image.binding = {};
 			depth.image_id    = cache.FindImage(depth.desc);
 			BindRenderTarget(depth.image_id);
+			m_target_registers.known = false;
+			m_pass.number            = 0;
 			// Depth found again from a color copy frees the image a binding of this draw holds.
 			for (auto* stage: stages) {
 				for (const auto& binding: stage->images) {

@@ -19,8 +19,10 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -39,10 +41,12 @@
 
 namespace Libs::Graphics {
 
-// A mapped shader and its vertex metadata, parsed once when it is mapped.
+// A mapped shader and its metadata, parsed once when it is mapped.
 struct ShaderMapData: ShaderMappedData {
 	ShaderVertexMetadata vertex;
 	const char*          vertex_error = nullptr;
+	// Inputs a pixel shader interpolates itself.
+	uint32_t             custom_inputs = 0;
 };
 
 struct ShaderMapEntry {
@@ -52,6 +56,16 @@ struct ShaderMapEntry {
 
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
+static std::atomic<uint64_t>                                           g_shader_map_version {1};
+
+// Entries looked up before, by address. Only used while programs are prepared, which the renderer
+// serializes.
+struct KnownShader {
+	uint64_t       addr    = 0;
+	uint64_t       version = 0;
+	ShaderMapEntry entry {};
+};
+static std::array<KnownShader, 256> g_known_shaders;
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
@@ -88,16 +102,36 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	const auto hash        = XXH3_64bits(binary, mapped.code_size_bytes);
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
+	for (uint32_t i = 0; data.input_semantics != nullptr && i < data.num_input_semantics && i < 32u;
+	     i++) {
+		const auto& semantic = data.input_semantics[i];
+		if (semantic.is_custom != 0 && semantic.is_f16 == 0) {
+			mapped.custom_inputs |= 1u << i;
+		}
+	}
 	std::scoped_lock lock(g_shader_map_mutex);
 	(*g_shader_map)[addr] = {mapped, hash};
+	g_shader_map_version.fetch_add(1, std::memory_order_release);
 }
+
+uint64_t ShaderMapVersion() { return g_shader_map_version.load(std::memory_order_acquire); }
 
 static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
 
+	// Programs start at multiples of 256 bytes.
+	auto& known = g_known_shaders[(addr >> 8u) % g_known_shaders.size()];
+	// Read before the entry, so that a shader mapped meanwhile outdates it.
+	const auto version = ShaderMapVersion();
+	bool       current = known.addr == addr && known.version == version;
+	if (current) [[likely]] {
+		return known.entry;
+	}
+
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
+		known = {addr, version, iter->second};
 		return iter->second;
 	}
 
@@ -326,7 +360,7 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 static void ShaderGetStaticInputInfoPS(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
-	const ShaderMappedData& data, ShaderPixelInputInfo& ps_info) {
+	const ShaderMapData& data, ShaderPixelInputInfo& ps_info) {
 	KYTY_PROFILER_FUNCTION();
 
 	ps_info.float_mode          = regs.ps_regs.rsrc1.float_mode;
@@ -350,12 +384,8 @@ static void ShaderGetStaticInputInfoPS(
 	if ((active_inputs & 0x00000004u) != 0) {
 		ps_info.ps_perspective_centroid_vgpr = 2u * std::popcount(active_inputs & 0x3u);
 	}
-	for (uint32_t i = 0; i < data.num_input_semantics && i < ps_info.input_num && i < 32u; i++) {
-		const auto& semantic = data.input_semantics[i];
-		if (semantic.is_custom != 0 && semantic.is_f16 == 0) {
-			ps_info.custom_interpolation_mask |= 1u << i;
-		}
-	}
+	ps_info.custom_interpolation_mask =
+	    data.custom_inputs & static_cast<uint32_t>((uint64_t {1} << ps_info.input_num) - 1u);
 	ps_info.ps_pos_x                     = (active_inputs & 0x00000100u) != 0;
 	ps_info.ps_pos_y                     = (active_inputs & 0x00000200u) != 0;
 	ps_info.ps_pos_z                     = (active_inputs & 0x00000400u) != 0;

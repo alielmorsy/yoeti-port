@@ -171,6 +171,12 @@ public:
 		return true;
 	}
 
+	// Whether the page is mapped here and nowhere else in guest memory. Needs no lock either.
+	[[nodiscard]] bool IsBackedOnce(uint64_t vaddr) const {
+		const auto entry = LoadPage(vaddr >> PageBits);
+		return entry != 0 && m_views[entry - 1u].load(std::memory_order_acquire) == 1u;
+	}
+
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
 	// current bytes, or zeros for a page unmapped between the check and the copy.
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) const {
@@ -312,14 +318,19 @@ private:
 				entries = new std::atomic<uint32_t>[BucketPages] {};
 				bucket.store(entries, std::memory_order_release);
 			}
-			entries[page % BucketPages].store(entry, std::memory_order_relaxed);
+			m_views[entry - 1u].fetch_add(1u);
+			if (const auto old = entries[page % BucketPages].exchange(entry); old != 0) {
+				m_views[old - 1u].fetch_sub(1u);
+			}
 		}
 	}
 
 	void ClearPages(uint64_t vaddr, uint64_t size) {
 		for (auto page = vaddr >> PageBits; page < (vaddr + size) >> PageBits; ++page) {
-			m_pages[page / BucketPages].load(std::memory_order_relaxed)[page % BucketPages].store(
-			    0, std::memory_order_relaxed);
+			auto* entries = m_pages[page / BucketPages].load(std::memory_order_relaxed);
+			if (const auto old = entries[page % BucketPages].exchange(0u); old != 0) {
+				m_views[old - 1u].fetch_sub(1u);
+			}
 		}
 	}
 
@@ -525,6 +536,9 @@ private:
 	uint8_t*                                                     m_backing_base = nullptr;
 	uint64_t                                                     m_size         = 0;
 	std::array<std::atomic<std::atomic<uint32_t>*>, BucketCount> m_pages {};
+	// How many guest pages map each backing page.
+	std::unique_ptr<std::atomic<uint32_t>[]> m_views =
+	    std::make_unique<std::atomic<uint32_t>[]>((m_size + PageMask) >> PageBits);
 };
 
 // Callers change it with the state lock held exclusively and query it under the operation lock or
@@ -643,6 +657,8 @@ public:
 		return m_backing->IsBacked(vaddr, size);
 	}
 
+	[[nodiscard]] bool IsBackedOnce(uint64_t vaddr) const { return m_backing->IsBackedOnce(vaddr); }
+
 	[[nodiscard]] bool EqualsBacking(uint64_t vaddr, const void* data, uint64_t size) const {
 		return m_backing->EqualsBacking(vaddr, data, size);
 	}
@@ -679,7 +695,11 @@ public:
 	}
 
 	bool Protect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		// This replaces the tracker's protection. Again afterwards, in case the tracker came between.
+		ForgetPageStamps(vaddr, size);
+		const bool protected_all = ProtectMappedUnlocked(vaddr, size, mode);
+		ForgetPageStamps(vaddr, size);
+		return protected_all;
 	}
 
 	// Tracker protections only read m_mapped; the page tracker orders them per page.
@@ -691,6 +711,7 @@ public:
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	                VirtualMemory::Mode               mode,
 	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
+		const MappingChange change;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		const bool replacing = ContainsMappedUnlocked(vaddr, size, MappingType::Backing);
 #else
@@ -706,6 +727,7 @@ public:
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
+			ForgetPageStamps(vaddr, size);
 			if (!replacing) {
 				AddMappedUnlocked(vaddr, size, MappingType::Backing);
 			}
@@ -721,6 +743,7 @@ public:
 		if (!ContainsMappedUnlocked(vaddr, size, MappingType::Backing)) {
 			return false;
 		}
+		const MappingChange change;
 		m_backing->Unmap(vaddr, size);
 		RemoveMappedUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);

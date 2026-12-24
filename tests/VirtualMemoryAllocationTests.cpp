@@ -2255,6 +2255,50 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// Page stamps only cover stores at one address, so a page mapped twice gets none.
+void TestPagesMappedOnce() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test      = "PagesMappedOnce";
+	int64_t     phys_addr = 0;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(SceKernelDirectMemoryStart, KernelGetDirectMemorySize(),
+	                                   SceKernelPageSize * 3, SceKernelPageSize, SceKernelMtypeC,
+	                                   &phys_addr),
+	        "KernelAllocateDirectMemory");
+	const auto map = [&](const char* name) {
+		void* addr = nullptr;
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&addr, SceKernelPageSize * 3, SceKernelProtCpuRw, 0,
+		                                   phys_addr, SceKernelPageSize, name),
+		        "KernelMapNamedDirectMemory");
+		return reinterpret_cast<uint64_t>(addr);
+	};
+	const auto once = [](uint64_t base) {
+		uint32_t pages = 0;
+		for (uint32_t i = 0; i < 3u; ++i) {
+			pages |= TestIsBackedOnce(base + i * SceKernelPageSize + 8u) ? 1u << i : 0u;
+		}
+		return pages;
+	};
+	const auto base = map("mapped_once");
+	Check(test, once(base) == 7u, "a page mapped once was not known as such");
+	auto       epoch = MappingEpoch();
+	const auto alias = map("mapped_twice");
+	Check(test, once(base) == 0u && once(alias) == 0u, "a second mapping was not noticed");
+	Check(test, MappingEpoch() != epoch, "a second mapping kept the epoch");
+	epoch = MappingEpoch();
+	CheckOk(test, KernelMunmap(alias + SceKernelPageSize, SceKernelPageSize), "KernelMunmap(alias middle)");
+	Check(test, once(base) == 2u && once(alias) == 0u,
+	      "unmapping a part of the second mapping was not noticed, or changed its neighbours");
+	Check(test, MappingEpoch() != epoch, "unmapping kept the epoch");
+	CheckOk(test, KernelMunmap(alias, SceKernelPageSize), "KernelMunmap(alias begin)");
+	CheckOk(test, KernelMunmap(alias + SceKernelPageSize * 2, SceKernelPageSize), "KernelMunmap(alias end)");
+	Check(test, once(base) == 7u, "a page is still known as mapped twice");
+	CheckOk(test, KernelReleaseDirectMemory(phys_addr, SceKernelPageSize * 3), "KernelReleaseDirectMemory");
+	Check(test, once(base) == 0u, "an unmapped page is known as mapped");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestDirectPartialProtectUnmapPreservesNeighbors() {
 	const char* test      = "DirectPartialProtectUnmapPreservesNeighbors";
 	const auto  size      = SceKernelPageSize * 3;
@@ -6576,6 +6620,7 @@ int main(int argc, char** argv) {
 		RunTest(TestGuestFreeRangeSearchSkipsEarlierFragments);
 		RunTest(TestGuestFreeRangeSearchDoesNotUnderflow);
 		RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
+		RunTest(TestPagesMappedOnce);
 		RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
 		RunTest(TestDirectTrimmedAliasRelease);
 		RunTest(TestDirectMappingNamesTypesAndValidation);
@@ -6602,6 +6647,7 @@ int main(int argc, char** argv) {
 		RunTest(TestFixedNoOverwriteRejectsReservedRange);
 		RunTest(TestFixedArenaChurnKeepsRangesExact);
 		RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
+		RunTest(TestPagesMappedOnce);
 		RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
 #if defined(__linux__)
 		RunTest(TestFixedDirectReplacementPreservesAccess);
@@ -6623,6 +6669,7 @@ int main(int argc, char** argv) {
 		RunTest(TestCopySparseMemoryMappings);
 		RunTest(TestSparseReadDuringDirectCommit);
 		RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
+		RunTest(TestPagesMappedOnce);
 		RunTest(TestFlexibleMemoryUsesSharedBacking);
 		RunTest(TestFlexibleMemoryReuseIsZeroFilled);
 		return g_failed_tests == 0 ? 0 : 1;
@@ -6725,6 +6772,7 @@ int main(int argc, char** argv) {
 	RunTest(TestFixedReplacementGpuUnmaps);
 	RunTest(TestFixedReserveValidatesBeforeUnmapping);
 	RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
+	RunTest(TestPagesMappedOnce);
 	RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
 	RunTest(TestDirectTrimmedAliasRelease);
 	RunTest(TestFixedArenaChurnKeepsRangesExact);

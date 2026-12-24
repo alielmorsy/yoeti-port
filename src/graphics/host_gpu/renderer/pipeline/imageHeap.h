@@ -70,6 +70,14 @@ private:
 	// A stale element's slots move to a new element of its descriptor, a buried one's to null.
 	enum class State : uint8_t { Live, Stale, Buried };
 
+	struct View;
+
+	// A probe of a view, whose slot selects an element.
+	struct Place {
+		View*    view  = nullptr;
+		uint64_t probe = 0;
+	};
+
 	struct Element {
 		Key      key;
 		ImageId  image;
@@ -77,9 +85,15 @@ private:
 		uint32_t kind   = 0;
 		uint32_t refs   = 0; // Slots of all views that select it.
 		State    state  = State::Live;
+		Place    first; // Of those refs slots; the views' links lead to the others.
 	};
 
 	struct Memory;
+
+	struct Link {
+		Place previous;
+		Place next;
+	};
 
 	struct View {
 		Memory&                      memory;
@@ -89,6 +103,7 @@ private:
 		uint64_t                     limit   = 0; // Probes a key domain allows, if fewer.
 		ImageResource                root;
 		std::vector<uint32_t>        slots; // Plus a trailing null slot.
+		std::vector<Link>            links; // Per probe: other places of the element it selects.
 		std::vector<uint32_t>        kind_keys;
 		std::vector<DescriptorValue> kinds; // One representative per kind_keys entry.
 		std::unique_ptr<Buffer>      buffer;
@@ -117,13 +132,13 @@ private:
 	void     Drop(Memory& memory);
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
-	void     Assign(View& view, size_t slot, uint32_t entry);
+	void     Assign(View& view, uint64_t probe, uint32_t entry);
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
 	void     Retire();
 	void     Mark(uint32_t index, State state);
 	template <typename Fn>
-	bool     ForEachChanged(Fn&& fn);
+	void     ForEachChanged(Fn&& fn);
 	void     Repoint();
 	void     TakeChanges();
 	ImageId  CurrentImage(const Image::HeapChange& change);
@@ -140,6 +155,8 @@ private:
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
+	std::unordered_multimap<uint64_t, uint32_t>       m_by_serial; // Selected elements with images.
+	std::vector<uint32_t>                             m_marked;    // Their slots have to move.
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.
 	std::vector<uint32_t>                             m_released; // Unselected after the upload.

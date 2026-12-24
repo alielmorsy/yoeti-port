@@ -67,6 +67,17 @@ public:
 		Replace(first, last, parts, count);
 	}
 
+	// Empties the set but keeps a block's memory for the next time it outgrows m_small.
+	void Clear() {
+		m_small_count = 0;
+		if (!m_blocks.empty()) {
+			m_spare = std::move(m_blocks.front());
+			m_spare.clear();
+			m_blocks.clear();
+			m_heads.clear();
+		}
+	}
+
 	template <typename Func>
 	void ForEach(Func&& func) const {
 		for (size_t block = 0; block < BlockCount(); ++block) {
@@ -196,7 +207,7 @@ private:
 				m_small_count = size;
 				return;
 			}
-			auto& block = m_blocks.emplace_back();
+			auto& block = m_blocks.emplace_back(std::move(m_spare));
 			block.reserve(BlockMax + 1);
 			block.assign(data, data + m_small_count);
 			m_heads.push_back(data[0].begin);
@@ -293,6 +304,7 @@ private:
 	size_t                         m_small_count = 0; // 0 if there are blocks.
 	std::vector<Intervals>         m_blocks;
 	std::vector<uint64_t>          m_heads;
+	Intervals                      m_spare; // Empty: memory for the first block.
 };
 
 } // namespace Libs::Graphics

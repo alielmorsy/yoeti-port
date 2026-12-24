@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_RESOLVESTAMP_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_RESOLVESTAMP_H_
 
+#include "graphics/host_gpu/regionDefinitions.h"
+
 #include <cstdint>
 
 namespace Libs::Graphics {
@@ -8,6 +10,8 @@ namespace Libs::Graphics {
 // PS5: what a FindImage result depends on; ResolveCache::Reuse checks it. A zero epoch is never
 // current.
 struct ResolveStamp {
+	// FindImage looks at the images that overlap the range.
+	GuestRange range;
 	uint64_t epoch  = 0;
 	uint64_t window = 0;
 	uint64_t tick   = 0;

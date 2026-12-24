@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
@@ -339,7 +340,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
-	m_resolve_cache.Invalidate();
+	m_resolve_cache.Invalidate(data);
 	m_total_used_memory += image.AccountedSize();
 	ForEachBlockAlias(image.info, [&](Image& other) { image.block_alias = other.block_alias = true; });
 }
@@ -363,7 +364,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
 	image.registered = false;
-	m_resolve_cache.Invalidate();
+	m_resolve_cache.Invalidate(image.info.data);
 }
 
 void TextureCache::DeleteImage(ImageId id, bool retire) {
@@ -1303,7 +1304,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		auto& image         = m_slot_images[id];
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
-		m_surface_metas.erase(range.address);
+		if (m_surface_metas.erase(range.address) != 0) {
+			m_resolve_cache.NoteClears();
+		}
 		if (range.size == 0 || view.level_count != 1) {
 			return;
 		}
@@ -1543,7 +1546,7 @@ ImageId TextureCache::ReleaseStencil(ImageId id) {
 		plane->info.pixel_format    = plane->backing.format;
 		plane->stencil_subresources = {0, plane->info.resources.levels, 0,
 		                               plane->info.resources.layers};
-		m_resolve_cache.Invalidate();
+		m_resolve_cache.Invalidate(plane->info.data);
 	} else {
 		auto info         = plane->info;
 		info.pixel_format = vk::Format::eR8Uint;
@@ -1583,7 +1586,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	auto& record = m_slot_images[association];
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
-		m_resolve_cache.Invalidate();
+		m_resolve_cache.Invalidate(record.info.data); // Which is the stencil range.
 		const auto& layers = depth.stencil_subresources;
 		// The guest keeps every plane in its own memory; the native image holds one per layer.
 		if (depth.backing.samples == 1) {
@@ -1881,6 +1884,26 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(view);
 }
 
+bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
+	std::scoped_lock lock {m_lock};
+	for (const auto& texture: textures) {
+		if (!texture.image_id) {
+			continue;
+		}
+		auto& image = m_slot_images[texture.image_id];
+		if (texture.image_view == nullptr || texture.desc.type != BindingType::Texture ||
+		    !image.registered || image.depth_id || image.binding.needs_rebind ||
+		    image.track_addr != image.info.data.address ||
+		    image.track_addr_end != image.info.data.End() || image.IsCpuDirty() ||
+		    image.IsBufferModified() || image.info.HasSeparateStencil() ||
+		    image.info.metadata.kind == ImageMetadataKind::Htile) {
+			return false;
+		}
+		TouchImage(image);
+	}
+	return true;
+}
+
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
@@ -1921,7 +1944,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {
-			m_resolve_cache.Invalidate();
+			m_resolve_cache.InvalidateMetadata();
 		}
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
@@ -2531,6 +2554,7 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 		return false;
 	}
 	std::scoped_lock lock {m_lock};
+	m_resolve_cache.NoteClears();
 	const auto       end     = address + size;
 	bool             cleared = false;
 	// From the first: a surface with many layers may begin before one that lies inside its HTile.
@@ -2728,6 +2752,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
+	m_resolve_cache.NoteClears();
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;

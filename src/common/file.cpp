@@ -7,8 +7,10 @@
 #include "common/platform/sysTimer.h"
 #include "common/stringUtils.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -207,6 +209,28 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 
 	if (m_p->f != nullptr) {
 		SysFileRead(data, size, *m_p->f, bytes_read);
+	}
+}
+
+void File::ReadToGuest(void* data, uint32_t size, uint32_t* bytes_read) {
+	constexpr uint32_t                chunk_size = 1u << 20u;
+	thread_local std::vector<uint8_t> chunk;
+	if (chunk.size() < std::min(size, chunk_size)) {
+		chunk.resize(std::min(size, chunk_size));
+	}
+	uint32_t read = 0;
+	while (read < size) {
+		const auto step = std::min(size - read, chunk_size);
+		uint32_t   got  = 0;
+		Read(chunk.data(), step, &got);
+		std::memcpy(static_cast<uint8_t*>(data) + read, chunk.data(), got);
+		read += got;
+		if (got < step) {
+			break;
+		}
+	}
+	if (bytes_read != nullptr) {
+		*bytes_read = read;
 	}
 }
 

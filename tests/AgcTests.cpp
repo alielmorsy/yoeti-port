@@ -167,6 +167,29 @@ TEST(ComputeOverlap, OnlyEarlierWindowsConflict) {
 	EXPECT_TRUE(group.Conflict(other, 3) == Cause::Access);
 	group.Clear();
 	EXPECT_FALSE(group.Conflict(reader, 4).has_value());
+
+	// Nothing of a cleared group is left, even of one with more ranges than fit in place.
+	ComputeAccess everything, probe;
+	for (uint64_t i = 0; i < 20; ++i) {
+		everything.reads.Add(0x10000 + i * 0x100, 0x10);
+		everything.writes.Add(0x20000 + i * 0x100, 0x10);
+	}
+	everything.images_read.push_back(ImageId {7});
+	everything.images_written.push_back(ImageId {8});
+	everything.address_readers.push_back(1);
+	everything.any_image = everything.gds = true;
+	probe                                 = everything;
+	for (uint64_t window = 5; window < 11; window += 3) {
+		group.Add(everything, window);
+		EXPECT_FALSE(group.Conflict(probe, window).has_value());
+		EXPECT_TRUE(group.Conflict(probe, window + 1) == Cause::Access);
+		group.Clear();
+		EXPECT_FALSE(group.Conflict(probe, window + 2).has_value());
+		EXPECT_TRUE(group.Earlier().reads.Empty() && group.Earlier().writes.Empty() &&
+		            group.Earlier().address_readers.empty() && !group.Earlier().gds);
+	}
+	probe.Clear();
+	EXPECT_FALSE(probe.Conflict(everything).has_value());
 }
 
 TEST(Agc, AcquireMemDbFlushIsGlobal) {

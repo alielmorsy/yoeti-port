@@ -174,6 +174,22 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
 
+// Changes at the begin and at the end of each change of a mapping.
+static std::atomic<uint32_t> g_mapping_epoch {0};
+
+struct MappingChange {
+	MappingChange() { g_mapping_epoch.fetch_add(1u); }
+	~MappingChange() { g_mapping_epoch.fetch_add(1u); }
+	KYTY_CLASS_NO_COPY(MappingChange);
+};
+
+// The pages may be open to stores although they are watched.
+static void ForgetPageStamps(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources != nullptr) {
+		g_gpu_resources->GetPageManager().ForgetStamps(vaddr, size);
+	}
+}
+
 #include "memoryAddressSpace.inc"
 
 enum class VirtualRangeType {
@@ -802,7 +818,25 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
-	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	if (written && g_gpu_resources != nullptr) [[likely]] {
+		g_gpu_resources->GetPageManager().NoteWrite(vaddr, size);
+	}
+	return written;
+}
+
+uint32_t WatchedPageStamp(uint64_t vaddr) {
+	const auto* resources = g_gpu_resources;
+	const auto  stamp     = resources != nullptr ? resources->GetPageManager().Stamp(vaddr) : 0u;
+	return (stamp & 1u) != 0 && g_guest_address_space->IsBackedOnce(vaddr) ? stamp : 0u;
+}
+
+bool HasPageStamp(uint64_t vaddr, uint32_t stamp) {
+	return g_gpu_resources != nullptr && g_gpu_resources->GetPageManager().Stamp(vaddr) == stamp;
+}
+
+uint32_t MappingEpoch() {
+	return g_mapping_epoch.load(std::memory_order_acquire);
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -905,6 +939,49 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	    !TryReadBufferBacking(vaddr, data, size)) {
 		std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	}
+}
+
+bool CanGuestWrite(uint64_t vaddr, uint64_t size) {
+	if (UINT64_MAX - vaddr < size) [[unlikely]] {
+		return false;
+	}
+	const auto end = vaddr + size;
+	for (auto current = vaddr; current < end;) {
+		auto next = end;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		constexpr DWORD writable =
+		    PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+		MEMORY_BASIC_INFORMATION info {};
+		if (VirtualQuery(reinterpret_cast<const void*>(current), &info, sizeof(info)) == 0 ||
+		    info.State != MEM_COMMIT) [[unlikely]] {
+			return false;
+		}
+		next = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+		if ((info.Protect & writable) != 0 && (info.Protect & PAGE_GUARD) == 0) [[likely]] {
+			current = next;
+			continue;
+		}
+#else
+		if (!g_guest_address_space->Owns(current, 1)) {
+			return true; // Host memory; the kernel checks nothing here.
+		}
+#endif
+		// Closed by the page tracker, or by the guest itself.
+		VirtualRanges::Range range {};
+		auto                 mode = VirtualMemory::Mode::NoAccess;
+		{
+			std::shared_lock state(g_memory_state_mutex);
+			if (!g_virtual_ranges->Query(current, 0, &range)) [[unlikely]] {
+				return false;
+			}
+		}
+		if (!IsCommittedRangeType(range.type) || !DecodeMemoryProtection(range.protection, &mode) ||
+		    (static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) == 0) [[unlikely]] {
+			return false;
+		}
+		current = std::min(next, range.start + range.size);
+	}
+	return true;
 }
 
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
@@ -2728,6 +2805,10 @@ uint64_t TestBackingBytesZeroed() {
 
 uint64_t TestGuestBackingSize() {
 	return g_guest_address_space->GetBackingSize();
+}
+
+bool TestIsBackedOnce(uint64_t vaddr) {
+	return g_guest_address_space->IsBackedOnce(vaddr);
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

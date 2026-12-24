@@ -6,10 +6,16 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <utility>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -27,11 +33,16 @@ constexpr uint32_t MaxCallDepth   = 8;
 // In a list the GPU thread is working on, the helper leaves the next few draws alone: the GPU
 // thread would reach them first.
 constexpr uint32_t Lead = 4;
-// Enough for every image of every shader with a heap; past it the list starts over.
-constexpr size_t MaxHeaps = 1024;
-// A shader whose results were useless this often in a row is only tried now and then.
-constexpr uint32_t MaxMisses     = 4;
+// Shaders share the views of a table, of which a scene has a few dozen; tables move to new bases.
+constexpr size_t MaxHeaps = 128;
+// A shader with this many misses is only tried now and then. A useful result takes back four, so
+// only shaders whose results are useless more than four times in five stay there.
+constexpr uint32_t MaxMisses     = 32;
+constexpr uint32_t MissesPerHit  = 4;
 constexpr uint32_t RetryInterval = 16;
+// Room a place for results keeps for the next stage.
+constexpr size_t MaxKeptWords  = 1024;
+constexpr size_t MaxKeptImages = 64;
 
 // Reading the clock costs about as much as a small comparison.
 constexpr uint32_t TimedInterval = 16;
@@ -100,8 +111,18 @@ struct TableReadAhead::Shader {
 	std::atomic<const ResourcePlan*> plan {nullptr};
 	std::atomic<uint32_t>            user_data_count {0};
 	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
-	std::atomic<uint32_t>            misses {0};
+	std::atomic<uint32_t>            misses {0}; // Up to MaxMisses.
 	uint32_t                         skips = 0; // Helper only.
+
+	// Either thread. A count lost between the two does no harm.
+	void Missed() {
+		const auto now = misses.load(std::memory_order_relaxed);
+		misses.store(std::min(now + 1u, MaxMisses), std::memory_order_relaxed);
+	}
+	void Hit() {
+		const auto now = misses.load(std::memory_order_relaxed);
+		misses.store(now - std::min(now, MissesPerHit), std::memory_order_relaxed);
+	}
 };
 
 struct TableReadAhead::Result {
@@ -122,10 +143,16 @@ struct TableReadAhead::Result {
 	};
 	std::vector<Heap> heaps;
 
-	std::vector<std::pair<uint64_t, uint32_t>> ranges; // Address and words, in the order read.
-	std::vector<uint32_t>                      words;
-	Snapshot                                   resources;
-	Specialization                             specialization;
+	struct Range {
+		uint64_t address = 0;
+		uint32_t count   = 0; // Words, within one page if there is a stamp.
+		uint32_t stamp   = 0; // Of the page, from before the words were read.
+	};
+	std::vector<Range>    ranges; // In the order read.
+	std::vector<uint32_t> words;
+	uint32_t              mappings = 0; // From before the first word.
+	Snapshot              resources;
+	Specialization        specialization;
 };
 
 // The shader registers of a queue as its packets set them, and three context registers that tell
@@ -174,20 +201,41 @@ struct TableReadAhead::Log {
 	std::vector<std::pair<uint64_t, uint64_t>> missing;
 
 	bool Read(uint64_t address, std::span<uint32_t> values) {
-		auto& words  = result->words;
-		auto& ranges = result->ranges;
-		if (failed || values.empty() || words.size() + values.size() > MaxStageWords ||
-		    !memory.read(address, values.data(), values.size_bytes())) {
+		auto& words = result->words;
+		if (failed || values.empty() || words.size() + values.size() > MaxStageWords) [[unlikely]] {
 			failed = true;
 			return false;
 		}
-		words.insert(words.end(), values.begin(), values.end());
-		if (!ranges.empty() && ranges.back().first + uint64_t {ranges.back().second} * 4u == address) {
-			ranges.back().second += static_cast<uint32_t>(values.size());
-		} else {
-			ranges.emplace_back(address, static_cast<uint32_t>(values.size()));
+		for (auto rest = values; !rest.empty();) {
+			const auto part = rest.first(ReadPart(address, rest.size()));
+			if (!memory.read(address, part.data(), part.size_bytes())) [[unlikely]] {
+				failed = true;
+				return false;
+			}
+			address += part.size_bytes();
+			rest = rest.subspan(part.size());
 		}
+		words.insert(words.end(), values.begin(), values.end());
 		return true;
+	}
+	// Notes the words up to the end of the page, or all if a word may cross it, and returns how many.
+	size_t ReadPart(uint64_t address, size_t count) {
+		auto&      ranges  = result->ranges;
+		const auto page    = address / TRACKER_PAGE_SIZE;
+		const bool aligned = address % 4u == 0;
+		if (aligned) [[likely]] {
+			count = std::min<uint64_t>(count, ((page + 1u) * TRACKER_PAGE_SIZE - address) / 4u);
+		}
+		// An older stamp of the page is as good as a new one.
+		const bool same = !ranges.empty() && ranges.back().address / TRACKER_PAGE_SIZE == page;
+		const auto stamp = !aligned ? 0u : same ? ranges.back().stamp : memory.stamp(address);
+		if (same && ranges.back().stamp == stamp &&
+		    ranges.back().address + uint64_t {ranges.back().count} * 4u == address) {
+			ranges.back().count += static_cast<uint32_t>(count);
+		} else {
+			ranges.push_back({address, static_cast<uint32_t>(count), stamp});
+		}
+		return count;
 	}
 
 	static inline thread_local Log* t_current = nullptr;
@@ -217,6 +265,7 @@ TableReadAhead::TableReadAhead(const Memory& memory, bool check)
     : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
       m_results(std::make_unique<Result[]>(ResultSlots)),
+      m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)),
       m_registers(std::make_unique<Registers[]>(QueueCount)),
       m_log(std::make_unique<Log>(m_memory)) {
 	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
@@ -257,53 +306,62 @@ std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t           
 // As ImageHeap::Acquire: views are shared by all requests that probe the same places, however large
 // the table is.
 TableReadAhead::HeapView::HeapView(const IR::ImageHeapRequest& request)
-    : root(request.root), base(request.base), step(request.step) {
-	const auto size   = request.size & ~uint64_t {3};
+    : base(request.base), size(request.size & ~uint64_t {3}), step(request.step),
+      root(IR::ImageHeapResource(*request.root, 0u)) {
 	const auto probes = step != 0 && size >= request.first + 4u ? (size - request.first - 4u) / step + 1u : 0u;
 	limit             = request.count < probes ? request.count : UINT64_MAX;
 	first             = limit == UINT64_MAX && step != 0 ? request.first % step : request.first;
 }
 
-bool TableReadAhead::HeapView::SameView(const HeapView& other) const {
-	return root == other.root && base == other.base && step == other.step && first == other.first &&
-	       limit == other.limit;
+bool TableReadAhead::HeapView::SamePlaces(const HeapView& other) const {
+	return step == other.step && first == other.first && limit == other.limit && root == other.root;
 }
 
 bool TableReadAhead::Observer::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) {
-	if (!source->Acquire(request, view)) {
+	if (!source->Acquire(request, view)) [[unlikely]] {
 		return false;
 	}
 	HeapView now {request};
 	auto&    heaps = owner.m_heaps;
 	// Only this thread changes the list, so it may look without the lock.
-	const auto known = std::ranges::find_if(heaps, [&](const auto& heap) { return heap.SameView(now); });
-	if (known != heaps.end() && known->slots == view.slots && std::ranges::equal(known->kinds, view.kinds)) {
+	const auto known = std::ranges::find_if(
+	    heaps, [&](const auto& heap) { return heap.base == now.base && heap.SamePlaces(now); });
+	if (known != heaps.end() && known->size == now.size && std::ranges::equal(known->kinds, view.kinds)) [[likely]] {
 		return true;
 	}
 	if (const std::unique_lock lock {owner.m_heap_mutex, std::try_to_lock}; lock) {
-		now.slots = view.slots;
 		now.kinds.assign(view.kinds.begin(), view.kinds.end());
 		if (known != heaps.end()) {
-			*known = std::move(now);
-		} else {
-			if (heaps.size() == MaxHeaps) heaps.clear();
-			heaps.push_back(std::move(now));
+			heaps.erase(known);
+		} else if (heaps.size() == MaxHeaps) {
+			heaps.erase(heaps.begin());
 		}
+		heaps.push_back(std::move(now));
 	}
 	return true;
 }
 
 // The heaps themselves stay the GPU thread's work: they follow GPU writes and keep what the draw
-// needs. A result only holds if every view is the one the helper expected.
-bool TableReadAhead::AcquireHeaps(const Result& result, const ResourcePlan& plan,
-                                  const SrtRuntime& runtime) {
+// needs. A result only holds if every view has the kinds the helper expected. Then nothing but three
+// words of the shader's input depends on the view: how many slots there are, and where.
+bool TableReadAhead::AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime) {
 	return std::ranges::all_of(result.heaps, [&](const Result::Heap& heap) {
 		auto request = heap.request;
 		request.root = &plan.info.images[heap.image];
 		IR::ImageHeapView view;
-		return runtime.image_heap != nullptr && runtime.image_heap->Acquire(request, view) &&
-		       view.slots == heap.view.slots && view.slot_count == (request.size & ~uint64_t {3}) / 4u &&
-		       std::ranges::equal(view.kinds, heap.view.kinds);
+		if (runtime.image_heap == nullptr || !runtime.image_heap->Acquire(request, view) ||
+		    view.slot_count == 0u || !std::ranges::equal(view.kinds, heap.view.kinds)) [[unlikely]] {
+			return false;
+		}
+		if (!view.kinds.empty()) [[likely]] {
+			// As MaterializeResources stores them.
+			const auto words = std::span(result.resources.flattened_srt)
+			                       .subspan(result.specialization.images[heap.image].indirect_mapping_offset, 3u);
+			words[0] = view.slot_count;
+			words[1] = static_cast<uint32_t>(view.slots);
+			words[2] = static_cast<uint32_t>(view.slots >> 32u);
+		}
+		return true;
 	});
 }
 
@@ -343,8 +401,11 @@ TableReadAhead::Shader* TableReadAhead::FindShader(uint64_t base, bool insert) {
 }
 
 void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) {
+	if (std::exchange(m_known_plan, nullptr) == &plan && m_known_base == runtime.shader_base) [[likely]] {
+		return;
+	}
 	auto* shader = runtime.shader_base != 0 ? FindShader(runtime.shader_base, true) : nullptr;
-	if (shader == nullptr) {
+	if (shader == nullptr) [[unlikely]] {
 		return;
 	}
 	const auto count     = static_cast<uint32_t>(runtime.user_data.size());
@@ -371,7 +432,7 @@ void TableReadAhead::Learn(const ResourcePlan& plan, const SrtRuntime& runtime) 
 
 bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
                           Specialization& specialization) {
-	if (m_list == nullptr) {
+	if (m_list == nullptr) [[unlikely]] {
 		return false;
 	}
 	const auto key  = ResultKey(m_list->packet, plan.stage, m_list->serial);
@@ -380,11 +441,11 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		const auto at       = static_cast<uint32_t>((key + probe) % ResultSlots);
 		auto       expected = key;
 		if (m_keys[at].load(std::memory_order_relaxed) == key &&
-		    m_keys[at].compare_exchange_strong(expected, Busy, std::memory_order_acquire)) {
+		    m_keys[at].compare_exchange_strong(expected, Busy, std::memory_order_acquire)) [[likely]] {
 			slot = at;
 		}
 	}
-	if (slot == ResultSlots) {
+	if (slot == ResultSlots) [[unlikely]] {
 		const bool ahead = m_list->seen.load(std::memory_order_relaxed) >=
 		                   m_list->current.load(std::memory_order_relaxed);
 		(ahead ? m_counts.unread : m_counts.overtaken)++;
@@ -393,21 +454,31 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 	auto* const result = &m_results[slot];
 	const auto  compare = [&] {
 		const std::span words {result->words};
-		size_t          first = 0;
-		for (const auto& [address, count]: result->ranges) {
-			const auto now = m_memory.compare(address, words.subspan(first, count));
-			if (now != Words::Same) {
-				return now;
+		size_t          first = 0, compared = 0;
+		auto            now    = Words::Same;
+		const bool      mapped = result->mappings == m_memory.mappings();
+		for (const auto& range: result->ranges) {
+			const auto read = words.subspan(first, range.count);
+			first += range.count;
+			bool holds = mapped && range.stamp != 0 && m_memory.holds(range.address, range.stamp);
+			if (holds) {
+				continue;
 			}
-			first += count;
+			compared += range.count;
+			now = m_memory.compare(range.address, read);
+			if (now != Words::Same) [[unlikely]] {
+				break;
+			}
 		}
-		return Words::Same;
+		m_counts.words += compared;
+		m_counts.words_held += first - compared;
+		return now;
 	};
 	const bool  timed  = m_tick_taken++ % TimedInterval == 0;
 	const auto  start  = timed ? Clock::now() : Clock::time_point {};
 	const bool taken = [&] {
 		const auto same = result->plan != &plan ? m_same_plan.find(&plan) : m_same_plan.end();
-		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) {
+		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) [[unlikely]] {
 			m_counts.other_program++;
 			return false;
 		}
@@ -416,26 +487,25 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 		if (result->shader_base != runtime.shader_base ||
 		    result->indirect_args_address != runtime.indirect_args_address ||
 		    !std::ranges::equal(user_data, runtime.user_data) ||
-		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) {
+		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) [[unlikely]] {
 			m_counts.other_inputs++;
 			return false;
 		}
-		m_counts.words += result->words.size();
 		const auto now = compare();
-		if (now != Words::Same) {
+		if (now != Words::Same) [[unlikely]] {
 			(now == Words::Changed ? m_counts.changed : m_counts.gpu_written)++;
 		}
 		return now == Words::Same;
 	}();
-	if (timed) {
+	if (timed) [[unlikely]] {
 		m_counts.compare_ns += ElapsedNs(start) * TimedInterval;
 	}
 	bool good = taken;
-	if (taken && !AcquireHeaps(*result, plan, runtime)) {
+	if (taken && !AcquireHeaps(*result, plan, runtime)) [[unlikely]] {
 		m_counts.other_heap++;
 		good = false;
 	}
-	if (good && m_check) {
+	if (good && m_check) [[unlikely]] {
 		const auto& a = result->resources;
 		const auto& b = m_check_resources;
 		good = IR::MaterializeResources(plan, runtime, m_check_resources, m_check_specialization) &&
@@ -452,17 +522,27 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 			             static_cast<unsigned long long>(plan.shader_hash));
 		}
 	}
-	if (good) {
+	if (good) [[likely]] {
 		std::swap(resources, result->resources);
 		std::swap(specialization, result->specialization);
 		IR::SetLastWalk(plan);
 		m_counts.used++;
 		m_counts.used_heaps += result->heaps.empty() ? 0u : 1u;
-		result->shader->misses.store(0, std::memory_order_relaxed);
+		result->shader->Hit();
+		m_known_plan = &plan;
+		m_known_base = runtime.shader_base;
 	} else {
-		result->shader->misses.fetch_add(1, std::memory_order_relaxed);
+		result->shader->Missed();
 	}
 	m_keys[slot].store(0, std::memory_order_release);
+#if defined(__x86_64__) || defined(_M_X64)
+	// The next stage usually takes the next result, which lies in the helper's cache until then.
+	const auto* next = reinterpret_cast<const char*>(
+	    &m_results[m_next[slot].load(std::memory_order_relaxed)]);
+	for (size_t offset = 0; offset < sizeof(Result); offset += 64u) {
+		_mm_prefetch(next + offset, _MM_HINT_T0);
+	}
+#endif
 	return good;
 }
 
@@ -497,10 +577,10 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             "  READ_AHEAD: %.0f stages/s, used %.1f%% (with image heaps %.1f%%) | overtaken %.1f%% "
 	             "not read %.1f%% other program %.1f%% other inputs %.1f%% changed %.1f%% GPU-written "
 	             "%.1f%% other heap %.1f%% wrong %llu%s | "
-	             "%llu words compared, %.1f ms/s\n",
+	             "%llu words compared, %llu on unchanged pages, %.1f ms/s\n",
 	             static_cast<double>(asked) / seconds, share(c.used), share(c.used_heaps), share(c.overtaken),
 	             share(c.unread), share(c.other_program), share(c.other_inputs), share(c.changed),
-	             share(c.gpu_written), share(c.other_heap), n(c.wrong), m_check ? "" : " (not checked)", n(c.words),
+	             share(c.gpu_written), share(c.other_heap), n(c.wrong), m_check ? "" : " (not checked)", n(c.words), n(c.words_held),
 	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
 	std::fprintf(out,
 	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
@@ -753,7 +833,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoProgram);
 		return;
 	}
-	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) {
+	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) [[unlikely]] {
 		Count(Skipped);
 		return;
 	}
@@ -776,7 +856,15 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoRoom);
 		return;
 	}
+	m_next[std::exchange(m_last_slot, slot)].store(slot, std::memory_order_relaxed);
 	auto* const result      = &m_results[slot];
+	// Else every place would in time keep the memory of the largest stage that ever used it.
+	if (result->words.capacity() > MaxKeptWords || result->resources.flattened_srt.capacity() > MaxKeptWords ||
+	    result->resources.images.capacity() > MaxKeptImages) [[unlikely]] {
+		std::vector<uint32_t>().swap(result->words);
+		result->resources      = {};
+		result->specialization = {};
+	}
 	result->list            = list.shared_from_this();
 	result->plan            = plan;
 	result->shader          = shader;
@@ -795,7 +883,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	const bool good = Materialize(*result, dispatch);
 	if (!good) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
-		shader->misses.fetch_add(1, std::memory_order_relaxed);
+		shader->Missed();
 	}
 	Count(good ? Read : GaveUp);
 	m_keys[slot].store(good ? key : 0u, std::memory_order_release);
@@ -810,20 +898,32 @@ bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
 			const auto& images = result.plan->info.images;
 			heap.image = static_cast<uint32_t>(request.root - images.data());
 			{
+				// The table itself, else likely an older copy of it: one as large, else any, and of
+				// those the one learned last.
 				std::scoped_lock lock {owner.m_heap_mutex};
-				const auto known = std::ranges::find_if(
-				    owner.m_heaps, [&](const auto& other) { return other.SameView(heap.view); });
-				if (known == owner.m_heaps.end()) throw GiveUp {};
-				heap.view = *known;
+				const HeapView*  best      = nullptr;
+				uint32_t         best_rank = 0;
+				for (const auto& known: owner.m_heaps) {
+					if (!known.SamePlaces(heap.view)) continue;
+					const auto rank = known.base == heap.view.base   ? 3u
+					                  : known.size == heap.view.size ? 2u
+					                                                 : 1u;
+					if (rank >= best_rank) {
+						best      = &known;
+						best_rank = rank;
+					}
+				}
+				if (best == nullptr) throw GiveUp {};
+				heap.view.kinds = best->kinds;
 			}
-			view = {.slots      = heap.view.slots,
-			        .slot_count = static_cast<uint32_t>((request.size & ~uint64_t {3}) / 4u),
-			        .kinds      = heap.view.kinds};
+			// Take fills in the slots.
+			view = {.slot_count = static_cast<uint32_t>(heap.view.size / 4u), .kinds = heap.view.kinds};
 			return true;
 		}
 		TableReadAhead& owner;
 		Result&         result;
 	} heap {*this, result};
+	result.mappings = m_memory.mappings();
 	result.words.clear();
 	result.ranges.clear();
 	result.heaps.clear();

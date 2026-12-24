@@ -345,9 +345,10 @@ constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 
 // The dispatch's accesses, or none when it must run alone: LDS in memory is one buffer all
 // dispatches share, ordered append follows the launch order of waves across dispatches, and ray
-// queries read structures the emulator builds.
-static std::optional<ComputeAccess> DescribeAccess(const ShaderComputeInputInfo& input_info,
-                                                   const PreparedBindings& bindings, uint32_t mode) {
+// queries read structures the emulator builds. The list lasts until the next call, and its memory
+// serves that one too; the context's mutex guards it.
+static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
+                                     const PreparedBindings& bindings, uint32_t mode) {
 	const auto& program = input_info.stage.module->info;
 	const auto& info    = program.info;
 	const auto  level   = ComputeOverlapLevel();
@@ -355,10 +356,13 @@ static std::optional<ComputeAccess> DescribeAccess(const ShaderComputeInputInfo&
 	    (level == 1 && (info.uses_dma || info.uses_gds)) ||
 	    (info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0) ||
 	    program.has_address_writes || bindings.shared_memory.buffer != nullptr ||
-	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
-		return std::nullopt;
+	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) [[unlikely]] {
+		return nullptr;
 	}
-	ComputeAccess access {.any_image = info.uses_image_heap, .gds = info.uses_gds};
+	static ComputeAccess access;
+	access.Clear();
+	access.any_image = info.uses_image_heap;
+	access.gds       = info.uses_gds;
 	if (info.uses_dma) {
 		access.address_readers.push_back(program.shader_hash);
 	}
@@ -378,7 +382,7 @@ static std::optional<ComputeAccess> DescribeAccess(const ShaderComputeInputInfo&
 			(written ? access.images_written : access.images_read).push_back(id);
 		}
 	}
-	return access;
+	return &access;
 }
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
@@ -544,14 +548,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindBuffers(bindings);
 
 	const auto vk_buffer = buffer.Native();
-	const auto access    = DescribeAccess(input_info, bindings, mode);
+	const auto* access   = DescribeAccess(input_info, bindings, mode);
 	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
 	const bool storage_writes =
 	    HasStorageWrites(input_info, bindings) || (access && access->gds);
-	bindings.gds_ordered = !buffer.JoinsCompute(access ? &*access : nullptr, storage_writes);
+	const bool joins     = buffer.JoinsCompute(access, storage_writes);
+	bindings.gds_ordered = !joins;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	buffer.BeginCompute(access ? &*access : nullptr, storage_writes);
+	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
@@ -648,7 +653,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    std::ranges::any_of(program.info.images,
 	                        [](const auto& r) { return r.written || r.atomic; });
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
-	buffer.EndCompute(access ? &*access : nullptr, writes_memory, false);
+	buffer.EndCompute(access, writes_memory, false);
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
 		const bool keeps_stencil = *masked == HtileFill::ClearDepth;
@@ -705,23 +710,24 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
-	auto access = DescribeAccess(input_info, bindings, mode);
+	auto* access = DescribeAccess(input_info, bindings, mode);
 	if (access) {
 		access->reads.Add(args_addr, sizeof(vk::DispatchIndirectCommand));
 	}
 	const bool storage_writes =
 	    HasStorageWrites(input_info, bindings) || (access && access->gds);
-	bindings.gds_ordered = !buffer.JoinsCompute(access ? &*access : nullptr, storage_writes);
+	const bool joins     = buffer.JoinsCompute(access, storage_writes);
+	bindings.gds_ordered = !joins;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Native();
-	buffer.BeginCompute(access ? &*access : nullptr, storage_writes);
+	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
-	buffer.EndCompute(access ? &*access : nullptr, true, true);
+	buffer.EndCompute(access, true, true);
 	ResetBindings();
 }
 

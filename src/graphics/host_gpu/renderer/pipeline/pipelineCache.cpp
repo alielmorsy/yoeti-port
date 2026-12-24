@@ -476,24 +476,45 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
                                                  bool materialized) {
 	EXIT_IF(!materialized && !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
-	for (auto& candidate: modules) {
-		const auto& layout = candidate.info.bindings;
-		if (layout.push_data_start_dword !=
-		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
-		    candidate.specialization != specialization) {
-			continue;
-		}
-		if constexpr (HasCalls) {
-			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
-		}
-		return &candidate;
-	}
-	if constexpr (HasCalls) return nullptr;
-	if (!SharesModules()) return nullptr;
-	const auto serves = [&](const ShaderModule& candidate) {
+	const auto fits = [&](const ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
 		return layout.push_data_start_dword ==
-		           push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		       push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage);
+	};
+	const auto matches = [&](const ShaderModule& candidate) {
+		return fits(candidate) && candidate.specialization == specialization &&
+		       (!HasCalls || std::ranges::equal(candidate.function_code, FunctionCode()));
+	};
+	if (last_module < modules.size() && matches(modules[last_module])) {
+		return &modules[last_module];
+	}
+	const bool shares = !HasCalls && SharesModules();
+	const auto fit    = [&](ShaderModule& module) {
+		ShaderRecompiler::IR::FitSnapshot(resource_plan, module.specialization, specialization, resources);
+		return &module;
+	};
+	if (shares) {
+		serving_inputs.clear();
+		for (const auto& known: served) {
+			if (known.modules != modules.size() || known.push_data != push_data ||
+			    known.wanted != specialization) {
+				continue;
+			}
+			if (serving_inputs.empty()) {
+				ShaderRecompiler::IR::ServingInputs(resource_plan, resources, serving_inputs);
+			}
+			if (known.inputs == serving_inputs) {
+				return fit(modules[known.module]);
+			}
+		}
+	}
+	if (const auto own = std::ranges::find_if(modules, matches); own != modules.end()) {
+		last_module = static_cast<size_t>(own - modules.begin());
+		return &*own;
+	}
+	if (!shares) return nullptr;
+	const auto serves = [&](const ShaderModule& candidate) {
+		return fits(candidate) &&
 		       ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
 		                                                  specialization, &resources);
 	};
@@ -501,13 +522,8 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	if (resource_plan.stage != ShaderType::Compute) {
 		// Each module costs a pipeline per state. The oldest one that serves stays the same when
 		// modules are added, so its pipelines exist already.
-		if (shared_module < modules.size() && shared_for == specialization && serves(modules[shared_module])) {
-			best = &modules[shared_module];
-		} else if (const auto oldest = std::ranges::find_if(modules, serves); oldest != modules.end()) {
-			best          = &*oldest;
-			shared_module = static_cast<size_t>(oldest - modules.begin());
-			shared_for    = specialization;
-		}
+		const auto oldest = std::ranges::find_if(modules, serves);
+		best              = oldest != modules.end() ? &*oldest : nullptr;
 	} else {
 		for (auto& candidate: modules) {
 			// The smallest table binds the fewest unused descriptors; the oldest module wins a tie.
@@ -518,10 +534,13 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			}
 		}
 	}
-	if (best != nullptr) {
-		ShaderRecompiler::IR::FitSnapshot(resource_plan, best->specialization, specialization, resources);
-	}
-	return best;
+	if (best == nullptr) return nullptr;
+	ShaderRecompiler::IR::ServingInputs(resource_plan, resources, serving_inputs);
+	if (served.size() < MaxServed) served.emplace_back();
+	served[next_served] = {specialization, serving_inputs, push_data, modules.size(),
+	                       static_cast<size_t>(best - modules.data())};
+	next_served = (next_served + 1) % MaxServed;
+	return fit(*best);
 }
 
 bool PipelineCache::Program::SharesModules() const {
@@ -758,7 +777,8 @@ void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& inpu
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data,
-                                              std::vector<std::pair<uint64_t, uint64_t>>* missing) {
+                                              std::vector<std::pair<uint64_t, uint64_t>>* missing,
+                                              ProgramEntry** known) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -775,12 +795,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		runtime.workgroup_counts      = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
 	}
-	m_lookup_key.stage           = options.stage;
-	m_lookup_key.hash            = params.hash;
-	m_lookup_key.user_data_count = params.user_data_count;
-	BuildStageStaticKey(input_info, m_lookup_key.static_state);
-	auto entry = m_program_cache.find(m_lookup_key);
+	auto* entry = known != nullptr ? *known : nullptr;
+	if (entry == nullptr) {
+		m_lookup_key.stage           = options.stage;
+		m_lookup_key.hash            = params.hash;
+		m_lookup_key.user_data_count = params.user_data_count;
+		BuildStageStaticKey(input_info, m_lookup_key.static_state);
+		if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end())
+		    [[likely]] {
+			entry = &*found;
+		}
+	}
 	const auto bind = [&](const ShaderModule& module) {
+		if (known != nullptr) *known = entry;
 		ReadHostSrtWords(module.info, entry->second.resources);
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		// Programs with GPU-selected calls stay out of the list as they do of the store.
@@ -791,7 +818,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		return &module;
 	};
 	bool source_changed = false;
-	if (entry != m_program_cache.end()) {
+	if (entry != nullptr) [[likely]] {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
@@ -811,7 +838,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			module       = cached.FindModule<false>(runtime, push_data, read_ahead);
 			cached.needs_readbacks |= needed;
 		}
-		if (module != nullptr) return bind(*module);
+		if (module != nullptr) [[likely]] return bind(*module);
 	}
 
 	options.shader_hash     = params.hash;
@@ -820,7 +847,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
-	if (entry == m_program_cache.end()) {
+	if (entry == nullptr) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
@@ -832,11 +859,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return nullptr;
 		}
 	}
-	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
+	auto* current = entry == nullptr ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
 	if (current != nullptr) {
 		if (!current->calls.empty()) {
-			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
+			if (entry == nullptr) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 			translated.program.source_reads = current->reads;
 		} else {
@@ -845,11 +872,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	} else {
 		translated = ShaderRecompiler::TranslateProgram(params.code, options);
 	}
-	if (entry == m_program_cache.end()) {
+	if (entry == nullptr) {
 		auto retained = !source.calls.empty()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
 		                    : nullptr;
-		entry = m_program_cache.emplace(m_lookup_key, Program {
+		entry = &*m_program_cache.emplace(m_lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
@@ -898,6 +925,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 void PipelineCache::RunWarmUp(std::stop_token stop) {
+	// It drops entries.
+	m_last_pixel    = {};
+	m_last_pipeline = nullptr;
 	WarmUp(m_shader_store_path, stop);
 }
 
@@ -1085,6 +1115,142 @@ void PipelineCache::WriteDriverCache() {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
+// Fills the input info of the pixel stage from the registers. color_output_mask follows from the
+// shader registers and the target mask. LastPixel::Matches compares all of what is read here.
+static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::Context& context,
+                                      const HW::PixelShaderInfo& pixel_regs, uint32_t color_output_mask,
+                                      ShaderPixelParameterMode parameter_mode,
+                                      ShaderPixelInputInfo&    pixel_info) {
+	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
+	    target_export_mapping {};
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		const auto& rt = context.GetRenderTarget(slot);
+		if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+			target_export_mapping[slot] =
+			    TextureGetRenderTargetFormat(graphics, rt.info.format, rt.info.channel_type,
+			                                 rt.info.channel_order)
+			        .export_mapping;
+		}
+	}
+	const auto params = PrepareProgram(pixel_regs, context.GetShaderRegisters(),
+	                                   target_export_mapping, pixel_info);
+	pixel_info.object_primitive_id = context.HasObjectPrimitiveIdOutput();
+	for (uint32_t export_index = 0; export_index < 8u; export_index++) {
+		const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
+		if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
+		const auto& rt = context.GetRenderTarget(slot);
+		const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
+		if (rt.base.addr == 0 || target_mask == 0u) continue;
+		if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
+			pixel_info.target_uint_mask |= 1u << export_index;
+		} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
+			pixel_info.target_sint_mask |= 1u << export_index;
+		}
+		const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+		if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
+		const auto mapping = pixel_info.target_export_mapping[export_index];
+		const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
+		const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
+		if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
+		    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
+		    pixel_info.target_output_mode[export_index] != 9u) {
+			EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
+			     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u\n",
+			     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
+			     shader_mask, mapping.packed, static_cast<uint32_t>(blend));
+		}
+		pixel_info.target_packed_unorm_mask |= 1u << export_index;
+		pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
+	}
+	pixel_info.parameter_mode = parameter_mode;
+	const auto& blend = context.GetBlendControl(0);
+	pixel_info.dual_source_blending =
+	    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+	    (BlendFactorIsDualSource(blend.color_srcblend) ||
+	     BlendFactorIsDualSource(blend.color_destblend) ||
+	     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
+	                                     BlendFactorIsDualSource(blend.alpha_destblend))));
+	if (pixel_info.dual_source_blending) {
+		// MRT1 supplies the second blend source for target 0; blended targets are not integer.
+		pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
+		pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
+		pixel_info.target_uint_mask &= ~2u;
+		pixel_info.target_sint_mask &= ~2u;
+	} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+	           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
+	           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
+	                       std::end(pixel_info.target_output_mode),
+	                       [](uint8_t mode) { return mode == 0; })) {
+		switch (ClassifyBlendMapping(blend, pixel_info.target_export_mapping[0])) {
+			case BlendMappingSupport::SourceAlpha:
+				pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlpha;
+				break;
+			case BlendMappingSupport::SourceAlphaOne:
+				pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaOne;
+				break;
+			case BlendMappingSupport::SourceAlphaZero:
+				pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaZero;
+				break;
+			default: break;
+		}
+		if (pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
+			pixel_info.dual_source_blending     = true;
+			pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
+			pixel_info.target_export_mapping[1] = {};
+		}
+	}
+	return params;
+}
+
+// Padding can only make equal registers differ.
+template <typename T>
+static bool SameBytes(const T& a, const T& b) {
+	static_assert(std::is_trivially_copyable_v<T>);
+	return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+bool PipelineCache::LastPixel::Matches(uint64_t version, const HW::Context& context,
+                                       const HW::PixelShaderInfo& regs,
+                                       ShaderPixelParameterMode   mode) const {
+	if (shader_map != version) [[unlikely]] {
+		return false;
+	}
+	if (target_mask != context.GetRenderTargetMask() || parameter_mode != mode ||
+	    !SameBytes(stage, regs.ps_regs) ||
+	    !SameBytes(shader, context.GetShaderRegisters())) {
+		return false;
+	}
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if (slot != 0 && render_target_mask_slot(target_mask, slot) == 0) {
+			continue;
+		}
+		const auto& target = context.GetRenderTarget(slot);
+		if (targets[slot].bound != (target.base.addr != 0) ||
+		    !SameBytes(targets[slot].info, target.info) ||
+		    !SameBytes(targets[slot].blend, context.GetBlendControl(slot))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PipelineCache::LastPixel::Remember(uint64_t version, const HW::Context& context,
+                                        const HW::PixelShaderInfo& regs,
+                                        ShaderPixelParameterMode   mode) {
+	const auto copy = [](auto& to, const auto& from) { std::memcpy(&to, &from, sizeof(to)); };
+	shader_map      = version;
+	target_mask     = context.GetRenderTargetMask();
+	parameter_mode  = mode;
+	copy(stage, regs.ps_regs);
+	copy(shader, context.GetShaderRegisters());
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		const auto& target  = context.GetRenderTarget(slot);
+		targets[slot].bound = target.base.addr != 0;
+		copy(targets[slot].info, target.info);
+		copy(targets[slot].blend, context.GetBlendControl(slot));
+	}
+}
+
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
 	const auto& context           = command.GetRegisters();
 	const auto& user_config       = command.GetUserConfig();
@@ -1178,91 +1344,28 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	}
-	ShaderParams pixel_params;
+	auto& last_pixel = m_last_pixel;
 	if (pixel_active) {
-		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
-		    target_export_mapping {};
-		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-			const auto& rt = context.GetRenderTarget(slot);
-			if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
-				target_export_mapping[slot] =
-				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
-				                                 rt.info.channel_order)
-				        .export_mapping;
-			}
-		}
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
-		pixel_info.object_primitive_id = object_primitive_id;
-		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
-			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
-			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
-			const auto& rt = context.GetRenderTarget(slot);
-			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
-			if (rt.base.addr == 0 || target_mask == 0u) continue;
-			if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
-				pixel_info.target_uint_mask |= 1u << export_index;
-			} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
-				pixel_info.target_sint_mask |= 1u << export_index;
-			}
-			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
-			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
-			const auto mapping = pixel_info.target_export_mapping[export_index];
-			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
-			const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
-			if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
-			    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
-			    pixel_info.target_output_mode[export_index] != 9u) {
-				EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
-				     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u\n",
-				     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
-				     shader_mask, mapping.packed, static_cast<uint32_t>(blend));
-			}
-			pixel_info.target_packed_unorm_mask |= 1u << export_index;
-			pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
-		}
+		auto parameter_mode = ShaderPixelParameterMode::FirstVertex;
 		if (!mesh_active && !tess_active && Prospero::IsRectList(user_config.GetPrimType())) {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::Rectangle;
+			parameter_mode = ShaderPixelParameterMode::Rectangle;
 		} else if (context.GetModeControl().provoking_vtx_last) {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::LastVertex;
+			parameter_mode = ShaderPixelParameterMode::LastVertex;
+		}
+		// Read before the shader, so that one mapped meanwhile outdates what is remembered.
+		const auto version = ShaderMapVersion();
+		bool       same    = last_pixel.Matches(version, context, pixel_regs, parameter_mode);
+		if (same) {
+			std::copy_n(pixel_regs.ps_user_sgpr.value, last_pixel.params.user_data_count,
+			            last_pixel.params.user_data.begin());
 		} else {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::FirstVertex;
+			last_pixel.info    = {};
+			last_pixel.params  = PreparePixelStage(m_graphics, context, pixel_regs, color_output_mask,
+			                                       parameter_mode, last_pixel.info);
+			last_pixel.program = nullptr;
+			last_pixel.Remember(version, context, pixel_regs, parameter_mode);
 		}
-		const auto& blend = context.GetBlendControl(0);
-		pixel_info.dual_source_blending =
-		    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
-		    (BlendFactorIsDualSource(blend.color_srcblend) ||
-		     BlendFactorIsDualSource(blend.color_destblend) ||
-		     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
-		                                     BlendFactorIsDualSource(blend.alpha_destblend))));
-		if (pixel_info.dual_source_blending) {
-			// MRT1 supplies the second blend source for target 0; blended targets are not integer.
-			pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
-			pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
-			pixel_info.target_uint_mask &= ~2u;
-			pixel_info.target_sint_mask &= ~2u;
-		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
-		           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
-		           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
-		                       std::end(pixel_info.target_output_mode),
-		                       [](uint8_t mode) { return mode == 0; })) {
-			switch (ClassifyBlendMapping(blend, pixel_info.target_export_mapping[0])) {
-				case BlendMappingSupport::SourceAlpha:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlpha;
-					break;
-				case BlendMappingSupport::SourceAlphaOne:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaOne;
-					break;
-				case BlendMappingSupport::SourceAlphaZero:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaZero;
-					break;
-				default: break;
-			}
-			if (pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
-				pixel_info.dual_source_blending     = true;
-				pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
-				pixel_info.target_export_mapping[1] = {};
-			}
-		}
+		pixel_info = last_pixel.info;
 	}
 	auto&       last_stage   = vertex_info[tess_active ? 2u : 0u];
 	const auto& clip_control = context.GetClipControl();
@@ -1290,7 +1393,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
+		const auto& pixel_module = *GetProgram(last_pixel.params, pixel_info, push_data, nullptr,
+		                                       &last_pixel.program);
 		for (const auto& output: pixel_module.info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
@@ -1488,9 +1592,13 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	if (m_last_pipeline != nullptr && m_last_pipeline->first == key) {
+		return m_last_pipeline->second;
+	}
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
-	if (!inserted) {
+	m_last_pipeline       = &*iter;
+	if (!inserted) [[likely]] {
 		return pipeline;
 	}
 

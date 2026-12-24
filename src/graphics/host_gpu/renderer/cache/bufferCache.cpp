@@ -125,6 +125,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 			m_page_table[page] = id;
 		} else {
 			m_page_table[page] = {};
+			if (auto& lookup = m_page_lookups[page % PAGE_LOOKUPS]; lookup.page == page) {
+				lookup = {};
+			}
 		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
@@ -260,7 +263,7 @@ bool BufferCache::LogGpuWrites() {
 	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
 		m_write_log.back().ranges.Add(begin, end - begin);
 	});
-	m_unstamped_writes = {};
+	m_unstamped_writes.Clear();
 	return awaited;
 }
 
@@ -1109,9 +1112,19 @@ bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+const BufferCache::PageLookup* BufferCache::FindPageLookup(uint64_t vaddr, uint64_t size) const {
+	const auto  page   = vaddr >> CACHING_PAGEBITS;
+	const auto& lookup = m_page_lookups[page % PAGE_LOOKUPS];
+	// Buffers hold whole pages. An empty range wraps and is left to the full path's checks.
+	return lookup.page == page && size - 1 < lookup.end - vaddr ? &lookup : nullptr;
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
+	}
+	if (const auto* lookup = FindPageLookup(vaddr, size); lookup != nullptr) [[likely]] {
+		return lookup->id;
 	}
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid buffer discovery request\n");
@@ -1309,6 +1322,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
+	// A read needs nothing but the buffer if the collector has seen it used since its last run, no
+	// page of the range waits for an upload and no image at the address could hold newer texels.
+	// Only the GPU thread registers images, so it reads their table without the lock.
+	if (const auto* lookup = is_written ? nullptr : FindPageLookup(vaddr, size);
+	    lookup != nullptr && lookup->tick == m_gc_tick &&
+	    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) [[likely]] {
+		bool has_image = false;
+		if (is_texel_buffer) {
+			m_texture_cache.ForEachImageWithAddress(vaddr,
+			                                        [&](ImageId, Image&) { has_image = true; });
+		}
+		if (!has_image) [[likely]] {
+			auto& buffer = m_slot_buffers[lookup->id];
+			return {&buffer, buffer.Offset(vaddr)};
+		}
+	}
+
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
@@ -1340,6 +1370,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	const auto page = vaddr >> CACHING_PAGEBITS;
+	m_page_lookups[page % PAGE_LOOKUPS] = {
+	    .page = page, .end = buffer.CpuAddress() + buffer.Size(), .tick = m_gc_tick, .id = id};
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		m_gpu_modified_ranges.Add(vaddr, size);

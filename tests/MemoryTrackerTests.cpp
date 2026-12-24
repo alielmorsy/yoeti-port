@@ -399,6 +399,16 @@ void TestRangeSetModel() {
       model.Compare(0, Window);
       model.Change(true, 1, 2);
       model.Compare(0, Window);
+      // Cleared, which keeps memory, and grown past its old size.
+      for (uint32_t round = 0; round < 2; ++round) {
+        model.set.Clear();
+        std::ranges::fill(model.flags, uint8_t{0});
+        model.Compare(0, Window);
+        for (uint64_t i = 0; i < count + 10; ++i) {
+          model.Change(true, 4 + 6 * i, 6 + 6 * i);
+        }
+        Check(model.Compare(0, Window) == count + 10, "a cleared range set kept or lost intervals");
+      }
     }
 
     // Mostly adding and mostly subtracting in turn takes the set through all sizes.
@@ -420,6 +430,10 @@ void TestRangeSetModel() {
         // As the buffer cache takes its sets.
         const RangeSetModel taken{base, std::exchange(model.set, {}), model.flags};
         taken.Compare(first, last);
+        std::ranges::fill(model.flags, uint8_t{0});
+        model.Compare(first, last);
+      } else if (random() % 4096 == 0) {
+        model.set.Clear();
         std::ranges::fill(model.flags, uint8_t{0});
         model.Compare(first, last);
       }

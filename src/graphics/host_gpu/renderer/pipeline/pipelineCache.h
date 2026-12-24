@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "common/file.h"
 #include "common/uniqueFunction.h"
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
@@ -14,6 +15,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/shaderCompiler.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -34,7 +36,6 @@
 namespace Libs::Graphics {
 
 struct GraphicContext;
-struct ShaderParams;
 class CommandBuffer;
 class ShaderCompilePool;
 
@@ -239,9 +240,20 @@ private:
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
 		bool                                         needs_readbacks = false; // Seen to wait for them.
-		// The last search for a graphics module that serves another variant, and what it found.
-		ShaderRecompiler::IR::ResourceSpecialization shared_for;
-		size_t                                       shared_module = SIZE_MAX;
+		// A search for a module that serves another variant, everything it depended on, and the module
+		// it found. No module had the variant itself.
+		struct Served {
+			ShaderRecompiler::IR::ResourceSpecialization wanted;
+			std::vector<uint32_t>                        inputs; // ServingInputs
+			ShaderRecompiler::IR::PushData::Window       push_data;
+			size_t                                       modules = 0; // As many as there were.
+			size_t                                       module  = 0;
+		};
+		static constexpr size_t                      MaxServed = 8;
+		std::vector<Served>                          served;
+		size_t                                       next_served = 0;
+		std::vector<uint32_t>                        serving_inputs; // Scratch.
+		size_t                                       last_module = 0; // Found last by its own variant.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -263,6 +275,36 @@ private:
 		std::vector<uint32_t> static_state;
 
 		bool operator==(const ProgramKey&) const = default;
+	};
+
+	// An entry of m_program_cache; it stays where it is.
+	using ProgramEntry = std::pair<const ProgramKey, Program>;
+
+	// The pixel stage of the last draw that had one: the registers its input info follows from,
+	// compared and copied as bytes, and what they gave. Draws in a row mostly differ in user data.
+	struct LastPixel {
+		uint64_t                    shader_map     = 0; // ShaderMapVersion(); 0 if there was none.
+		uint32_t                    target_mask    = 0;
+		ShaderPixelParameterMode    parameter_mode = ShaderPixelParameterMode::FirstVertex;
+		HW::PsStageRegisters        stage;
+		HW::ShaderRegisters         shader;
+		// Of slot 0 and the slots in the target mask.
+		struct Target {
+			HW::ColorInfo    info;
+			HW::BlendControl blend;
+			bool             bound = false;
+		};
+		std::array<Target, RENDER_COLOR_ATTACHMENTS_MAX> targets;
+
+		ShaderParams         params;
+		ShaderPixelInputInfo info; // Without its stage.
+		ProgramEntry*        program = nullptr; // Null until it is looked up.
+
+		[[nodiscard]] bool Matches(uint64_t version, const HW::Context& context,
+		                           const HW::PixelShaderInfo& regs,
+		                           ShaderPixelParameterMode   mode) const;
+		void Remember(uint64_t version, const HW::Context& context, const HW::PixelShaderInfo& regs,
+		              ShaderPixelParameterMode mode);
 	};
 
 	// Variants of one source share a bucket; ProgramKey equality compares the state.
@@ -317,6 +359,7 @@ private:
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key;
+	LastPixel                              m_last_pixel;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::filesystem::path         m_shader_store_path;
@@ -326,6 +369,8 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+	// The entry of the last draw.
+	std::pair<const GraphicsPipelineKey, Pipeline>*                            m_last_pipeline = nullptr;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
@@ -339,10 +384,12 @@ private:
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
+	// With known, *known is the entry of the same shader and static state, or null, which sets it.
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data,
-	                               std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
+	                               std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr,
+	                               ProgramEntry** known = nullptr);
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,

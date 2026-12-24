@@ -156,10 +156,19 @@ enum class TableWords { Same, Changed, GpuWritten };
 // GPU thread: how the words an SRT walker would load at the address now compare with those another
 // thread read there with TryReadBacking.
 TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words);
+// Any thread. A number that lasts as long as nothing changes the page at the address, or 0 when a
+// change could go unnoticed: stores do not trap, the GPU wrote to it, or another address maps the same
+// memory. Take it before reading the page. Mapping and unmapping change MappingEpoch instead.
+uint32_t               WatchedPageStamp(uint64_t vaddr);
+bool                   HasPageStamp(uint64_t vaddr, uint32_t stamp);
+uint32_t               MappingEpoch();
 // Whether binding the range to a shader that may not touch it changes nothing the guest can see:
 // it is mapped, and a written range holds no image or metadata.
 bool                   CanBindUnreachedBuffer(uint64_t vaddr, uint64_t size, bool written);
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
+// Whether stores to the whole range succeed, also where the page tracker first has to open a page. The
+// address comes from the guest and may be anything, host memory included.
+[[nodiscard]] bool     CanGuestWrite(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range.
@@ -256,6 +265,7 @@ bool     TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size);
 bool     TestGuestAddressRangeIsOwned(uint64_t vaddr, uint64_t size);
 bool     TestGuestBackingOutsideAddressSpace();
 uint64_t TestGuestBackingSize();
+bool     TestIsBackedOnce(uint64_t vaddr);
 uint64_t TestFlexibleBackingHighWater();
 uint64_t TestGuestFreeRangeVisits();
 uint64_t TestDirectMappingCount();

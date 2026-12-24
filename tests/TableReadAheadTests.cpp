@@ -43,6 +43,10 @@ struct Guest {
 	static inline uint64_t              racing      = 0;     // Changes right after it compared equal.
 	static inline std::atomic<uint32_t> slow_reads {0};
 	static inline std::atomic_bool      hold {false}; // A read of Slow lasts until this ends.
+	static inline std::array<std::atomic<uint32_t>, GuestSize / 0x1000u> stamps {};
+	static inline std::atomic<uint32_t> mappings {0};
+	static inline uint32_t              compared        = 0; // Calls of Compare.
+	static inline uint64_t              written_on_read = 0; // Changes right after it was read.
 
 	static void Reset() {
 		words.assign(GuestSize / 4u, 0u);
@@ -50,6 +54,9 @@ struct Guest {
 		blind       = false;
 		racing      = 0;
 		slow_reads  = 0;
+		for (auto& stamp: stamps) stamp = 0;
+		mappings = compared = 0;
+		written_on_read     = 0;
 	}
 	static void Write(uint64_t address, std::span<const uint32_t> data) {
 		std::unique_lock lock(mutex);
@@ -67,11 +74,25 @@ struct Guest {
 		if (address < GuestBase || size > GuestSize || address - GuestBase > GuestSize - size) {
 			return false;
 		}
-		std::shared_lock lock(mutex);
-		std::memcpy(data, reinterpret_cast<const uint8_t*>(words.data()) + (address - GuestBase), size);
+		{
+			std::shared_lock lock(mutex);
+			std::memcpy(data, reinterpret_cast<const uint8_t*>(words.data()) + (address - GuestBase), size);
+		}
+		if (written_on_read == address) {
+			written_on_read = 0;
+			Write(address, std::array {0x7000u});
+			StampOf(address) += 2u;
+		}
 		return true;
 	}
+	static std::atomic<uint32_t>& StampOf(uint64_t address) { return stamps[(address - GuestBase) / 0x1000u]; }
+	static uint32_t Stamp(uint64_t address) {
+		return address >= GuestBase && address < GuestBase + GuestSize ? StampOf(address).load() : 0u;
+	}
+	static bool     Holds(uint64_t address, uint32_t stamp) { return StampOf(address) == stamp; }
+	static uint32_t Mappings() { return mappings; }
 	static Words Compare(uint64_t address, std::span<const uint32_t> expected) {
+		++compared;
 		if (gpu_written >= address && gpu_written < address + expected.size_bytes()) {
 			return Words::GpuWritten;
 		}
@@ -94,6 +115,11 @@ struct Guest {
 };
 
 constexpr TableReadAhead::Memory TestMemory {.read = Guest::Read, .compare = Guest::Compare};
+constexpr TableReadAhead::Memory StampedMemory {.read     = Guest::Read,
+                                                .compare  = Guest::Compare,
+                                                .stamp    = Guest::Stamp,
+                                                .holds    = Guest::Holds,
+                                                .mappings = Guest::Mappings};
 
 // A program whose buffer descriptor lies where user data dwords first and first + 1 point.
 IR::ResourcePlan TablePlan(ShaderType stage, uint32_t first = 0) {
@@ -207,6 +233,7 @@ TableReadAhead::Counts Await(TableReadAhead& ahead, uint64_t lists = 1) {
 		sum.no_program += counts.no_program;
 		sum.no_registers += counts.no_registers;
 		sum.skipped += counts.skipped;
+		sum.no_room += counts.no_room;
 	}
 	return sum;
 }
@@ -384,19 +411,20 @@ void TestRetryReachesEveryShader() {
 	}
 	const auto                    stored = commands.Store();
 	std::array<uint32_t, shaders> used {};
-	for (uint32_t round = 0; round < 64u; ++round) {
+	constexpr uint32_t failing = 40, rounds = 128; // Enough misses that every shader is skipped.
+	for (uint32_t round = 0; round < rounds; ++round) {
 		const auto list = ahead.Submit(0, stored);
 		Await(ahead);
 		ahead.Begin(list.get());
 		for (uint32_t i = 0; i < shaders; ++i) {
-			if (round < 4u) Guest::Write(Table(i) + 8u, std::array {1000u + round * shaders + i});
+			if (round < failing) Guest::Write(Table(i) + 8u, std::array {1000u + round * shaders + i});
 			Taken taken;
 			ahead.NextPacket(commands.work[Leads + i], Pm4::IT_DISPATCH_DIRECT);
 			used[i] += Take(ahead, plan, ShaderA + i * 0x100u, table(i), taken) ? 1u : 0u;
 		}
 		ahead.End(true);
 	}
-	const auto back = std::ranges::count_if(used, [](uint32_t count) { return count >= 40u; });
+	const auto back = std::ranges::count_if(used, [](uint32_t count) { return count >= 64u; });
 	std::printf("TableReadAheadTests: %d of %u shaders came back\n", static_cast<int>(back), shaders - 1u);
 	Check(back == shaders - 1u, "a shader that is useful again was never tried");
 }
@@ -586,6 +614,83 @@ void TestStopAndOvertaking() {
 	Check(Await(second).cut_lists == 1u && Guest::slow_reads < 1000u, "a finished list was read on");
 }
 
+// Words on pages that kept their stamp are not compared; all others are, whatever the reason.
+void TestStampedPages(bool check) {
+	Guest::Reset();
+	for (auto& stamp: Guest::stamps) stamp = 1;
+	constexpr uint32_t count = 8;
+	// One table per page, and one that goes on in the next page.
+	const auto table = [](uint32_t i) { return TableAt + uint64_t {i} * 0x2000u + (i == 7u ? 0xff8u : 0u); };
+	const auto store = [&] {
+		for (uint32_t i = 0; i < count; ++i) {
+			Guest::Write(table(i), std::array<uint32_t, 4> {0x1000u * (i + 1u), 16u << 16u, 64u + i, 0x31016facu});
+		}
+	};
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(StampedMemory, check);
+	Learn(ahead, plan, ShaderA);
+	Commands commands {ListAt};
+	for (uint32_t i = 0; i < count; ++i) {
+		commands.Compute(ShaderA, table(i));
+		commands.Dispatch();
+	}
+	const auto stored = commands.Store();
+	// Returns which results were used after the change.
+	const auto run = [&](auto&& change) {
+		const auto list = ahead.Submit(0, stored);
+		Check(Await(ahead).read == count, "a table was not read");
+		change();
+		Guest::compared = 0;
+		ahead.Begin(list.get());
+		uint32_t used = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			Taken taken;
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			const bool good = Take(ahead, plan, ShaderA, table(i), taken);
+			Check(!good || SameAsDirect(plan, ShaderA, table(i), taken), "a used result differs");
+			used |= good ? 1u << i : 0u;
+			Learn(ahead, plan, ShaderA);
+		}
+		ahead.End(true);
+		return used;
+	};
+	constexpr uint32_t all = (1u << count) - 1u;
+	store();
+	Check(run([] {}) == all && Guest::compared == 0u, "unchanged pages were compared");
+	auto counts = ahead.TakeCounts();
+	Check(counts.words == 0u && counts.words_held == count * 4u, "words on unchanged pages were not counted");
+
+	Check(run([&] {
+		      Guest::Write(table(1) + 8u, std::array {0x99u}); // Opened, written and closed again.
+		      Guest::StampOf(table(1)) += 2u;
+		      Guest::StampOf(table(2)) += 2u; // Something else on the page changed.
+		      Guest::Write(table(7) + 8u, std::array {0x99u}); // On the second page only.
+		      Guest::StampOf(table(7) + 8u) += 2u;
+	      }) == (all & ~(1u << 1u | 1u << 7u)) &&
+	          Guest::compared == 3u,
+	      "a changed page was not compared, or an unchanged one was");
+
+	store();
+	Guest::StampOf(table(3)) = 0u; // Never protected.
+	Check(run([&] { Guest::Write(table(3) + 8u, std::array {0x99u}); }) == (all & ~(1u << 3u)),
+	      "a page without a stamp was not compared");
+	Guest::StampOf(table(3)) = 1u;
+
+	// Mapped elsewhere meanwhile and written there: no stamp shows it.
+	store();
+	Check(run([&] {
+		      Guest::Write(table(4) + 8u, std::array {0x99u});
+		      ++Guest::mappings;
+	      }) == (all & ~(1u << 4u)),
+	      "stamps from before a mapping changed were trusted");
+
+	// The page changes just after the helper read it, so the stamp must be from before.
+	store();
+	Guest::written_on_read = table(5);
+	Check(run([] {}) == (all & ~(1u << 5u)), "a page that changed while it was read was trusted");
+	Check(ahead.TakeCounts().wrong == 0u, "a stamped page gave a wrong result");
+}
+
 // In a list the GPU thread is already working on, the next few dispatches are left to it.
 void TestLead() {
 	Guest::Reset();
@@ -613,29 +718,32 @@ void TestLead() {
 	ahead.End(true);
 }
 
-// Shaders with an image heap: the helper expects the view the GPU thread got last, and the GPU thread
-// acquires the heap itself. Another view, or none, rejects the result; a table that only grew does not.
+// Shaders with an image heap: the helper expects the kinds the GPU thread got last, and the GPU thread
+// acquires the heap itself. Other kinds, or no view, reject the result. A table that only grew or moved
+// does not, and neither do slots at another place.
 void TestImageHeaps(bool check) {
 	constexpr uint64_t HeapsAt = GuestBase + 0x60000;
 	constexpr uint32_t count   = 12;
+	constexpr uint32_t moves   = 12; // Together more tables than the helper remembers.
 	struct Heaps final: IR::ImageHeapSource {
 		std::array<uint64_t, count>                         slots {};
 		std::array<std::vector<IR::DescriptorValue>, count> kinds;
 		uint32_t                                            declined = UINT32_MAX;
 		uint32_t                                            acquired = 0;
 		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
-			const auto index = static_cast<uint32_t>((request.base - HeapsAt) / 0x400u);
+			const auto place = static_cast<uint32_t>((request.base - HeapsAt) / 0x400u);
+			const auto index = place % count, moved = place / count;
 			++acquired;
-			if (index >= count || index == declined) return false;
-			view = {.slots      = slots[index],
-			        .slot_count = static_cast<uint32_t>(request.size / 4u),
+			if (index == declined) return false;
+			view = {.slots      = slots[index] + moved * 0x100000000ull,
+			        .slot_count = static_cast<uint32_t>(request.size / 4u) + moved,
 			        .kinds      = kinds[index]};
 			return true;
 		}
 	} heaps;
 	Guest::Reset();
-	const auto store = [&](uint32_t index, uint32_t entries) {
-		Guest::Write(Table(index), std::array {static_cast<uint32_t>(HeapsAt + index * 0x400u),
+	const auto store = [&](uint32_t index, uint32_t entries, uint32_t moved = 0) {
+		Guest::Write(Table(index), std::array {static_cast<uint32_t>(HeapsAt + (index + moved * count) * 0x400u),
 		                                       static_cast<uint32_t>(HeapsAt >> 32u) | 32u << 16u, entries, 0x31016facu});
 	};
 	for (uint32_t i = 0; i < count; ++i) {
@@ -643,8 +751,10 @@ void TestImageHeaps(bool check) {
 		heaps.kinds[i] = {{ImageTableEntry(0x100u), 8u}};
 		store(i, 4u + i);
 	}
-	const auto     plan = IR::ExtractResourcePlan(ImageTableProgram());
+	// The GPU thread runs a program of its own with the plan the helper knows.
+	const auto     first = IR::ExtractResourcePlan(ImageTableProgram()), plan = IR::ExtractResourcePlan(ImageTableProgram());
 	TableReadAhead ahead(TestMemory, check);
+	Learn(ahead, first, ShaderA);
 	Learn(ahead, plan, ShaderA);
 	const auto commands = Dispatches(count);
 	const auto stored   = commands.Store();
@@ -658,7 +768,6 @@ void TestImageHeaps(bool check) {
 			             static_cast<unsigned long long>(counts.gave_up), static_cast<unsigned long long>(counts.skipped),
 			             static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.no_program));
 		}
-		// After four misses in a row the shader is skipped.
 		Check(counts.read == read && counts.read + counts.gave_up + counts.skipped == count,
 		      "stages with a heap were not read");
 		change();
@@ -691,7 +800,7 @@ void TestImageHeaps(bool check) {
 	};
 	constexpr uint32_t all = (1u << count) - 1u;
 	Check(run([] {}, 0) == 0u, "a heap was used that the helper cannot know");
-	// Twelve misses in a row: the shader is only tried now and then until it works again.
+	// Now that they are known, all of them get results.
 	uint32_t used = 0;
 	for (uint32_t round = 0; round < 40u && used != all; ++round) {
 		const auto list   = ahead.Submit(0, stored);
@@ -718,12 +827,43 @@ void TestImageHeaps(bool check) {
 		heaps.kinds[5].push_back({ImageTableEntry(0x200u), 8u});
 		heaps.declined = 8;
 	}, count);
-	Check(changed == (all & ~(1u << 3u | 1u << 5u | 1u << 8u)), "a changed heap was accepted, or an unchanged one not");
+	Check(changed == (all & ~(1u << 5u | 1u << 8u)), "a changed heap was accepted, or an unchanged one not");
 	const auto counts = ahead.TakeCounts();
-	Check(counts.other_heap == 3u && counts.used_heaps == count - 3u && counts.wrong == 0u,
+	Check(counts.other_heap == 2u && counts.used_heaps == count - 2u && counts.wrong == 0u,
 	      "changed heaps were not counted");
 	heaps.declined = UINT32_MAX;
 	Check(run([] {}, count) == all, "the helper did not learn the changed heaps");
+	// Table 5 has kinds of its own, which its size tells apart. The oldest places are forgotten.
+	for (uint32_t moved = 1; moved <= moves; ++moved) {
+		for (uint32_t i = 0; i < count; ++i) store(i, i == 6u ? 20u : 4u + i, moved);
+		Check(run([] {}, count) == all, "a table that moved was not expected");
+	}
+	Check(ahead.TakeCounts().wrong == 0u, "a table that moved gave a wrong result");
+}
+
+// A long frame's stages all find a place, though the GPU thread has not taken a single one yet.
+void TestRoom() {
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	Commands commands {ListAt};
+	commands.Compute(ShaderA, Table(0));
+	for (uint32_t i = 0; i < 12000u; ++i) commands.Dispatch();
+	const auto list   = ahead.Submit(0, commands.Store());
+	const auto counts = Await(ahead);
+	Check(counts.no_room <= 8u && counts.read + counts.no_room == commands.work.size(),
+	      "a long list ran out of places");
+	ahead.Begin(list.get());
+	uint64_t used = 0;
+	for (const auto* packet: commands.work) {
+		Taken taken;
+		ahead.NextPacket(packet, Pm4::IT_DISPATCH_DIRECT);
+		used += Take(ahead, plan, ShaderA, Table(0), taken) ? 1u : 0u;
+	}
+	ahead.End(true);
+	Check(used == counts.read, "a result of a long list was not found");
 }
 
 // A shader whose results never hold is tried only now and then; a thousand lists at once keep both
@@ -753,6 +893,22 @@ void TestMissesAndLoad() {
 	uint64_t read = 0;
 	for (uint32_t i = 0; i < 8u && read != 64u; ++i) read = run(false);
 	Check(read == 64u, "a shader that is useful again was not read");
+
+	// Some tables the GPU writes, even one after the other, do not cost the shader its other results.
+	for (uint32_t round = 0; round < 8u; ++round) {
+		const auto list = ahead.Submit(0, stored);
+		Check(Await(ahead).read == 64u, "a shader that is mostly useful was skipped");
+		ahead.Begin(list.get());
+		Taken taken;
+		for (uint32_t i = 0; i < 64u; ++i) {
+			const bool gpu_written = i % 32u < 8u;
+			Guest::gpu_written     = gpu_written ? Table(i) : 0u;
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			Check(Take(ahead, plan, ShaderA, Table(i), taken) != gpu_written, "a result was wrongly used or rejected");
+		}
+		ahead.End(true);
+	}
+	Guest::gpu_written = 0;
 
 	std::atomic_bool stop {false};
 	std::thread      writer([&] {
@@ -792,7 +948,9 @@ int main() {
 	TestPackets();
 	TestStopAndOvertaking();
 	TestLead();
+	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);
+	TestRoom();
 	TestMissesAndLoad();
 	std::puts("TableReadAheadTests: all cases passed");
 	return 0;

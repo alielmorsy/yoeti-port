@@ -262,7 +262,7 @@ void Elf64::LoadSegment(uint64_t vaddr, uint64_t file_offset, uint64_t size) {
 					EXIT_NOT_IMPLEMENTED(offset + size > seg.decompressed_size);
 
 					m_f->Seek(offset + seg.offset);
-					m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
+					m_f->ReadToGuest(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
 
 					return;
 				}
@@ -271,7 +271,7 @@ void Elf64::LoadSegment(uint64_t vaddr, uint64_t file_offset, uint64_t size) {
 
 		if (m_f->Size() - m_self->file_size == size) {
 			m_f->Seek(m_self->file_size);
-			m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
+			m_f->ReadToGuest(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
 
 			return;
 		}
@@ -279,7 +279,7 @@ void Elf64::LoadSegment(uint64_t vaddr, uint64_t file_offset, uint64_t size) {
 		EXIT("missing self segment\n");
 	} else {
 		m_f->Seek(file_offset);
-		m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
+		m_f->ReadToGuest(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
 	}
 }
 

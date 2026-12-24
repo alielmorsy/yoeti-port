@@ -1976,13 +1976,18 @@ bool EmptyShape(const BufferResource& resource, const ResourceSpecialization::Bu
 	return buffer.scalar_empty || (buffer.zero_stride_oob && !resource.scalar && !resource.written);
 }
 
+bool EmptyDescriptor(const ResourcePlan& program, uint32_t resource,
+                     const ResourceSnapshot& snapshot) {
+	ShaderBufferResource descriptor;
+	return DecodeBufferDescriptor(snapshot.buffers[resource], descriptor) &&
+	       (descriptor.Base48() == 0u ||
+	        BufferBindingSize(program.info.buffers[resource], descriptor) == 0u);
+}
+
 bool EmptyBuffer(const ResourcePlan& program, uint32_t resource,
                  const ResourceSpecialization::Buffer& shape, const ResourceSnapshot* snapshot) {
-	const auto& buffer = program.info.buffers[resource];
-	if (EmptyShape(buffer, shape)) return true;
-	ShaderBufferResource descriptor;
-	return snapshot != nullptr && DecodeBufferDescriptor(snapshot->buffers[resource], descriptor) &&
-	       (descriptor.Base48() == 0u || BufferBindingSize(buffer, descriptor) == 0u);
+	return EmptyShape(program.info.buffers[resource], shape) ||
+	       (snapshot != nullptr && EmptyDescriptor(program, resource, *snapshot));
 }
 
 // Whether the stride is nothing but the factor of the index: no swizzle, no thread id, and no
@@ -2176,6 +2181,20 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 		if (table != nullptr && room != NoRoot && table->length > room) return false;
 	}
 	return true;
+}
+
+void ServingInputs(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                   std::vector<uint32_t>& inputs) {
+	inputs.clear();
+	inputs.push_back(FlatSize(&snapshot));
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		inputs.push_back(EmptyDescriptor(program, i, snapshot) ? 1u : 0u);
+	}
+	// FMASK images leave the snapshot.
+	const auto images = std::min(program.info.images.size(), snapshot.images.size());
+	for (const auto& image: std::span(snapshot.images).first(images)) {
+		inputs.push_back(NullImageDescriptor(image) ? NoRoot : DescriptorImageSwizzle(image));
+	}
 }
 
 void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& compiled,

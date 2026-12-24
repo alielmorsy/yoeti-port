@@ -38,6 +38,11 @@ public:
 		bool (*read)(uint64_t address, void* data, uint64_t size);
 		// GPU thread: what the GPU thread would read there now, compared with these words.
 		Words (*compare)(uint64_t address, std::span<const uint32_t> words);
+		// Any thread: words read from a page after its stamp need no comparison while it holds and
+		// no mapping changed. There is no stamp, but 0, while a change could go unnoticed.
+		uint32_t (*stamp)(uint64_t address)             = LibKernel::Memory::WatchedPageStamp;
+		bool (*holds)(uint64_t address, uint32_t stamp) = LibKernel::Memory::HasPageStamp;
+		uint32_t (*mappings)()                          = LibKernel::Memory::MappingEpoch;
 	};
 
 	struct Counts {
@@ -45,7 +50,7 @@ public:
 		uint64_t used = 0, overtaken = 0, unread = 0, other_program = 0, other_inputs = 0,
 		         changed = 0, gpu_written = 0, other_heap = 0, wrong = 0;
 		uint64_t used_heaps = 0; // Of the used ones.
-		uint64_t words = 0, compare_ns = 0;
+		uint64_t words = 0, words_held = 0, compare_ns = 0; // Compared, and not because of a stamp.
 		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
 		// Helper, by stage: read, and why not.
 		uint64_t read = 0, passed = 0, no_program = 0, no_registers = 0, skipped = 0, gave_up = 0,
@@ -91,14 +96,15 @@ public:
 	void   DumpDiagStats(FILE* out, double seconds);
 
 private:
-	// A view of a resident image heap. The helper expects the last one the GPU thread got.
+	// A view of a resident image heap, as the GPU thread last got it. Where its slots are is not
+	// kept: the guest moves its tables, and Take asks for them anyway.
 	struct HeapView {
 		HeapView(const ShaderRecompiler::IR::ImageHeapRequest& request);
-		[[nodiscard]] bool SameView(const HeapView& other) const;
+		// Whether both probe the same places of their tables.
+		[[nodiscard]] bool SamePlaces(const HeapView& other) const;
 
-		const ShaderRecompiler::IR::ImageResource* root = nullptr;
-		uint64_t base = 0, step = 0, first = 0, limit = 0;
-		uint64_t slots = 0;
+		uint64_t                            base = 0, size = 0, step = 0, first = 0, limit = 0;
+		ShaderRecompiler::IR::ImageResource root; // What the heap keeps of the request's.
 		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
 	};
 	struct Observer final: ShaderRecompiler::IR::ImageHeapSource {
@@ -117,7 +123,8 @@ private:
 	                   Lists, CutLists, BusyNs, HelperCounts };
 
 	static constexpr uint32_t ShaderSlots = 1u << 14u, ShaderProbes = 32;
-	static constexpr uint32_t ResultSlots = 1u << 13u, ResultProbes = 16;
+	// A frame has up to about 12,000 stages, and the helper may be most of one ahead.
+	static constexpr uint32_t ResultSlots = 1u << 15u, ResultProbes = 16;
 
 	void    Run(const std::stop_token& stop);
 	bool    ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
@@ -126,7 +133,7 @@ private:
 	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
 	                  const SrtRuntime& dispatch);
 	bool    Materialize(Result& result, const SrtRuntime& dispatch);
-	bool    AcquireHeaps(const Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
+	bool    AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
 	Shader* FindShader(uint64_t base, bool insert);
 	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
 	uint32_t Claim(uint64_t key);
@@ -142,15 +149,19 @@ private:
 	// a free slot. The keys lie apart so that a search touches few cache lines.
 	std::unique_ptr<std::atomic<uint64_t>[]> m_keys;
 	std::unique_ptr<Result[]>                m_results;
+	// Where the helper put the result after this one; a hint for the prefetch only.
+	std::unique_ptr<std::atomic<uint32_t>[]> m_next;
 
 	// Written by the GPU thread, under the lock and only if it is free; read by the helper.
 	std::mutex            m_heap_mutex;
-	std::vector<HeapView> m_heaps;
+	std::vector<HeapView> m_heaps; // The one learned last at the end.
 	Observer              m_observer {*this};
 
 	List*          m_list = nullptr;
 	Counts         m_counts;
 	uint32_t       m_tick_taken = 0;
+	const ResourcePlan* m_known_plan = nullptr; // Of the last result used, whose shader is known.
+	uint64_t            m_known_base = 0;
 	Snapshot       m_check_resources;
 	Specialization m_check_specialization;
 	// Programs of one shader that differ in other state usually have the same plan: the plan the
@@ -160,6 +171,7 @@ private:
 
 	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue.
 	std::unique_ptr<Log>         m_log;       // Helper only.
+	uint32_t                     m_last_slot = 0; // Helper only.
 
 	std::mutex                        m_mutex;
 	std::condition_variable_any       m_ready;

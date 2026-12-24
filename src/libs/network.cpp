@@ -29,6 +29,7 @@
 #include "common/threads.h"
 #include "kernel/descriptors.h"
 #include "kernel/fileSystem.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -2232,8 +2233,10 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 #else
 	timeval timeout {};
 #endif
-	SocketLength len = static_cast<SocketLength>(*optlen);
-	void*        value = optval;
+	// The system does not write to guest memory itself, as its pages may be closed.
+	std::array<char, 256> option {};
+	SocketLength len = static_cast<SocketLength>(std::min<size_t>(*optlen, option.size()));
+	void*        value = option.data();
 	if (send_timeout) {
 		if (*optlen < sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
@@ -2245,6 +2248,10 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 	                 &len) != 0) {
 		return SetHostSocketError();
 	}
+	if (!LibKernel::Memory::CanGuestWrite(reinterpret_cast<uint64_t>(optval),
+	                                      send_timeout ? sizeof(int) : static_cast<uint64_t>(len))) {
+		return SetGuestSocketError(Posix::POSIX_EFAULT);
+	}
 	if (send_timeout) {
 #if defined(_WIN32)
 		const int64_t usec = static_cast<int64_t>(timeout) * 1000;
@@ -2255,6 +2262,8 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 		    static_cast<int>(std::min<int64_t>(usec, std::numeric_limits<int>::max()));
 		std::memcpy(optval, &guest_timeout, sizeof(guest_timeout));
 		len = sizeof(guest_timeout);
+	} else {
+		std::memcpy(optval, option.data(), static_cast<size_t>(len));
 	}
 	if (socket_error && len >= static_cast<SocketLength>(sizeof(int))) {
 		auto* error = static_cast<int*>(optval);
@@ -2424,6 +2433,20 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 }
 
 #if defined(_WIN32)
+// Winsock writes through pages it locked when the call began. Guest pages can close meanwhile, so
+// received bytes go to a buffer first and are copied: then stores to closed pages trap.
+static constexpr int ReceiveBufferSize = 64 * 1024; // No datagram is larger.
+static char*         ReceiveBuffer() {
+	thread_local std::vector<char> buffer(ReceiveBufferSize);
+	return buffer.data();
+}
+// Winsock itself reports a buffer the guest may not write: at once if it would have to wait, else if
+// the waiting bytes do not fit.
+static bool ReceivesInPlace(const char* output, int length) {
+	return !LibKernel::Memory::CanGuestWrite(reinterpret_cast<uint64_t>(output),
+	                                         static_cast<uint64_t>(length));
+}
+
 static int ReceiveStream(SocketTransport& transport, char* output, int length, int flags,
                          bool dontwait) {
 	std::unique_lock lock(transport.receive_mutex, std::defer_lock);
@@ -2455,6 +2478,9 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 	// Winsock rejects PEEK | WAITALL. Consume into transport-owned storage when peeking,
 	// and let ordinary recv report EOF, timeouts, or nonblocking partial progress.
 	flags &= ~(MSG_PEEK | MSG_WAITALL);
+	const bool in_place = !peek && ReceivesInPlace(output, length);
+	int        received = 0;
+	u_long     waiting  = 0;
 	do {
 		if (transport.receive_shutdown.load(std::memory_order_relaxed)) {
 			return copied != 0 ? copied : SetGuestSocketError(Posix::POSIX_ESHUTDOWN);
@@ -2471,17 +2497,17 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 			}
 		}
 		const auto previous_size = buffered.size();
-		const int  requested     = peek ? std::min(length - copied, 64 * 1024) : length - copied;
-		char*      destination   = output + copied;
+		const int  requested     = in_place ? length - copied : std::min(length - copied, ReceiveBufferSize);
+		char*      destination   = in_place ? output + copied : ReceiveBuffer();
 		if (peek) {
 			buffered.resize(previous_size + requested);
 			destination = buffered.data() + previous_size;
 		}
-		const int received = ::recv(socket, destination, requested, flags);
+		received = ::recv(socket, destination, requested, flags);
+		if (received > 0 && !in_place) {
+			std::memcpy(output + copied, destination, received);
+		}
 		if (peek) {
-			if (received > 0) {
-				std::memcpy(output + copied, destination, received);
-			}
 			buffered.resize(previous_size + std::max(received, 0));
 			transport.buffered_bytes.store(buffered.size(), std::memory_order_relaxed);
 		}
@@ -2489,7 +2515,12 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 			return copied != 0 || received == 0 ? copied : SetHostSocketError();
 		}
 		copied += received;
-	} while (waitall && copied < length);
+		// One call returns all that waits, however large the guest's buffer is.
+		waiting = 0;
+		if (!peek && received == ReceiveBufferSize) {
+			(void)ioctlsocket(socket, FIONREAD, &waiting);
+		}
+	} while (copied < length && (waitall || waiting != 0));
 	return copied;
 }
 #endif
@@ -2542,8 +2573,9 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		return SetGuestSocketError(Posix::POSIX_EOPNOTSUPP);
 	}
 
-	const auto host_len = static_cast<SocketIoLength>(
+	auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
+	auto*            output = static_cast<char*>(buf);
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
 	int64_t          result       = 0;
@@ -2553,7 +2585,7 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		    ::getpeername(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen) != 0) {
 			return SetHostSocketError();
 		}
-		result = ReceiveStream(*state.transport, static_cast<char*>(buf), host_len, host_flags,
+		result = ReceiveStream(*state.transport, output, host_len, host_flags,
 		                       (flags & 0x80) != 0);
 		if (result < 0) {
 			return result;
@@ -2562,10 +2594,16 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 #endif
 	{
 		state.transport.reset();
+#if defined(_WIN32)
+		if (!ReceivesInPlace(output, host_len)) {
+			output   = ReceiveBuffer();
+			host_len = std::min(host_len, ReceiveBufferSize);
+		}
+#endif
 		if (addr == nullptr) {
-			result = ::recv(socket, static_cast<char*>(buf), host_len, host_flags);
+			result = ::recv(socket, output, host_len, host_flags);
 		} else {
-			result = ::recvfrom(socket, static_cast<char*>(buf), host_len, host_flags,
+			result = ::recvfrom(socket, output, host_len, host_flags,
 			                    reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
 		}
 	}
@@ -2573,6 +2611,9 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	if (result < 0 && WSAGetLastError() == WSAEMSGSIZE) {
 		// Winsock copied the datagram prefix; POSIX reports its length as success.
 		result = host_len;
+	}
+	if (result > 0 && output != buf) {
+		std::memcpy(buf, output, static_cast<size_t>(result));
 	}
 #endif
 	if (result < 0) {

@@ -81,6 +81,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
                           const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot);
 
+// What ServesSpecialization reads of a snapshot. The same words, with the same specializations, give
+// the same answer.
+void ServingInputs(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                   std::vector<uint32_t>& inputs);
+
 // Changes a snapshot to the layout of the module that serves its specialization.
 void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& compiled,
                  const ResourceSpecialization& wanted, ResourceSnapshot& snapshot);

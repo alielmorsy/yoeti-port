@@ -401,7 +401,7 @@ static int read_save_param(const std::filesystem::path& path, SaveDataParam* par
 		return SAVE_DATA_ERROR_BROKEN;
 	}
 	uint32_t read = 0;
-	file.Read(param, sizeof(*param), &read);
+	file.ReadToGuest(param, sizeof(*param), &read);
 	return read == sizeof(*param) ? OK : SAVE_DATA_ERROR_BROKEN;
 }
 

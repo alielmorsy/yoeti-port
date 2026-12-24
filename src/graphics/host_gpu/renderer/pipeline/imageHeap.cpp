@@ -208,6 +208,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		                                                  .limit   = limit,
 		                                                  .root    = root});
 		created->slots.resize(bytes / 4u + 1u);
+		created->links.resize(count);
 		created->buffer = SlotBuffer(m_context, bytes);
 		UpdateProbes(*created, 0u, bytes);
 		// The first upload also clears the slots no probe selects.
@@ -331,25 +332,45 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	auto& dead = view.memory.dead;
 	if (const auto found = dead.find(offset); found != dead.end()) {
 		if (found->second == Hash(key.value)) {
-			Assign(view, offset, 0u);
+			Assign(view, probe, 0u);
 			return;
 		}
 		dead.erase(found);
 	}
 	const auto kind = IR::ImageHeapKind(view.root, key.value);
 	if (kind == 0u) {
-		Assign(view, offset, 0u);
+		Assign(view, probe, 0u);
 		return;
 	}
 	const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
 	key.depth_view = SampledDepthCompareFormat(format, view.root.depth_compare).has_value();
-	Assign(view, offset, Intern(view, kind, key));
+	Assign(view, probe, Intern(view, kind, key));
 }
 
-void ImageHeap::Assign(View& view, size_t slot, uint32_t entry) {
+// Every slot is written here, which keeps the lists of the elements' places complete.
+void ImageHeap::Assign(View& view, uint64_t probe, uint32_t entry) {
+	const auto slot     = static_cast<size_t>((view.first + probe * view.step) / 4u);
 	const auto previous = std::exchange(view.slots[slot], entry);
+	if (previous != entry) {
+		Widen(view.dirty_begin, view.dirty_end, slot, slot + 1u);
+		auto& link = view.links[probe];
+		if (const auto index = previous & ElementMask; index != 0u) {
+			const auto& before = link.previous;
+			(before.view != nullptr ? before.view->links[before.probe].next
+			                        : m_elements[index].first) = link.next;
+			if (link.next.view != nullptr) {
+				link.next.view->links[link.next.probe].previous = link.previous;
+			}
+		}
+		link = {};
+		if (const auto index = entry & ElementMask; index != 0u) {
+			link.next = std::exchange(m_elements[index].first, Place {&view, probe});
+			if (link.next.view != nullptr) {
+				link.next.view->links[link.next.probe].previous = {&view, probe};
+			}
+		}
+	}
 	Release(previous);
-	if (previous != entry) Widen(view.dirty_begin, view.dirty_end, slot, slot + 1u);
 }
 
 uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
@@ -376,6 +397,11 @@ void ImageHeap::Release(uint32_t entry) {
 	if (index == 0u || --m_elements[index].refs != 0u) return;
 	auto& element = m_elements[index];
 	Mark(index, State::Stale);
+	if (element.image) {
+		const auto [first, last] = m_by_serial.equal_range(element.serial);
+		m_by_serial.erase(
+		    std::find_if(first, last, [&](const auto& entry) { return entry.second == index; }));
+	}
 	auto& textures = m_context.GetTextureCache();
 	if (auto* image = textures.m_slot_images.try_get(element.image);
 	    image != nullptr && image->serial == element.serial) {
@@ -401,44 +427,38 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	if (element.refs != 0u) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
 		m_index.erase(found);
 	}
 }
 
-// Calls fn with each selected element of an image in m_changes, sorted by serial; true if any.
+// Calls fn with each selected element of an image in m_changes, sorted by serial.
 template <typename Fn>
-bool ImageHeap::ForEachChanged(Fn&& fn) {
-	bool found = false;
-	for (uint32_t index = 1; !m_changes.empty() && index < m_elements.size(); ++index) {
-		const auto& element = m_elements[index];
-		if (element.refs != 0u && element.image &&
-		    std::ranges::binary_search(m_changes, element.serial, {}, &Image::HeapChange::serial)) {
-			fn(index);
-			found = true;
-		}
+void ImageHeap::ForEachChanged(Fn&& fn) {
+	for (const auto& change: m_changes) [[unlikely]] {
+		const auto [first, last] = m_by_serial.equal_range(change.serial);
+		for (auto entry = first; entry != last; ++entry) fn(entry->second);
 	}
-	return found;
 }
 
 // Moves the slots of every view off marked elements; pending draws keep reading those.
 void ImageHeap::Repoint() {
-	for (const auto& memory: m_memories) {
-		for (const auto& view: memory->views) {
-			for (uint64_t probe = 0; probe < view->count; ++probe) {
-				const auto  slot    = (view->first + probe * view->step) / 4u;
-				const auto& element = m_elements[view->slots[slot] & ElementMask];
-				if (element.state == State::Buried) {
-					memory->dead[slot] = Hash(element.key.value);
-					Assign(*view, slot, 0u);
-				} else if (element.state == State::Stale) {
-					const auto key = element.key; // Intern may grow m_elements.
-					Assign(*view, slot, Intern(*view, element.kind, key));
-				}
+	for (const auto index: m_marked) [[unlikely]] {
+		const auto element = m_elements[index]; // Intern may grow m_elements.
+		while (m_elements[index].first.view != nullptr) {
+			const auto [view, probe] = m_elements[index].first;
+			if (element.state == State::Buried) {
+				view->memory.dead[static_cast<uint32_t>((view->first + probe * view->step) / 4u)] =
+				    Hash(element.key.value);
+				Assign(*view, probe, 0u);
+			} else {
+				Assign(*view, probe, Intern(*view, element.kind, element.key));
 			}
 		}
 	}
+	m_marked.clear();
 }
 
 void ImageHeap::TakeChanges() {
@@ -500,9 +520,10 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	for (auto& view: memory.views) {
 		const auto count = std::min(view->limit, Probes(size, view->first, view->step));
 		for (auto probe = count; probe < view->count; ++probe) {
-			Assign(*view, (view->first + probe * view->step) / 4u, 0u);
+			Assign(*view, probe, 0u);
 		}
 		view->count       = count;
+		view->links.resize(count);
 		const auto slots  = view->slots.size();
 		view->slots.resize(size / 4u + 1u);
 		view->dirty_end   = std::min(view->dirty_end, view->slots.size());
@@ -537,7 +558,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		return static_cast<bool>(id);
 	});
-	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
+	ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
 		const auto& key = element.key;
 		const auto resource = IR::ImageHeapResource(
@@ -555,7 +576,6 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			return !element.image && binding.desc.info.data.Empty();
 		}
 		Mark(index, State::Stale);
-		stale = true;
 		return true;
 	};
 	// Discovery applies the color metadata clears written since the last draw.
@@ -566,7 +586,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_held_serial = serial;
 		std::erase_if(m_held, retry);
 	}
-	if (stale) Repoint();
+	Repoint();
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
 		auto binding = resolve(m_elements[index]);
@@ -577,6 +597,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
+			m_by_serial.emplace(image.serial, index);
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
@@ -678,7 +699,8 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
-	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
+	ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); });
+	Repoint();
 }
 
 void ImageHeap::RunGarbageCollector() {
@@ -705,7 +727,7 @@ void ImageHeap::Drop(Memory& memory) {
 	for (auto& view: memory.views) {
 		std::erase(m_active, view.get());
 		for (uint64_t probe = 0; probe < view->count; ++probe) {
-			Release(view->slots[(view->first + probe * view->step) / 4u]);
+			Assign(*view, probe, 0u);
 		}
 		if (scheduler.Active()) {
 			scheduler.DeferOperation([buffer = std::move(view->buffer)] {});

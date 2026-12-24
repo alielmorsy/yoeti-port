@@ -27,6 +27,14 @@ public:
 	// read would trap. The count changes before the protection does, so a page can still trap.
 	[[nodiscard]] const void* Watchers() const noexcept;
 
+	// Any thread, without a lock. While a page's stamp is odd, stores to it trap and none of its
+	// bytes are GPU-written; any change of the page also changes the stamp. So bytes read after an
+	// odd stamp are still the same as long as the stamp is. It only covers stores at this address.
+	[[nodiscard]] uint32_t Stamp(uint64_t vaddr) const noexcept;
+	// The range was written past its protection, or may be writable whatever the watchers say.
+	void NoteWrite(uint64_t vaddr, uint64_t size) const noexcept;
+	void ForgetStamps(uint64_t vaddr, uint64_t size) const noexcept;
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;

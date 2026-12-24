@@ -47,6 +47,9 @@ struct PreparedBindings {
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;
 	std::vector<vk::Sampler>              samplers;
+	// What the samplers were made from, as for an image.
+	std::vector<ShaderRecompiler::IR::DescriptorValue> sampler_values;
+	uint64_t                                           sampler_module = 0;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	bool                                  gds_ordered = true; // After earlier GDS uses.
 	vk::DescriptorBufferInfo              flattened_srt;

@@ -1782,6 +1782,20 @@ void TestEmptyBufferSharesModule() {
   ResourceSnapshot zero_stride{.buffers = {BufferDescriptor(0u, 64u), BufferDescriptor(32u, 4u)}};
   const ResourceSpecialization seen{.buffers = {null_shape, other_raw}};
   Check(ServesSpecialization(two, merged, seen, &zero_stride), "a zero stride needed its own module");
+  // A remembered answer holds for other descriptors only if they are empty in the same places.
+  const auto inputs = [&](const DescriptorValue &first, const DescriptorValue &second, size_t words) {
+    ResourceSnapshot asked{.buffers = {first, second}};
+    asked.flattened_srt.resize(words);
+    std::vector<uint32_t> result;
+    ServingInputs(two, asked, result);
+    return result;
+  };
+  const auto live_inputs = inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 4u), 2u);
+  Check(live_inputs == inputs(BufferDescriptor(16u, 9u), BufferDescriptor(32u, 1u), 2u) &&
+            live_inputs != inputs(null, BufferDescriptor(32u, 4u), 2u) &&
+            live_inputs != inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 0u), 2u) &&
+            live_inputs != inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 4u), 3u),
+        "the inputs of a search missed an empty buffer or the table size");
   FitSnapshot(two, merged, seen, zero_stride);
   Check(zero_stride.buffers == snapshot.buffers, "a zero-stride buffer stayed bound");
   // Writes would reach a bound buffer, and scalar reads ignore the stride.

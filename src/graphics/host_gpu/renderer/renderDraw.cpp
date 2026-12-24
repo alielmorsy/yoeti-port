@@ -832,6 +832,118 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
+// Registers are compared and copied as bytes: padding can only make unchanged ones differ.
+template <typename T>
+static bool SameBytes(const T& a, const T& b) {
+	static_assert(std::is_trivially_copyable_v<T>);
+	return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
+	const auto& last = m_target_registers;
+	if (!last.known || last.mrt_mask != mrt_mask || last.target_mask != hw.GetRenderTargetMask() ||
+	    !SameBytes(last.depth, hw.GetDepthRenderTarget()) ||
+	    !SameBytes(last.render_control, hw.GetRenderControl()) ||
+	    !SameBytes(last.depth_control, hw.GetDepthControl()) ||
+	    !SameBytes(last.stencil_control, hw.GetStencilControl()) ||
+	    !SameBytes(last.stencil_mask, hw.GetStencilMask()) ||
+	    last.depth_clear_value != hw.GetDepthClearValue() ||
+	    last.stencil_clear_value != hw.GetStencilClearValue()) {
+		return false;
+	}
+	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
+		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
+		if (!SameBytes(last.colors[slot], hw.GetRenderTarget(slot))) {
+			return false;
+		}
+	}
+	auto&      resolve_cache = m_context.GetResolveCache();
+	const auto colors        = std::span {m_targets.colors, m_targets.color_count};
+	const auto kept          = [&](const auto& target) {
+		return resolve_cache.Reuse(target.image_id, target.desc.stamp);
+	};
+	if (!std::ranges::all_of(colors, kept) || (m_targets.depth.image_id && !kept(m_targets.depth))) {
+		return false;
+	}
+	for (const auto& color: colors) {
+		BindRenderTarget(color.image_id);
+	}
+	if (m_targets.depth.image_id) {
+		BindRenderTarget(m_targets.depth.image_id);
+	}
+	return true;
+}
+
+void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask) {
+	auto&      last = m_target_registers;
+	const auto copy = [](auto& to, const auto& from) { std::memcpy(&to, &from, sizeof(to)); };
+	last.known       = true;
+	last.mrt_mask    = mrt_mask;
+	last.target_mask = hw.GetRenderTargetMask();
+	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
+		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
+		copy(last.colors[slot], hw.GetRenderTarget(slot));
+	}
+	copy(last.depth, hw.GetDepthRenderTarget());
+	copy(last.render_control, hw.GetRenderControl());
+	copy(last.depth_control, hw.GetDepthControl());
+	copy(last.stencil_control, hw.GetStencilControl());
+	copy(last.stencil_mask, hw.GetStencilMask());
+	last.depth_clear_value   = hw.GetDepthClearValue();
+	last.stencil_clear_value = hw.GetStencilClearValue();
+	m_pass.number            = 0;
+}
+
+bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
+	const auto& depth = m_targets.depth;
+	if (m_pass.number == 0 || m_pass.number != buffer.OpenPass() ||
+	    m_pass.epoch != m_context.GetResolveCache().Epoch() || depth.depth_clear_enable ||
+	    depth.stencil_clear_enable || depth.load_clear_aspects) {
+		return false;
+	}
+	auto&            cache = m_context.GetTextureCache();
+	std::scoped_lock lock {cache.m_lock};
+	// Written by nothing since it was last refreshed.
+	const auto clean = [](const Image& image) {
+		return image.registered && image.track_addr == image.info.data.address &&
+		       image.track_addr_end == image.info.data.End() && !image.IsCpuDirty() &&
+		       !image.IsBufferModified();
+	};
+	// Bound as a target by the last draw, and not sampled by this one.
+	const auto holds = [&](const Image& image) {
+		return clean(image) && image.IsGpuModified() && !image.depth_id && !image.block_alias &&
+		       !image.binding.needs_rebind && !image.binding.is_bound;
+	};
+	const auto colors = std::span {m_targets.colors, m_targets.color_count};
+	if (!std::ranges::all_of(colors, [&](const RenderColorInfo& color) {
+		    return holds(cache.m_slot_images[color.image_id]);
+	    })) {
+		return false;
+	}
+	if (depth.image_id) {
+		auto&       image = cache.m_slot_images[depth.image_id];
+		const auto& info  = depth.desc.info;
+		if (!holds(image) || image.info.metadata != info.metadata ||
+		    image.info.HasSeparateStencil() != info.HasSeparateStencil()) {
+			return false;
+		}
+		if (info.HasSeparateStencil()) {
+			const auto plane = cache.FindStencilPlane(image, info.stencil);
+			if (image.info.stencil != info.stencil || !plane || !clean(cache.m_slot_images[plane])) {
+				return false;
+			}
+			cache.TouchImage(cache.m_slot_images[plane]);
+		}
+		cache.TouchImage(image);
+	}
+	for (const auto& color: colors) {
+		auto& image = cache.m_slot_images[color.image_id];
+		cache.TouchImage(image);
+		cache.TrackImageDownload(color.image_id, image);
+	}
+	return true;
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -849,7 +961,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	                         &ShaderVertexInputInfo::stage)) {
 		return false;
 	}
-	auto& targets       = m_targets;
+	auto&       targets = m_targets;
+	const auto& hw      = buffer.GetRegisters();
+	if (KeepTargets(hw, state.mrt_mask)) {
+		return targets.color_count != 0 || targets.depth.image_id || state.ps_active;
+	}
+	RememberTargets(hw, state.mrt_mask);
 	targets.color_count = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & (1u << slot)) != 0) {
@@ -873,6 +990,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
 			return color.desc.info.samples != raster;
 		});
+		m_target_registers.known = false;
 		targets.color_count -= static_cast<uint32_t>(dropped.size());
 		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
 			targets.depth = {};
@@ -1151,8 +1269,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
 	vk::ImageAspectFlags feedback_aspects;
-	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
-	                                            m_targets.depth, feedback_aspects, stages);
+	if (!ContinuesPass(buffer)) {
+		m_pass.rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
+		                                        m_targets.depth, feedback_aspects, stages);
+		const auto& cache   = m_context.GetTextureCache();
+		const auto  sampled = [&](ImageId id) { return cache.m_slot_images[id].binding.is_bound; };
+		m_pass.plain = !(m_targets.depth.image_id && sampled(m_targets.depth.image_id)) &&
+		               std::none_of(m_targets.colors, m_targets.colors + m_targets.color_count,
+		                            [&](const RenderColorInfo& color) { return sampled(color.image_id); });
+	}
+	const auto& rendering = m_pass.rendering;
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1231,6 +1357,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
 	buffer.BeginRendering(rendering);
+	m_pass.number = m_pass.plain ? buffer.OpenPass() : 0;
+	m_pass.epoch  = m_context.GetResolveCache().Epoch();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);

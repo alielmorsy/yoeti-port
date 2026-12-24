@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -112,6 +113,15 @@ struct ComputeAccess {
 
 	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& other) const;
 	void                                                  Merge(const ComputeAccess& other);
+	// Keeps the memory: every dispatch and every barrier starts a new list.
+	void Clear() {
+		reads.Clear();
+		writes.Clear();
+		images_read.clear();
+		images_written.clear();
+		address_readers.clear();
+		any_image = gds = false;
+	}
 };
 
 // The dispatches recorded since the last barrier. The guest orders dispatches with waits, flushes
@@ -128,7 +138,10 @@ public:
 		Enter(window);
 		m_current.Merge(access);
 	}
-	void Clear() { m_earlier = m_current = {}; }
+	void Clear() {
+		m_earlier.Clear();
+		m_current.Clear();
+	}
 	[[nodiscard]] uint64_t             Window() const noexcept { return m_window; }
 	[[nodiscard]] const ComputeAccess& Earlier() const noexcept { return m_earlier; }
 	[[nodiscard]] const ComputeAccess& Current() const noexcept { return m_current; }
@@ -138,7 +151,7 @@ private:
 		if (m_window != window) {
 			m_window = window;
 			m_earlier.Merge(m_current);
-			m_current = {};
+			m_current.Clear();
 		}
 	}
 
@@ -157,6 +170,8 @@ public:
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
+	// The number of the pass being recorded, which no other pass has, or 0.
+	[[nodiscard]] uint64_t OpenPass() const noexcept { return m_rendering ? m_pass : 0; }
 
 	// For recording any command: first orders it after the dispatches whose barrier is deferred.
 	[[nodiscard]] vk::CommandBuffer
@@ -173,8 +188,9 @@ public:
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept { return m_buffer; }
 	// Around the dispatch commands. Consecutive dispatches that need no order share one barrier; a
 	// null access conflicts with everything. storage_writes asks for the order after earlier reads
-	// that a writer needs.
-	void BeginCompute(const ComputeAccess* access, bool storage_writes) const;
+	// that a writer needs. joins is JoinsCompute's answer for this dispatch: it holds until a
+	// command ends the pending dispatches.
+	void BeginCompute(const ComputeAccess* access, bool storage_writes, bool joins) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
 	// Whether BeginCompute will put no barrier between the pending dispatches and this one.
@@ -210,6 +226,8 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	mutable uint64_t    m_pass        = 0;
+	static inline uint64_t s_passes   = 0; // GPU thread.
 	// Dispatches recorded since the last barrier.
 	mutable ComputeGroup  m_compute_group;
 	mutable bool          m_compute_pending = false;
@@ -288,6 +306,12 @@ private:
 	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer);
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
+	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
+	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
+	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask);
+	// Whether the last draw's pass goes on, so that AcquireRenderTargets would change nothing and
+	// give m_pass.rendering again; accesses the images as it does if so.
+	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer);
 	void                      ResetBindings();
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
@@ -319,8 +343,32 @@ private:
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
-	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
+	// What the targets of a draw are resolved from. The colors are those in mrt_mask.
+	struct TargetRegisters {
+		bool                                                       known       = false;
+		uint32_t                                                   mrt_mask    = 0;
+		uint32_t                                                   target_mask = 0;
+		std::array<HW::RenderTarget, RENDER_COLOR_ATTACHMENTS_MAX> colors;
+		HW::DepthRenderTarget                                      depth;
+		HW::RenderControl                                          render_control;
+		HW::DepthControl                                           depth_control;
+		HW::StencilControl                                         stencil_control;
+		HW::StencilMask                                            stencil_mask;
+		float                                                      depth_clear_value   = 0.0f;
+		uint8_t                                                    stencil_clear_value = 0;
+	};
+	// The pass of the last draw. No number if a shader samples one of its targets.
+	struct TargetPass {
+		uint64_t    number = 0;
+		uint64_t    epoch  = 0; // ResolveCache::Epoch
+		bool        plain  = false;
+		RenderState rendering;
+	};
+
+	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
 	DrawTargets                           m_targets;
+	TargetRegisters                       m_target_registers;
+	TargetPass                            m_pass;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;

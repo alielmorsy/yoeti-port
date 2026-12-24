@@ -350,6 +350,9 @@ struct ShaderMappedData {
 
 void ShaderInit();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
+// Grows with every mapped shader, also one that replaces another; never 0. What was made of a
+// mapped shader holds while this stays as it was before the shader was looked up.
+uint64_t ShaderMapVersion();
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);

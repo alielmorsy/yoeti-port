@@ -4,23 +4,32 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace Libs::Graphics {
 
 class RenderContext;
 
-// PS5: checks kept FindImage results and keeps each render target's last resolve.
+// PS5: checks kept FindImage results and keeps the last resolve of render targets and textures.
 class ResolveCache {
 public:
 	explicit ResolveCache(RenderContext& context) noexcept: m_context(context) {}
 
-	// The image set, a stencil plane record or the surface metadata changed.
-	void Invalidate() noexcept { m_epoch++; }
-	// The stamp of a FindImage whose first loop matched `found` among `candidates` images.
+	// The images or stencil plane records over the range changed.
+	void Invalidate(GuestRange range) noexcept;
+	// Surface metadata appeared, which color metadata at its address replaces when it is resolved.
+	void InvalidateMetadata() noexcept { m_metadata_epoch = ++m_epoch; }
+	// A pending HTile clear appeared or went away. No lookup depends on it, but a bound target does.
+	void NoteClears() noexcept { m_epoch++; }
+	// Changes with all of the above.
+	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch; }
+	// The stamp of a FindImage whose first loop matched `found` among `candidates` images, block
+	// aliases aside.
 	[[nodiscard]] ResolveStamp Stamp(const ImageInfo& info, size_t candidates, ImageId found) const;
 	// Whether FindImage, given the same inputs, would find `id` again; if so, accesses it as
 	// FindImage does.
@@ -34,6 +43,16 @@ public:
 	[[nodiscard]] bool FindDepth(const HW::DepthRenderTarget& z, TextureCache::ImageDesc& desc,
 	                             ImageId& id);
 	void SetDepth(const HW::DepthRenderTarget& z, const TextureCache::ImageDesc& desc, ImageId id);
+	// What ResolveTexture last found for the same shader image and descriptor, while Reuse holds;
+	// null if unknown.
+	[[nodiscard]] const TextureBinding* FindTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                                const ShaderRecompiler::IR::DescriptorValue& value);
+	void SetTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	                const ShaderRecompiler::IR::DescriptorValue& value, const TextureBinding& binding);
+	// Adds the view that FindTexture gave for a kept texture.
+	void SetTextureView(const ShaderRecompiler::IR::ImageResource&   resource,
+	                    const ShaderRecompiler::IR::DescriptorValue& value, ImageId id,
+	                    vk::ImageView view);
 
 private:
 	struct Color {
@@ -47,10 +66,27 @@ private:
 		ImageId                 image_id;
 	};
 
+	struct Texture {
+		ShaderRecompiler::IR::ImageResource   resource;
+		ShaderRecompiler::IR::DescriptorValue value;
+		TextureBinding                        binding;
+	};
+	static constexpr uint32_t TextureBits = 12;
+
+	[[nodiscard]] static size_t TextureSlot(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                        const ShaderRecompiler::IR::DescriptorValue& value);
+
 	RenderContext&                                  m_context;
-	uint64_t                                        m_epoch = 1;
+	uint64_t                                        m_epoch          = 1;
+	uint64_t                                        m_metadata_epoch = 0;
+	// The epoch of the last change over each page. Pages this many apart share an entry, which only
+	// drops results too early.
+	static constexpr uint32_t PageBits  = 20;
+	static constexpr size_t   PageSlots = size_t {1} << 14u;
+	std::vector<uint64_t>                           m_pages = std::vector<uint64_t>(PageSlots);
 	std::array<Color, RENDER_COLOR_ATTACHMENTS_MAX> m_colors;
 	Depth                                           m_depth;
+	std::vector<Texture>                            m_textures = std::vector<Texture>(size_t {1} << TextureBits);
 };
 
 } // namespace Libs::Graphics

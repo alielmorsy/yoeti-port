@@ -109,7 +109,8 @@ CommandBuffer::ComputeBarrierCause(const ComputeAccess* access, bool storage_wri
 	return m_compute_group.Conflict(*access, m_context.GetBufferCache().DrawWindow());
 }
 
-void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes) const {
+void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes,
+                                 bool joins) const {
 	const auto count = [](std::atomic<uint64_t>& counter) {
 		counter.fetch_add(1, std::memory_order_relaxed);
 	};
@@ -118,7 +119,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 	if (m_compute_group.Window() == m_context.GetBufferCache().DrawWindow()) {
 		count(stats.compute_unordered);
 	}
-	const bool overlapped = JoinsCompute(access, storage_writes);
+	const bool overlapped = m_compute_pending && joins;
 	if (access != nullptr) {
 		for (const auto shader: access->address_readers) {
 			auto& reader = PerfDiag::GetWriteHistory().address_readers[shader];
@@ -126,10 +127,13 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 			reader.overlapped += overlapped ? 1 : 0;
 		}
 	}
-	if (overlapped) {
+	if (overlapped) [[likely]] {
 		count(stats.compute_overlaps);
-		if (m_compute_group.Current().Conflict(*access)) {
-			count(stats.compute_guest_overlaps);
+		// shortcut: one in 16 counts for all, as the number is only printed; count all to tell
+		// single dispatches apart.
+		static uint32_t overlaps = 0; // GPU thread.
+		if (++overlaps % 16u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
+			stats.compute_guest_overlaps.fetch_add(16, std::memory_order_relaxed);
 		}
 		return;
 	}
@@ -220,6 +224,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
 	m_render_state.depth_stencil_attachment.stencil_clear = false;
 	m_rendering                                           = true;
+	m_pass                                                = ++s_passes;
 }
 
 void CommandBuffer::EndRendering() const {
