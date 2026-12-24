@@ -652,7 +652,15 @@ void TestImageHeaps(bool check) {
 	const auto run = [&](auto&& change, uint64_t read) {
 		const auto list   = ahead.Submit(0, stored);
 		const auto counts = Await(ahead);
-		Check(counts.read == read && counts.read + counts.gave_up == count, "stages with a heap were not read");
+		if (counts.read != read || counts.read + counts.gave_up + counts.skipped != count) {
+			std::fprintf(stderr, "heap stages: read %llu of %llu expected, gave up %llu, skipped %llu, passed %llu, no program %llu\n",
+			             static_cast<unsigned long long>(counts.read), static_cast<unsigned long long>(read),
+			             static_cast<unsigned long long>(counts.gave_up), static_cast<unsigned long long>(counts.skipped),
+			             static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.no_program));
+		}
+		// After four misses in a row the shader is skipped.
+		Check(counts.read == read && counts.read + counts.gave_up + counts.skipped == count,
+		      "stages with a heap were not read");
 		change();
 		ahead.Begin(list.get());
 		uint32_t used = 0;

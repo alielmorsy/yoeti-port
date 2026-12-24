@@ -14634,6 +14634,11 @@ public:
           std::fill_n(blocks + mips[level].offset / 8, mips[level].size / 8,
                       static_cast<uint64_t>(red(level)) << 11u);
         }
+        // The levels of the mip tail share the first block; all of them get the red of the first one.
+        if (surface.first_tail_level < levels) {
+          std::fill_n(blocks, mips[surface.first_tail_level].size / 8,
+                      static_cast<uint64_t>(red(surface.first_tail_level)) << 11u);
+        }
         const auto address = (base + offset) >> 8u;
         ShaderRecompiler::IR::DescriptorValue value{};
         value.dword_count = 8;
@@ -14695,7 +14700,8 @@ public:
         Dispatch(test, program, output, nullptr, &sampled, nullptr, nullptr, sampler);
         const auto result = std::bit_cast<float>(ReadBuffer(name, output, 1)[0]);
         Require(name, what, std::abs(result - static_cast<float>(red(expected_level)) / 31.0f) < 0.005f,
-                "the sample read the wrong level");
+                "the sample read the wrong level: " + std::to_string(result * 31.0f) + " of 31, expected " +
+                    std::to_string(red(expected_level)));
         return binding.image_id;
       };
       const auto partial = check("large texture", sampled_only, large, 1, 1);
