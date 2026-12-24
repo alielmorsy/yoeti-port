@@ -174,6 +174,12 @@ uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	return result;
 }
 
+// PPSA26344 forward pixel shaders with over a thousand V_MAD/V_MAC each: letting the driver round
+// once saves an instruction per MAD and moves a color by one unit in the last place.
+static bool FusesMad(uint64_t shader_hash) {
+	return shader_hash == 0x204adac3bdbeb616ull;
+}
+
 uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	// Explicit denormal checks typically drop 3DMiniGolf menu FPS from 28-29 to 21-24
 	// on NVIDIA RTX 5080 Laptop GPU, so leave them disabled for this experiment.
@@ -181,10 +187,15 @@ uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	// b = EmitFlushF32DenormToSignedZero(state, b);
 	// c = EmitFlushF32DenormToSignedZero(state, c);
 	const auto product = EmitFPMul32(state, a, b);
-	state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
+	const bool fused   = FusesMad(state.program.shader_hash);
+	if (!fused) {
+		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
+	}
 	// const auto sum = EmitFPAdd32(state, EmitFlushF32DenormToSignedZero(state, product), c);
 	const auto sum = EmitFPAdd32(state, product, c);
-	state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
+	if (!fused) {
+		state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
+	}
 	// return EmitFlushF32DenormToSignedZero(state, sum);
 	return sum;
 }
