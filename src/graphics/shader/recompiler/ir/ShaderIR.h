@@ -378,11 +378,15 @@ enum class DescriptorBindingKind : uint32_t {
 	FlattenedSrt,
 	ShaderData,
 	SharedMemory,
+	FlattenedSrtUniform, // The words of FlattenedSrt that ReadConst reads.
 	Count,
 };
 
 static_assert(static_cast<uint32_t>(DescriptorBindingKind::Samplers) == 51u);
-static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u);
+static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u);
+
+// Every device binds this many bytes of a uniform buffer.
+inline constexpr uint32_t UniformBufferBytes = 16384u;
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;

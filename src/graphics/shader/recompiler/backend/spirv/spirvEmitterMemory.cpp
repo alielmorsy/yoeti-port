@@ -1899,6 +1899,15 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
+	if (state.flattened_srt_uniform_variable != 0) {
+		const auto word    = inst.Arg(1).Resolve().U32();
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassUniform, TypeU32(state)), pointer,
+		                          state.flattened_srt_uniform_variable, ConstantU32(state, 0),
+		                          ConstantU32(state, word / 4u), ConstantU32(state, word % 4u));
+		return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
+	}
 	if (state.flattened_srt_variable == 0) {
 		ctx.Fail(inst, "requires the flattened SRT descriptor");
 	}

@@ -50,6 +50,7 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	bool                                  gds_ordered = true; // After earlier GDS uses.
 	vk::DescriptorBufferInfo              flattened_srt;
+	vk::DescriptorBufferInfo              flattened_srt_uniform;
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;

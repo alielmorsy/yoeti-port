@@ -51,7 +51,7 @@ public:
   FakeGuestMemory &operator=(const FakeGuestMemory &) = delete;
 
   // A DWORD the GPU wrote: loads of it are left to the GPU where the walker allows it.
-  static inline thread_local uint64_t gpu_written = 0;
+  static inline thread_local uint64_t gpu_written = UINT64_MAX; // Address 0 is a test address.
   static inline thread_local uint32_t traps = 0;  // Loads completed after they faulted.
   static inline thread_local uint32_t served = 0; // Loads completed by Serve.
 

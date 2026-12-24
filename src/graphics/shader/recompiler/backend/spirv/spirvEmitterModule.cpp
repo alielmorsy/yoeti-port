@@ -302,7 +302,17 @@ void DefineDescriptors(EmitterState& state) {
 	    info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer;
 	counts[static_cast<size_t>(Kind::BdaPagetable)] = info.uses_dma;
 	counts[static_cast<size_t>(Kind::FaultBuffer)] = info.uses_dma;
-	counts[static_cast<size_t>(Kind::FlattenedSrt)] = info.uses_flattened_srt;
+	// ReadConst reads fixed words, so the constant cache can serve them. The maps of descriptors the
+	// GPU selects lie behind those words and are indexed at run time: they stay a storage buffer.
+	const bool uniform_srt = info.uses_flattened_srt && !state.program.srt_reads.empty() &&
+	                         state.program.srt_reads.size() * sizeof(uint32_t) <= IR::UniformBufferBytes;
+	const auto uses_mapping = [](const auto& resource) { return resource.indirect_root != UINT32_MAX; };
+	counts[static_cast<size_t>(Kind::FlattenedSrtUniform)] = uniform_srt;
+	counts[static_cast<size_t>(Kind::FlattenedSrt)] =
+	    uniform_srt ? std::ranges::any_of(info.buffers, uses_mapping) ||
+	                      std::ranges::any_of(info.images, uses_mapping) ||
+	                      std::ranges::any_of(info.samplers, uses_mapping)
+	                : info.uses_flattened_srt;
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
@@ -393,6 +403,18 @@ void DefineDescriptors(EmitterState& state) {
 				state.flattened_srt_variable =
 				    Define(StorageBufferType(state, state.storage_buffers[2]), "flattened_srt");
 				break;
+			case IR::DescriptorBindingKind::FlattenedSrtUniform: {
+				const auto words = static_cast<uint32_t>(state.program.srt_reads.size());
+				const auto array = state.builder.DecoratedType(
+				    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 16u}}},
+				    TypeU32Vector(state, 4), ConstantU32(state, (words + 3u) / 4u));
+				const auto block = state.builder.DecoratedType(
+				    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+				                        {spv::OpDecorate, {spv::DecorationBlock}}}, array);
+				state.flattened_srt_uniform_variable =
+				    Define(block, "flattened_srt_uniform", spv::StorageClassUniform);
+				break;
+			}
 			case IR::DescriptorBindingKind::Samplers:
 				state.sampler_type = state.builder.Type(spv::OpTypeSampler);
 				state.sampler_pointer_type = TypePointer(

@@ -23071,7 +23071,8 @@ public:
     vk::BufferCreateInfo buffer_info{};
     buffer_info.sType = vk::StructureType::eBufferCreateInfo;
     buffer_info.size = ret.size;
-    buffer_info.usage = vk::BufferUsageFlagBits::eStorageBuffer;
+    buffer_info.usage =
+        vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer;
     if (device_address) {
       buffer_info.usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
     }
@@ -23544,6 +23545,7 @@ public:
     Buffer user_data_buffer;
     Buffer shared_buffer;
     vk::DescriptorBufferInfo flattened_info{};
+    vk::DescriptorBufferInfo flattened_uniform_info{};
     vk::DescriptorBufferInfo user_data_info{};
     vk::DescriptorBufferInfo shared_info{};
     vk::DescriptorBufferInfo gds_info{};
@@ -23624,19 +23626,27 @@ public:
       write.pBufferInfo = buffer_infos.data();
       writes.push_back(write);
     }
-    if (Count(Kind::FlattenedSrt) != 0) {
+    if (Count(Kind::FlattenedSrt) != 0 || Count(Kind::FlattenedSrtUniform) != 0) {
       flattened_buffer =
           CreateStorageBuffer(test.name, compiled.resources.flattened_srt,
-                              compiled.resources.flattened_srt.size());
-      flattened_info = {flattened_buffer.buffer, 0, flattened_buffer.size};
-      vk::WriteDescriptorSet write{};
-      write.sType = vk::StructureType::eWriteDescriptorSet;
-      write.dstSet = descriptor_set;
-      write.dstBinding = Native(Kind::FlattenedSrt);
-      write.descriptorCount = 1;
-      write.descriptorType = vk::DescriptorType::eStorageBuffer;
-      write.pBufferInfo = &flattened_info;
-      writes.push_back(write);
+                              (compiled.resources.flattened_srt.size() + 3u) / 4u * 4u);
+      flattened_info = {flattened_buffer.buffer, 0,
+                        compiled.resources.flattened_srt.size() * sizeof(u32)};
+      flattened_uniform_info = {flattened_buffer.buffer, 0,
+                                std::min<vk::DeviceSize>(flattened_buffer.size,
+                                                         ShaderRecompiler::IR::UniformBufferBytes)};
+      for (const auto kind : {Kind::FlattenedSrt, Kind::FlattenedSrtUniform}) {
+        if (Count(kind) == 0) continue;
+        vk::WriteDescriptorSet write{};
+        write.sType = vk::StructureType::eWriteDescriptorSet;
+        write.dstSet = descriptor_set;
+        write.dstBinding = Native(kind);
+        write.descriptorCount = 1;
+        write.descriptorType = NativeDescriptorType(kind);
+        write.pBufferInfo =
+            kind == Kind::FlattenedSrt ? &flattened_info : &flattened_uniform_info;
+        writes.push_back(write);
+      }
     }
     if (Count(Kind::ShaderData) != 0) {
       user_data_buffer =
@@ -39740,6 +39750,33 @@ TestCase ScalarMemoryLoadVariants() {
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
 }
 
+// S_LOAD of `words` consecutive words, which the host uploads as one table: uniform up to 16 KiB,
+// a storage buffer beyond. Every word enters the sum with its own weight.
+TestCase ScalarLoadsFromTable(u32 words) {
+  using O = ShaderOpcode;
+  static std::map<u32, std::string> names;
+  const auto &name = names[words] = "ScalarLoadsFromTable" + std::to_string(words);
+  std::vector<u32> code{EncodeSMovB32(0, InlineU32(0)), EncodeSMovB32(21, InlineU32(0))};
+  std::vector<u32> initial;
+  u32 sum = 0;
+  for (u32 word = 0; word < words; word++) {
+    AppendSmemLoadOpcode(&code, 0x00, 20, word * 4u);
+    code.push_back(EncodeSop2(0x26, 21, 21, InlineU32(33)));
+    code.push_back(EncodeSop2(0x00, 21, 21, 20));
+    initial.push_back(word * 0x9e3779b9u + 0x7f4a7c15u);
+    sum = sum * 33u + initial.back();
+  }
+  AppendStoreSgpr(&code, 21, 0);
+  AppendEnd(&code);
+  auto expected = initial;
+  expected[0] = sum;
+  TestCase test{name.c_str(), code, initial, expected,
+                {O::S_MOV_B32, O::S_LOAD_DWORD, O::S_MUL_I32, O::S_ADD_U32, O::V_MOV_B32,
+                 O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+  (words <= 4096u ? test.required_spirv : test.forbidden_spirv) = {"flattened_srt_uniform"};
+  return test;
+}
+
 TestCase ScalarBufferOffsetAlignmentAndCarry() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -54122,6 +54159,9 @@ std::vector<TestCase> MakeCases() {
     cases.push_back(std::move(test));
   }
   AddCase(ScalarMemoryLoadVariants);
+  for (const u32 words : {1u, 3u, 4u, 5u, 65u, 4096u, 4097u}) {
+    cases.push_back(ScalarLoadsFromTable(words));
+  }
   AddCase(ScalarBufferOffsetAlignmentAndCarry);
   AddCase(ScalarLoadSignedImmediateOffsetAddsSoffset);
   AddCase(ScalarLoadAlignsComponentsAndMasksAddress);
@@ -58067,7 +58107,7 @@ void CheckResourcePlanHandoff() {
     const auto &bindings = compiled.program.bindings;
     Require(name, "GPU data requirements",
             compiled.program.info.user_data_registers.empty() && bindings.descriptor_counts[0] == 1 &&
-                (bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::FlattenedSrt)] != 0) ==
+                (bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::FlattenedSrtUniform)] != 0) ==
                     numeric_read,
             "descriptor-only shader retained SRT uploads or live scalar data was removed");
 
@@ -58111,6 +58151,8 @@ void CheckNativeImageDescriptorTypes() {
                   vk::DescriptorType::eStorageBuffer &&
               NativeDescriptorType(DescriptorBindingKind::FlattenedSrt) ==
                   vk::DescriptorType::eStorageBuffer &&
+              NativeDescriptorType(DescriptorBindingKind::FlattenedSrtUniform) ==
+                  vk::DescriptorType::eUniformBuffer &&
               NativeDescriptorType(DescriptorBindingKind::ShaderData) ==
                   vk::DescriptorType::eStorageBuffer,
           "non-image binding has the wrong Vulkan descriptor type");
@@ -62289,6 +62331,14 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     CheckTwoLaneHelperCarry(vulkan);
     for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--uniform-table-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, ScalarMemoryLoadVariants());
+    for (const u32 words : {1u, 3u, 4u, 5u, 65u, 4096u, 4097u}) {
+      RunCase(&vulkan, ScalarLoadsFromTable(words));
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--mesh-walk-only") == 0) {
