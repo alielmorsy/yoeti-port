@@ -964,6 +964,12 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 	return true;
 }
 
+bool BufferCache::HasUnfinishedWrites(uint64_t vaddr, uint64_t size) {
+	m_scheduler.GetMasterSemaphore().Refresh();
+	const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	return PendingWriteTick(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first) != 0;
+}
+
 bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 	std::erase_if(m_polled_readbacks, [&](GuestTransfer* transfer) {
 		if (transfer->busy) {

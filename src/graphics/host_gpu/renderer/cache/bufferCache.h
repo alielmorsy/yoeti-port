@@ -117,6 +117,8 @@ public:
 	// GPU thread, between packets: whether guest memory holds the page's GPU-written bytes. Until
 	// it does, a copy is on its way; ask again later.
 	[[nodiscard]] bool PollReadback(uint64_t vaddr, uint64_t size);
+	// Whether the GPU still has to finish a write to the range's pages.
+	[[nodiscard]] bool HasUnfinishedWrites(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 	void               DumpDiagStats(FILE* out);
 	// Between guest GPU packets: every write noted so far is recorded by the current tick.

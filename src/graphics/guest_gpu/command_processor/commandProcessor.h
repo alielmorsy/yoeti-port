@@ -56,6 +56,11 @@ private:
 	// inputs it found missing.
 	std::chrono::steady_clock::time_point      m_awaiting_since;
 	std::vector<std::pair<uint64_t, uint64_t>> m_missing_inputs;
+	// Diagnostics: when these were found missing, by which shader, and the one that came last.
+	std::chrono::steady_clock::time_point m_missing_since;
+	uint64_t                              m_missing_reader     = 0;
+	size_t                                m_missing_last       = 0;
+	bool                                  m_missing_unfinished = false;
 };
 
 class CommandProcessor {

@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
@@ -1266,15 +1267,38 @@ void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 	auto& missing = execution->m_missing_inputs;
 	do {
 		bool ready = true;
-		for (const auto& [address, size]: missing) {
+		for (size_t i = 0; i < missing.size(); ++i) {
 			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
-			ready &= AwaitReadback(address, size); // Asks for all of them at once.
+			// Asks for all of them at once.
+			if (!AwaitReadback(missing[i].first, missing[i].second)) {
+				ready                     = false;
+				execution->m_missing_last = i;
+			}
 		}
 		if (!ready) {
 			return;
 		}
+		if (!missing.empty()) {
+			const auto [address, size] = missing[execution->m_missing_last];
+			const auto write           = PerfDiag::LatestGpuWrite(address, size);
+			auto&      read            = PerfDiag::GetWriteHistory().suspended_reads[
+			    {IsAsyncComputeQueue(), execution->m_missing_reader, write.writer, write.hash}];
+			read.count++;
+			read.unfinished += execution->m_missing_unfinished ? 1 : 0;
+			read.waited += std::chrono::steady_clock::now() - execution->m_missing_since;
+			read.vaddr = address;
+			read.size  = size;
+		}
 		missing.clear();
 		dispatch(&missing);
+		if (!missing.empty()) {
+			execution->m_missing_since      = std::chrono::steady_clock::now();
+			execution->m_missing_reader     = ShaderRecompiler::IR::LastWalkedShader();
+			execution->m_missing_last       = 0;
+			execution->m_missing_unfinished = std::ranges::any_of(missing, [&](const auto& range) {
+				return m_renderer.GetBufferCache().HasUnfinishedWrites(range.first, range.second);
+			});
+		}
 	} while (!missing.empty());
 }
 

@@ -161,6 +161,14 @@ struct WriteHistory {
 		bool                                starving = false;
 	};
 	std::array<Suspended, 2> suspended;
+	// What suspended dispatches waited for: queue as above, reading shader, writer and its shader.
+	struct SuspendedRead {
+		uint32_t                            count      = 0;
+		uint32_t                            unfinished = 0; // The GPU had not finished the write.
+		std::chrono::steady_clock::duration waited {};
+		uint64_t                            vaddr = 0, size = 0; // Of the latest.
+	};
+	std::map<std::tuple<bool, uint64_t, Writer, uint64_t>, SuspendedRead> suspended_reads;
 };
 
 struct Reader {
@@ -275,16 +283,20 @@ inline void RecordReadbackSite(uint64_t vaddr) {
 	++ReadbackSites()[{vaddr >> 16u, g_current_reason}];
 }
 
-inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed, uint32_t value) {
-	auto&    history = GetWriteHistory();
-	GpuWrite found;
+inline GpuWrite LatestGpuWrite(uint64_t vaddr, uint64_t size) {
+	const auto& history = GetWriteHistory();
 	for (size_t i = 1; i <= std::min(history.next, history.writes.size()); ++i) {
 		const auto& write = history.writes[(history.next - i) % history.writes.size()];
 		if (write.vaddr < vaddr + size && vaddr < write.vaddr + write.size) {
-			found = write;
-			break;
+			return write;
 		}
 	}
+	return {};
+}
+
+inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed, uint32_t value) {
+	auto&      history = GetWriteHistory();
+	const auto found   = LatestGpuWrite(vaddr, size);
 	const std::tuple key {g_current_reason, found.writer, found.hash, g_reader.shader, g_reader.uses};
 	static std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, std::array<uint64_t, 4>> recent;
 	auto& last = recent.try_emplace(key, std::array {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}).first->second;
@@ -528,6 +540,23 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             std::exchange(queue.starved, 0), idle);
 	}
 	std::fprintf(out, "\n");
+	std::vector<std::pair<std::chrono::steady_clock::duration, decltype(history.suspended_reads)::const_iterator>> waits;
+	for (auto it = history.suspended_reads.cbegin(); it != history.suspended_reads.cend(); ++it) {
+		waits.emplace_back(it->second.waited, it);
+	}
+	std::ranges::sort(waits, std::greater {}, &decltype(waits)::value_type::first);
+	waits.resize(std::min<size_t>(waits.size(), 12));
+	for (const auto& [waited, it]: waits) {
+		const auto& [async, reader, writer, hash] = it->first;
+		const auto& read                          = it->second;
+		std::fprintf(out,
+		             "    %s 0x%016llx <- %s 0x%016llx: x%u %.1f ms/s, unfinished x%u, last 0x%llx+%llu\n",
+		             async ? "async compute" : "graphics", static_cast<unsigned long long>(reader),
+		             writer_names[static_cast<size_t>(writer)], static_cast<unsigned long long>(hash), read.count,
+		             std::chrono::duration<double, std::milli>(waited).count() / seconds, read.unfinished,
+		             static_cast<unsigned long long>(read.vaddr), static_cast<unsigned long long>(read.size));
+	}
+	history.suspended_reads.clear();
 	std::fprintf(out, "  COMMAND_PROCESSOR_READS of GPU data:");
 	for (const auto& [opcode, read]: history.cp_reads) {
 		std::fprintf(out, " op 0x%02x x%u last 0x%llx", opcode, read.first,
