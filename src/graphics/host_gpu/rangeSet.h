@@ -7,34 +7,30 @@
 #include "common/assert.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
+#include <cstring>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
 
-// Disjoint, non-adjacent intervals of addresses. Sorted blocks of at most BlockMax intervals, with
-// each block's first address in m_heads: a lookup searches two short arrays, and a change moves
-// the tail of one block, where one map node per interval costs a cache miss per step of a lookup
-// and an allocation per insertion (the GPU-modified ranges of a game hold tens of thousands).
 class RangeSet final {
 public:
-	// Both return whether the set changed.
-	bool Add(uint64_t address, uint64_t size) {
+	void Add(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
 		// Intervals that overlap or touch [address, end) merge with it.
 		auto first = LowerBound(address);
 		if (first != Pos {} && At(Prev(first)).end >= address) {
 			first = Prev(first);
 			if (At(first).begin <= address && At(first).end >= end) {
-				return false;
+				return;
 			}
 		} else if (first != EndPos() && At(first).begin == address && At(first).end >= end) {
-			return false;
+			return;
 		}
-		++m_version;
 		uint64_t begin = address;
 		uint64_t last  = end;
 		auto     it    = first;
@@ -44,10 +40,9 @@ public:
 		}
 		const Interval merged {begin, last};
 		Replace(first, it, &merged, 1);
-		return true;
 	}
 
-	bool Subtract(uint64_t address, uint64_t size) {
+	void Subtract(uint64_t address, uint64_t size) {
 		const auto end   = End(address, size);
 		auto       first = LowerBound(address);
 		if (first != Pos {} && At(Prev(first)).end > address) {
@@ -58,9 +53,8 @@ public:
 			last = Next(last);
 		}
 		if (first == last) {
-			return false;
+			return;
 		}
-		++m_version;
 		// What remains of the first and the last interval replaces them all.
 		Interval parts[2];
 		size_t   count = 0;
@@ -71,23 +65,12 @@ public:
 			parts[count++] = {end, tail};
 		}
 		Replace(first, last, parts, count);
-		return true;
 	}
-
-	void Clear() {
-		++m_version;
-		m_blocks.clear();
-		m_heads.clear();
-		m_count = 0;
-	}
-
-	// Advances whenever the set may have changed.
-	[[nodiscard]] uint64_t Version() const noexcept { return m_version; }
 
 	template <typename Func>
 	void ForEach(Func&& func) const {
-		for (const auto& block: m_blocks) {
-			for (const auto& range: block) {
+		for (size_t block = 0; block < BlockCount(); ++block) {
+			for (const auto& range: Block(block)) {
 				func(range.begin, range.end);
 			}
 		}
@@ -100,27 +83,6 @@ public:
 			return true;
 		}
 		return it != EndPos() && At(it).begin < end;
-	}
-
-	// As Intersects(); when the range intersects nothing, [gap_begin, gap_end) is the gap between
-	// the ranges around it, which the range lies in.
-	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size, uint64_t& gap_begin,
-	                              uint64_t& gap_end) const {
-		const auto end = End(address, size);
-		const auto it  = LowerBound(address);
-		gap_begin      = 0;
-		if (it != Pos {}) {
-			const auto previous = At(Prev(it)).end;
-			if (previous > address) {
-				return true;
-			}
-			gap_begin = previous;
-		}
-		if (it != EndPos() && At(it).begin < end) {
-			return true;
-		}
-		gap_end = it != EndPos() ? At(it).begin : UINT64_MAX;
-		return false;
 	}
 
 	[[nodiscard]] bool Contains(uint64_t address, uint64_t size) const {
@@ -149,15 +111,24 @@ public:
 		}
 	}
 
-	[[nodiscard]] bool Empty() const { return m_count == 0; }
+	[[nodiscard]] bool Empty() const { return BlockCount() == 0; }
 
 private:
 	struct Interval {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 	};
-	using Intervals                 = std::vector<Interval>;
+	using Intervals                  = std::vector<Interval>;
 	static constexpr size_t BlockMax = 128;
+	static constexpr size_t SmallMax = 8;
+
+	[[nodiscard]] size_t BlockCount() const {
+		return m_blocks.empty() ? static_cast<size_t>(m_small_count != 0) : m_blocks.size();
+	}
+	[[nodiscard]] std::span<const Interval> Block(size_t block) const {
+		return m_blocks.empty() ? std::span<const Interval>(m_small.data(), m_small_count)
+		                        : std::span<const Interval>(m_blocks[block]);
+	}
 
 	// An interval's place: its block and its index there ({block count, 0}: the end; {0, 0}: the
 	// first interval, and the end of an empty set).
@@ -166,39 +137,45 @@ private:
 		size_t index = 0;
 		bool   operator==(const Pos& other) const = default;
 	};
-	[[nodiscard]] Pos             EndPos() const { return {m_blocks.size(), 0}; }
-	[[nodiscard]] const Interval& At(Pos pos) const { return m_blocks[pos.block][pos.index]; }
+	[[nodiscard]] Pos             EndPos() const { return {BlockCount(), 0}; }
+	[[nodiscard]] const Interval& At(Pos pos) const { return Block(pos.block)[pos.index]; }
 	[[nodiscard]] Pos             Next(Pos pos) const {
-        return ++pos.index < m_blocks[pos.block].size() ? pos : Pos {pos.block + 1, 0};
+        return ++pos.index < Block(pos.block).size() ? pos : Pos {pos.block + 1, 0};
 	}
 	[[nodiscard]] Pos Prev(Pos pos) const {
 		return pos.index != 0 ? Pos {pos.block, pos.index - 1}
-		                      : Pos {pos.block - 1, m_blocks[pos.block - 1].size() - 1};
+		                      : Pos {pos.block - 1, Block(pos.block - 1).size() - 1};
 	}
 	// The first interval beginning at or after the address (LowerBound), after it (UpperBound):
 	// in the last block whose first one begins before (at or before) it, else the next block's
 	// first.
 	[[nodiscard]] Pos LowerBound(uint64_t address) const {
-		const auto block = static_cast<size_t>(
-		    std::lower_bound(m_heads.begin(), m_heads.end(), address) - m_heads.begin());
+		const auto block =
+		    m_blocks.empty()
+		        ? BlockCount()
+		        : static_cast<size_t>(std::lower_bound(m_heads.begin(), m_heads.end(), address) -
+		                              m_heads.begin());
 		if (block == 0) {
 			return {};
 		}
-		const auto& ranges = m_blocks[block - 1];
-		const auto  index  = static_cast<size_t>(
+		const auto ranges = Block(block - 1);
+		const auto index  = static_cast<size_t>(
             std::lower_bound(ranges.begin(), ranges.end(), address,
                              [](const Interval& range, uint64_t value) { return range.begin < value; }) -
             ranges.begin());
 		return index < ranges.size() ? Pos {block - 1, index} : Pos {block, 0};
 	}
 	[[nodiscard]] Pos UpperBound(uint64_t address) const {
-		const auto block = static_cast<size_t>(
-		    std::upper_bound(m_heads.begin(), m_heads.end(), address) - m_heads.begin());
+		const auto block =
+		    m_blocks.empty()
+		        ? BlockCount()
+		        : static_cast<size_t>(std::upper_bound(m_heads.begin(), m_heads.end(), address) -
+		                              m_heads.begin());
 		if (block == 0) {
 			return {};
 		}
-		const auto& ranges = m_blocks[block - 1];
-		const auto  index  = static_cast<size_t>(
+		const auto ranges = Block(block - 1);
+		const auto index  = static_cast<size_t>(
             std::upper_bound(ranges.begin(), ranges.end(), address,
                              [](uint64_t value, const Interval& range) { return value < range.begin; }) -
             ranges.begin());
@@ -208,14 +185,24 @@ private:
 	// The intervals [first, last) replaced with `count` intervals that keep the order.
 	void Replace(Pos first, Pos last, const Interval* items, size_t count) {
 		if (m_blocks.empty()) {
-			if (count == 0) {
+			auto*      data = m_small.data();
+			const auto from = first.block == 0 ? first.index : m_small_count;
+			const auto to   = last.block == 0 ? last.index : m_small_count;
+			const auto size = m_small_count - (to - from) + count;
+			if (size <= SmallMax) {
+				std::memmove(data + from + count, data + to,
+				             (m_small_count - to) * sizeof(Interval));
+				std::copy_n(items, count, data + from);
+				m_small_count = size;
 				return;
 			}
-			m_blocks.emplace_back(items, items + count);
-			m_heads.push_back(items[0].begin);
-			m_count = count;
-			Fix(0);
-			return;
+			auto& block = m_blocks.emplace_back();
+			block.reserve(BlockMax + 1);
+			block.assign(data, data + m_small_count);
+			m_heads.push_back(data[0].begin);
+			m_small_count = 0;
+			first         = {0, from};
+			last          = {0, to};
 		}
 		// (The end is the last block's end; a block's start, the previous block's end when it
 		// closes a removal.)
@@ -231,7 +218,6 @@ private:
 		}
 		if (first.block == last.block) {
 			auto& block = m_blocks[first.block];
-			m_count     = m_count - (last.index - first.index) + count;
 			if (count == last.index - first.index) {
 				std::copy(items, items + count, block.begin() + static_cast<ptrdiff_t>(first.index));
 			} else {
@@ -244,13 +230,8 @@ private:
 		}
 		// The first block's tail, the blocks between and the last block's head go; the items end
 		// the first block.
-		auto&  head_block = m_blocks[first.block];
-		auto&  tail_block = m_blocks[last.block];
-		size_t removed    = (head_block.size() - first.index) + last.index;
-		for (auto b = first.block + 1; b < last.block; ++b) {
-			removed += m_blocks[b].size();
-		}
-		m_count = m_count - removed + count;
+		auto& head_block = m_blocks[first.block];
+		auto& tail_block = m_blocks[last.block];
 		tail_block.erase(tail_block.begin(), tail_block.begin() + static_cast<ptrdiff_t>(last.index));
 		head_block.erase(head_block.begin() + static_cast<ptrdiff_t>(first.index), head_block.end());
 		head_block.insert(head_block.end(), items, items + count);
@@ -303,10 +284,15 @@ private:
 		return address + size;
 	}
 
-	std::vector<Intervals> m_blocks;
-	std::vector<uint64_t>  m_heads;
-	size_t                 m_count   = 0;
-	uint64_t               m_version = 0;
+	// Disjoint, non-adjacent intervals in ascending order. Up to SmallMax of them lie in m_small
+	// and need no allocation: most sets hold what one dispatch or packet accesses. A set that
+	// outgrows it lies in blocks of at most BlockMax intervals until it is empty again, with each
+	// block's first address in m_heads: a lookup searches two short arrays, and a change moves the
+	// tail of one block.
+	std::array<Interval, SmallMax> m_small;
+	size_t                         m_small_count = 0; // 0 if there are blocks.
+	std::vector<Intervals>         m_blocks;
+	std::vector<uint64_t>          m_heads;
 };
 
 } // namespace Libs::Graphics
