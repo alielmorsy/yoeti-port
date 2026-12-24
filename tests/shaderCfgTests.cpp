@@ -1977,6 +1977,26 @@ void TestNggVertexEntryState() {
   }
 }
 
+void TestPixelLaneLds() {
+  using namespace ShaderRecompiler;
+  // DS_WRITE_ADDTID_B32 needs no lane in a pixel's own LDS, unless a FLAT load may read it too.
+  const auto options = MakeCompileOptions(ShaderType::Pixel);
+  const auto uses_lane = [&](std::vector<uint32_t> code) {
+    code.insert(code.begin(), {EncodeVop1(0x01, 0, 128), EncodeVop1(0x01, 1, 128),
+                               0xdac00000u, 0u}); // ds_write_addtid_b32 v0
+    code.push_back(EncodeSopp(0x01));
+    const auto translated = TranslateProgram(code, options);
+    return std::ranges::any_of(translated.program.blocks, [](const auto *block) {
+      return std::ranges::any_of(*block, [](const auto &inst) {
+        return inst.GetOpcode() == IR::ValueOpcode::LaneId;
+      });
+    });
+  };
+  Check(!uses_lane({}) && !uses_lane({0xdc308000u, 0x02000000u}),
+        "a pixel's private LDS kept its lane index");
+  Check(uses_lane({0xdc300000u, 0x027d0000u}), "add-tid LDS and FLAT disagree about the address");
+}
+
 void TestNativeDataCacheInvalidation() {
   using namespace ShaderRecompiler;
   // Captured f5edf70dbb1f6057:0x194 and 0x1a4, each followed by S_WAITCNT. The S_DCACHE_INV
@@ -13840,6 +13860,7 @@ int main() {
   TestImageAddressOperands();
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
+  TestPixelLaneLds();
   TestNativeStoreCompletion();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();

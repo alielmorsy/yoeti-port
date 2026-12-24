@@ -2188,6 +2188,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_perspective_centroid_vgpr = test.pixel_perspective_centroid_vgpr;
   pixel_info.custom_interpolation_mask = test.pixel_custom_interpolation_mask;
   pixel_info.object_primitive_id = !test.object_ids.empty();
+  pixel_info.lds_size_dwords = 256; // EXTRA_LDS_SIZE 2; more than add-tid test offsets need.
   for (u32 i = 0; i < std::size(pixel_info.interpolator_settings); i++) {
     pixel_info.interpolator_settings[i] = i;
   }
@@ -51995,15 +51996,20 @@ GraphicsCase GraphicsDsAddtidScratchExport() {
   AppendVMovLiteral(&code, 0, 0x3f000000u);
   code.push_back(EncodeDs0(0xb0, 0));
   code.push_back(EncodeDs1(0, 0, 0));
+  AppendVMovLiteral(&code, 0, 0x3e800000u);
+  code.push_back(EncodeDs0(0xb0, 256));
+  code.push_back(EncodeDs1(0, 0, 0));
   code.push_back(EncodeDs0(0xb1, 0));
   code.push_back(EncodeDs1(4, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 256));
+  code.push_back(EncodeDs1(5, 0, 0));
   code.push_back(EncodeExp0(0x00, 0xf));
-  code.push_back(EncodeExp1(4, 4, 4, 4));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
   AppendEnd(&code);
 
   return {"GraphicsDsAddtidScratchExport",
           code,
-          {0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u},
+          {0x3f000000u, 0x3e800000u, 0x3f000000u, 0x3e800000u},
           {O::S_MOV_B32, O::V_MOV_B32, O::DS_WRITE_ADDTID_B32,
            O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
 }
@@ -61376,6 +61382,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--pixel-lds-only") == 0) {
+    VulkanHarness vulkan;
+    RunGraphicsCase(&vulkan, GraphicsDsAddtidScratchExport());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {

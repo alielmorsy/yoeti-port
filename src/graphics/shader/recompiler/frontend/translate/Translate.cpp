@@ -1037,6 +1037,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
 	uint32_t vector_limit = 1u;
+	bool     lane_lds     = options.stage == ShaderType::Pixel; // Only add-tid instructions use LDS.
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1048,6 +1049,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				continue;
 			}
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			// A FLAT access without a segment may reach LDS too.
+			lane_lds &= (instruction.opcode < Decoder::Opcode::DS_ADD_U32 ||
+			             instruction.opcode > Decoder::Opcode::DS_WRITE_B128) &&
+			            (instruction.family != Decoder::Family::FLAT || instruction.memory_segment != 0u);
 			if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
 				auto& first = lane_spills[instruction.dst.reg].first;
 				first       = std::min(first, instruction.pc);
@@ -1446,7 +1451,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, float_mode,
 		                      options.stage == ShaderType::Pixel ? options.input_info.pixel : nullptr,
-		                      options.native_f16);
+		                      options.native_f16, lane_lds);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
