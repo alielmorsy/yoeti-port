@@ -43,6 +43,14 @@ constexpr uint64_t RetiredImageFrames     = 4;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
+bool DepthColorBufferCopyEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DEPTH_COLOR_BUFFER_COPY");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
 	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
@@ -694,15 +702,26 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	const bool source_depth = source.info.IsDepth();
 	const bool dest_depth   = destination.info.IsDepth();
+	// Copying a D32 aspect to or from color directly took 0.61-0.77 ms at 2560x1440 on an RTX 3070
+	// Ti. Through a buffer it is two plain copies, but per layer, so arrays keep the direct copy.
+	// Other depth formats were not measured.
+	const auto depth_format = source_depth ? source.backing.format : destination.backing.format;
+	const bool through_buffer = DepthColorBufferCopyEnabled() && source.backing.samples == 1 &&
+	                            source.backing.layers == 1 && destination.backing.layers == 1 &&
+	                            (depth_format == vk::Format::eD32Sfloat ||
+	                             depth_format == vk::Format::eD32SfloatS8Uint);
+	const bool cross_aspect_direct =
+	    m_graphics.maintenance8_enabled && source_depth != dest_depth &&
+	    source.backing.image_type == destination.backing.image_type &&
+	    !through_buffer &&
+	    CanCopyAspectToColor(depth_format,
+	                         source_depth ? destination.backing.format : source.backing.format);
 	const bool direct_copy =
 	    source.info.GetColorTransform() == destination.info.GetColorTransform() &&
 	    (source.backing.format == destination.backing.format ||
 	     (!source_depth && !dest_depth &&
 	      vk::blockSize(source.backing.format) == vk::blockSize(destination.backing.format)) ||
-	     (m_graphics.maintenance8_enabled && source_depth != dest_depth &&
-	      source.backing.image_type == destination.backing.image_type &&
-	      CanCopyAspectToColor(source_depth ? source.backing.format : destination.backing.format,
-	                           source_depth ? destination.backing.format : source.backing.format)));
+	     cross_aspect_direct);
 	if (direct_copy) {
 		destination.CopyImage(source);
 	} else if (!CopyD16(destination, source)) {
