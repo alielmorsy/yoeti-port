@@ -97,11 +97,21 @@ public:
 	// Marks the HTile slices that lie wholly inside the range as cleared, or as no longer cleared if
 	// the fill expands them; returns whether any is cleared now.
 	bool ClearMeta(uint64_t address, uint64_t size, HtileFill fill = HtileFill::Clear);
-	// The known HTile bytes of the surface whose HTile starts at the address, or 0.
-	[[nodiscard]] uint64_t MetaSize(uint64_t address);
+	// Notes a fill, done in guest memory or on the GPU, and does the same, also to the slices of a
+	// surface that takes this HTile over within the next frame. Returns whether a slice of a known
+	// surface is cleared now.
+	bool NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory,
+	                  bool keeps_stencil = false);
+	// Takes the pending HTile clears of a depth bind. True if every bound layer has one, so that the
+	// attachment can load them as its clear; if only some have, this clears those layers.
+	[[nodiscard]] bool TakeMetaClears(ImageId id, const ImageDesc& desc);
+	// Whether the range is whole known HTile slices, the first of them at the start of a surface.
+	[[nodiscard]] bool IsWholeMeta(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// Images created before their memory was mapped hold zeros there and watch no page of it.
+	void MapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.
@@ -117,12 +127,26 @@ private:
 	struct MetaDataInfo {
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
 		std::bitset<8192> clear_mask;
+		// Those of them a fill cleared. The others only mean that the surface is new.
+		std::bitset<8192> by_fill;
 		// The depth image that last acquired this HTile range.
 		ImageId  owner;
 		uint64_t slice_size = 0;
 		uint64_t size       = 0; // Of the most slices a bind has shown.
 		uint64_t filled     = 0; // Bytes from the start that a fill cleared since the last bind.
 		bool     stencil_compressed = false;
+	};
+
+	// A fill with an HTile clear value. The approach (keep the fills of two frames, drop them on
+	// later writes, compare memory at the bind) is that of AnyKyty by Jan Slegl, GPL-2.0:
+	// github.com/simnJS/AnyPS5 50ac8d3387, 2196bfbf48, f9d4407204, 845fe773ab, and 409f6edf80 by Simon.
+	// shortcut: a store by the CPU between a fill on the GPU and the bind goes unnoticed; if a game
+	// does that, port the write protection of 2affc91af3 and f41e7d80e3 too.
+	struct MetaFill {
+		uint64_t size      = 0;
+		uint64_t tick      = 0;
+		uint32_t value     = 0;
+		bool     in_memory = false;
 	};
 
 	struct OverlapResult {
@@ -262,6 +286,10 @@ private:
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
 	void                        RefreshImage(ImageId id);
+	void                        ClearMetaLayer(ImageId id, uint32_t layer);
+	void                        ApplyMetaClears(ImageId id, uint32_t first, uint32_t count);
+	void                        ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta);
+	void                        DropMetaFills(uint64_t address, uint64_t size);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
@@ -327,6 +355,7 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	std::vector<WriteBack>                            m_image_downloads; // Not yet published.
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::map<uint64_t, MetaFill>                      m_meta_fills;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

@@ -202,9 +202,20 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
-	std::lock_guard lock(m_mapped_ranges_mutex);
-	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.QueueBdaSync(vaddr, size);
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Add(vaddr, size);
+		m_buffer_cache.QueueBdaSync(vaddr, size);
+	}
+	// The idea is that of 9094e7ec7a by TheBlenDed (AnyPS5).
+	if (m_texture_cache.IsRegionRegistered(vaddr, size)) {
+		const auto map = [this, vaddr, size] { m_texture_cache.MapMemory(vaddr, size); };
+		if (m_gpu == nullptr || m_gpu->IsStopping()) {
+			map();
+		} else {
+			m_gpu->SendCommandSync(map);
+		}
+	}
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {

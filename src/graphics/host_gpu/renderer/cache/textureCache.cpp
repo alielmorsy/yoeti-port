@@ -874,14 +874,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		stencil_superseded |= owns_meta && cached.info.metadata.stencil_compressed &&
 		                      metadata->second.clear_mask.test(layer);
 	}
-	if (owns_meta && metadata->second.clear_mask.test(0) && !info.IsDepth() &&
-	    cached.info.resources == ImageSubresources {} &&
-	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
-		vk::ClearValue clear {};
-		clear.depthStencil.depth =
-		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
-		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
-		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+	if (owns_meta && !grow_depth && cached.info.resources == ImageSubresources {}) {
+		ApplyMetaClears(cached_id, 0, 1);
 	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
@@ -1770,6 +1764,9 @@ void TextureCache::UpdateImage(ImageId id) {
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
 	RefreshImage(id);
+	if (!image.binding.is_target) {
+		ApplyMetaClears(id, 0, image.backing.layers);
+	}
 }
 
 ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
@@ -1819,6 +1816,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
 	const bool stale_alias = image.block_alias && (image.IsBufferModified() || image.IsCpuDirty());
 	RefreshImage(id);
+	if (!image.binding.is_target) { // This draw's own depth bind loads the clear.
+		ApplyMetaClears(id, desc.view_info.base_layer, desc.view_info.layer_count);
+	}
 	if (stale_alias) {
 		// A write by this same draw comes after the upload.
 		ForEachBlockAlias(image.info, [&](const Image& other) {
@@ -1894,6 +1894,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		}
 		const auto& range           = desc.info.metadata.range;
 		const auto  slice_size      = range.size / std::max(desc.info.resources.layers, 1u);
+		const bool  new_owner       = !inserted && metadata->second.owner != id;
 		metadata->second.owner      = id;
 		if (!inserted && metadata->second.slice_size != slice_size && slice_size != 0) {
 			// Another surface takes the HTile over. A fill made for it counted the old one's slices.
@@ -1903,11 +1904,22 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			for (uint64_t slice = 0; slice < slices; ++slice) {
 				mask.set(slice);
 			}
+			metadata->second.by_fill = mask;
 		}
 		metadata->second.slice_size = slice_size;
 		metadata->second.filled     = 0;
-		metadata->second.size       = std::max(metadata->second.size, range.size);
+		metadata->second.size       = std::max(new_owner ? 0 : metadata->second.size, range.size);
 		metadata->second.stencil_compressed = desc.info.metadata.stencil_compressed;
+		if (new_owner) {
+			// What the last owner left pending says nothing about this surface.
+			metadata->second.clear_mask.reset();
+			metadata->second.by_fill.reset();
+		}
+		if (inserted || new_owner) {
+			ApplyMetaFills(desc.info.metadata, metadata->second);
+		}
+		// The bind uses them up: a later owner must not clear what is drawn now.
+		DropMetaFills(range.address, range.size);
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -1941,6 +1953,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	DropMetaFills(image.info.data.address, image.info.data.size);
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
@@ -2359,6 +2372,7 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it.
 		if (image.info.data.address != address && (!image.block_alias || image.IsGpuModified())) {
@@ -2438,6 +2452,7 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	DropMetaFills(address, size);
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
@@ -2484,11 +2499,9 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 	std::scoped_lock lock {m_lock};
 	const auto       end     = address + size;
 	bool             cleared = false;
-	auto             entry   = m_surface_metas.upper_bound(address);
-	if (entry != m_surface_metas.begin()) {
-		--entry;
-	}
-	for (; entry != m_surface_metas.end() && entry->first < end; ++entry) {
+	// From the first: a surface with many layers may begin before one that lies inside its HTile.
+	for (auto entry = m_surface_metas.begin(); entry != m_surface_metas.end() && entry->first < end;
+	     ++entry) {
 		auto& [base, meta] = *entry;
 		// shortcut: a pending clear takes compressed stencil along, so one that must keep it is left
 		// out, as before; clear the depth alone at the bind if a game needs that.
@@ -2504,16 +2517,158 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 		const auto last   = std::min<uint64_t>((end - base) / meta.slice_size, meta.clear_mask.size());
 		for (auto slice = first; slice < last; ++slice) {
 			meta.clear_mask.set(slice, fill != HtileFill::Expand);
+			meta.by_fill.set(slice, fill != HtileFill::Expand);
 			cleared = fill != HtileFill::Expand;
+		}
+		if (const auto* owner = m_slot_images.try_get(meta.owner)) {
+			// A resident heap samples the image without a lookup that would apply the clear.
+			owner->HeapChanged();
 		}
 	}
 	return cleared;
 }
 
-uint64_t TextureCache::MetaSize(uint64_t address) {
+bool TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory,
+                                bool keeps_stencil) {
+	const bool clear   = IsHtileClear(value) && size != 0 && size <= UINT64_MAX - address;
+	const bool cleared = ClearMeta(address, size,
+	                               !IsHtileClear(value) ? HtileFill::Expand
+	                               : keeps_stencil      ? HtileFill::ClearDepth
+	                                                    : HtileFill::Clear);
+	std::scoped_lock lock {m_lock};
+	DropMetaFills(address, size);
+	if (clear) {
+		m_meta_fills[address] = {size, m_gc_tick, value, in_memory};
+	}
+	return cleared;
+}
+
+void TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
+	if (m_meta_fills.empty()) {
+		return;
+	}
+	const auto end   = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	auto       entry = m_meta_fills.lower_bound(address);
+	if (entry != m_meta_fills.begin()) {
+		--entry; // Fills do not overlap, so only this one can begin before the range and reach it.
+	}
+	while (entry != m_meta_fills.end() && entry->first < end) {
+		const auto [begin, fill] = *entry;
+		const auto fill_end      = begin + fill.size;
+		if (fill_end <= address) {
+			++entry;
+			continue;
+		}
+		// One fill can clear the HTile of several surfaces: what lies outside the range stays.
+		entry = m_meta_fills.erase(entry);
+		if (begin < address) {
+			m_meta_fills[begin] = {address - begin, fill.tick, fill.value, fill.in_memory};
+		}
+		if (fill_end > end) {
+			m_meta_fills[end] = {fill_end - end, fill.tick, fill.value, fill.in_memory};
+			break;
+		}
+	}
+}
+
+static bool HoldsFill(uint64_t address, uint64_t size, uint32_t value) {
+	std::vector<uint32_t> words(size / sizeof(uint32_t));
+	return LibKernel::Memory::TryReadBacking(address, words.data(), words.size() * sizeof(uint32_t)) &&
+	       std::ranges::all_of(words, [value](uint32_t word) { return word == value; });
+}
+
+void TextureCache::ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta) {
+	if (meta.slice_size == 0) {
+		return;
+	}
+	for (const auto& [address, fill]: m_meta_fills) {
+		const auto end = address + fill.size;
+		// SMem, bits 9:8, tells cleared stencil the same way.
+		if (m_gc_tick - fill.tick > 1 || end <= metadata.range.address ||
+		    address >= metadata.range.End() ||
+		    (metadata.stencil_compressed && (fill.value & 0x300u) != 0)) {
+			continue;
+		}
+		for (uint64_t layer = 0; layer < metadata.range.size / meta.slice_size; ++layer) {
+			const auto slice = metadata.range.address + layer * meta.slice_size;
+			if (layer < meta.clear_mask.size() && slice >= address && slice + meta.slice_size <= end &&
+			    (!fill.in_memory || HoldsFill(slice, meta.slice_size, fill.value))) {
+				meta.clear_mask.set(layer);
+				meta.by_fill.set(layer);
+			}
+		}
+	}
+}
+
+bool TextureCache::TakeMetaClears(ImageId id, const ImageDesc& desc) {
+	std::scoped_lock lock {m_lock};
+	const auto&      metadata = desc.info.metadata;
+	const auto       found    = m_surface_metas.find(metadata.range.address);
+	if (metadata.kind != ImageMetadataKind::Htile || found == m_surface_metas.end()) {
+		return false;
+	}
+	auto&          pending = found->second.clear_mask;
+	const uint64_t first   = desc.view_info.base_layer;
+	const uint64_t last    = std::min<uint64_t>(first + desc.view_info.layer_count, pending.size());
+	uint64_t       count   = 0;
+	for (auto layer = first; layer < last; ++layer) {
+		count += pending.test(layer) ? 1 : 0;
+	}
+	const bool all = count != 0 && count == desc.view_info.layer_count;
+	for (auto layer = first; count != 0 && layer < last; ++layer) {
+		if (!all && pending.test(layer)) {
+			ClearMetaLayer(id, static_cast<uint32_t>(layer));
+		}
+		pending.reset(layer);
+		found->second.by_fill.reset(layer);
+	}
+	return all;
+}
+
+// Applies pending clears before a read that is not a depth bind, such as after a pass whose draws
+// were all dropped.
+void TextureCache::ApplyMetaClears(ImageId id, uint32_t first, uint32_t count) {
+	const auto& image = m_slot_images[id];
+	if (image.info.metadata.kind != ImageMetadataKind::Htile) {
+		return;
+	}
+	const auto found = m_surface_metas.find(image.info.metadata.range.address);
+	if (found == m_surface_metas.end() || found->second.owner != id || found->second.by_fill.none()) {
+		return;
+	}
+	const auto last = std::min({uint64_t {first} + count, uint64_t {image.backing.layers},
+	                            uint64_t {found->second.by_fill.size()}});
+	for (uint64_t layer = first; layer < last; ++layer) {
+		if (found->second.by_fill.test(layer)) {
+			ClearMetaLayer(id, static_cast<uint32_t>(layer));
+			found->second.by_fill.reset(layer);
+			found->second.clear_mask.reset(layer);
+		}
+	}
+}
+
+// Clears one layer of a depth image as an HTile clear does.
+void TextureCache::ClearMetaLayer(ImageId id, uint32_t layer) {
+	const auto& image   = m_slot_images[id];
+	auto        aspects = ImageAspectMask(image.backing.format);
+	if (!image.info.metadata.stencil_compressed) {
+		aspects &= vk::ImageAspectFlagBits::eDepth;
+	}
+	if (!aspects) {
+		return;
+	}
+	vk::ClearValue clear {};
+	clear.depthStencil.depth =
+	    std::bit_cast<float>(static_cast<uint32_t>(image.info.metadata.clear_word));
+	clear.depthStencil.stencil = static_cast<uint32_t>(image.info.metadata.clear_word >> 32u);
+	ClearImage(m_scheduler.Current(), id, image.backing.format, {aspects, 0, 1, layer, 1}, clear);
+}
+
+bool TextureCache::IsWholeMeta(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
-	return found != m_surface_metas.end() ? found->second.size : 0;
+	return found != m_surface_metas.end() && found->second.slice_size != 0 &&
+	       size <= found->second.size && size % found->second.slice_size == 0;
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
@@ -2538,6 +2693,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	DropMetaFills(address, size);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
@@ -2548,6 +2704,20 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 			continue;
 		}
 		FreeImage(id);
+	}
+}
+
+void TextureCache::MapMemory(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	Common::SmallVector<ImageId, 8> images;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+		if (image.Overlaps(address, size) && !image.IsGpuModified() && !image.depth_id) {
+			images.push_back(id);
+		}
+	});
+	for (const auto id: images) {
+		m_slot_images[id].MarkCpuDirty();
+		UntrackImage(id);
 	}
 }
 
@@ -2687,6 +2857,7 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	std::erase_if(m_meta_fills, [this](const auto& fill) { return m_gc_tick - fill.second.tick > 1; });
 	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {

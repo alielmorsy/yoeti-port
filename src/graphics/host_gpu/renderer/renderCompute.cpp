@@ -95,8 +95,12 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 		if (program.info.buffers[i].written && descriptor.Base48() != 0) {
 			clears = true;
-			replaced &= cache.ClearMeta(descriptor.Base48(), descriptor.GetSize()) &&
-			            descriptor.GetSize() <= cache.MetaSize(descriptor.Base48());
+			replaced &= cache.NoteMetaFill(descriptor.Base48(), descriptor.GetSize(),
+			                               fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer
+			                                   ? fill.value
+			                                   : 0u,
+			                               false) &&
+			            cache.IsWholeMeta(descriptor.Base48(), descriptor.GetSize());
 		}
 	}
 	return clears && replaced;
@@ -489,14 +493,21 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	ShaderBufferResource fill {};
+	uint32_t             fill_value = 0;
+	uint64_t             fill_size  = 0;
 	// A count only the GPU knows may be zero, and then the shader writes nothing.
 	if (resources.specialization_reads.empty() &&
-	    !ShaderRecompiler::IR::LastWalkAssumedNonzero() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
-		ResetBindings();
-		return;
+	    !ShaderRecompiler::IR::LastWalkAssumedNonzero()) {
+		if (TryConsumeComputeMetaClear(input_info, buffer) ||
+		    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+		                          thread_group_z, mode)) {
+			ResetBindings();
+			return;
+		}
+		// Left to the GPU, such as over an image; noted below, as its own binding is a write too.
+		(void)ResolveComputeBufferFill(input_info, thread_group_x, thread_group_y, thread_group_z,
+		                               mode, fill, fill_value, fill_size);
 	}
 
 	if (Config::Fsr3ToDlssEnabled() && ReplaceFsr3(input_info, buffer)) {
@@ -640,7 +651,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	buffer.EndCompute(access ? &*access : nullptr, writes_memory, false);
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
-		(void)m_context.GetTextureCache().ClearMeta(htile.Base48(), htile.GetSize(), *masked);
+		const bool keeps_stencil = *masked == HtileFill::ClearDepth;
+		m_context.GetTextureCache().NoteMetaFill(
+		    htile.Base48(), htile.GetSize(),
+		    *masked == HtileFill::Expand ? 0xfu : (keeps_stencil ? 0x300u : 0u), false, keeps_stencil);
+	} else if (fill_size != 0) {
+		m_context.GetTextureCache().NoteMetaFill(fill.Base48(), fill_size, fill_value, false);
 	}
 	ResetBindings();
 }

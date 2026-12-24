@@ -7328,12 +7328,13 @@ public:
   }
 
   // Ghost of Yotei's masked HTile fill, word = (word & s[8..11]) | s[4..7], before its shadow passes.
+  static constexpr std::array<uint32_t, 16> MaskedHtileFill{
+      0xd7460004u, 0x04010c0cu, 0xe00c2000u, 0x80000004u, 0xbf8c3f70u, 0xd7710000u,
+      0x00120008u, 0xd7710001u, 0x00160209u, 0xd7710002u, 0x001a040au, 0xd7710003u,
+      0x001e060bu, 0xe01c2000u, 0x80000004u, 0xbf810000u};
   void CheckMaskedHtileClear() {
     constexpr const char *name = "MaskedHtileClear";
-    static constexpr std::array<uint32_t, 16> masked_fill{
-        0xd7460004u, 0x04010c0cu, 0xe00c2000u, 0x80000004u, 0xbf8c3f70u, 0xd7710000u,
-        0x00120008u, 0xd7710001u, 0x00160209u, 0xd7710002u, 0x001a040au, 0xd7710003u,
-        0x001e060bu, 0xe01c2000u, 0x80000004u, 0xbf810000u};
+    static constexpr auto &masked_fill = MaskedHtileFill;
     ShaderMapUserData(reinterpret_cast<uint64_t>(masked_fill.data()),
         {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(masked_fill)});
     constexpr uint64_t size = 0x8000;
@@ -7399,6 +7400,382 @@ public:
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, 0x10000) == 0,
             "guest allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // What the guest does with a depth image's HTile and the image reads afterwards, in orders in
+  // which a clear can get lost, reach too far or come twice.
+  void CheckHtileClearOrders() {
+    constexpr const char *name = "HtileClearOrders";
+    constexpr uintptr_t base = 0x0000000207000000ull;
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t slice = 0x100;
+    uint32_t failures = 0;
+    using BindingType = TextureCache::BindingType;
+    // Goat Simulator 3's immediate-zero fill (b0a34a6ed90ebace).
+    static constexpr std::array<uint32_t, 6> zero_fill{0xd7460000u, 0x04010c04u, 0x7e020280u,
+                                                       0xe0102000u, 0x80000100u, 0xbf810000u};
+    // The same with -1, which expands HTile.
+    static constexpr std::array<uint32_t, 6> ones_fill{0xd7460000u, 0x04010c04u, 0x7e0202c1u,
+                                                       0xe0102000u, 0x80000100u, 0xbf810000u};
+    for (const auto *code : {&zero_fill, &ones_fill}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+          {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(*code)});
+    }
+    ShaderMapUserData(reinterpret_cast<uint64_t>(MaskedHtileFill.data()),
+        {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(MaskedHtileFill)});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x200000,
+                0, &direct_offset) == 0, "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                direct_offset, 0x200000) == 0 && mapped == reinterpret_cast<void *>(base),
+            "fixed direct-memory mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    {
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      constexpr float Old = 0.25f, Drawn = 0.5f, Cleared = 0.75f;
+      uint64_t next = 0;
+      struct Surface {
+        TextureCache::ImageDesc desc;
+        ImageId id;
+      };
+      // A depth image that already holds Old in every layer, unlike a new one.
+      const auto fill_image = [&](ImageId id, float value) {
+        vk::ClearValue clear{};
+        clear.depthStencil.depth = value;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, cache.GetImage(id).info.resources.layers},
+            clear);
+      };
+      const auto make_desc = [&](uint64_t data, uint64_t htile, uint32_t layers) {
+        auto desc = MakeLinearDesc(data, sizeof(float) * layers, vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {1, 1, 1}, layers,
+            sizeof(float), 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, slice * layers};
+        desc.info.htile_initial_clear = false;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](Surface &surface, uint32_t layer = 0, uint32_t count = 0) {
+        RenderDepthInfo depth{};
+        depth.desc = surface.desc;
+        if (count == 0) count = surface.desc.info.resources.layers - layer;
+        depth.desc.view_info.base_layer = layer;
+        depth.desc.view_info.layer_count = count;
+        depth.desc.view_info.type =
+            count == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
+        depth.depth_clear_value = Cleared;
+        depth.image_id = surface.id = cache.FindImage(depth.desc);
+        RenderExecutorTestAccess::BindRenderTarget(executor, depth.image_id);
+        RenderColorInfo no_color{};
+        const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &no_color, 0, depth);
+        scheduler.Current().BeginRendering(rendering);
+        scheduler.EndRendering();
+        RenderExecutorTestAccess::ResetBindings(executor);
+      };
+      const auto surface_at = [&](uint64_t htile, uint32_t layers, bool bound = true) {
+        Surface surface{make_desc(base + next, htile, layers), {}};
+        next += 0x100;
+        surface.id = cache.FindImage(surface.desc);
+        if (bound) bind(surface);
+        fill_image(surface.id, Old);
+        return surface;
+      };
+      uint64_t next_htile = base + 0x40000;
+      const auto htile = [&](uint32_t slices) {
+        const auto address = next_htile;
+        next_htile += 0x1000;
+        std::memset(memory + (address - base), 0xff, slice * slices);
+        return address;
+      };
+      const auto dma_fill = [&](uint64_t address, uint64_t size, uint32_t value) {
+        context.GetBufferCache().FillBuffer(address, size, value, false);
+      };
+      const auto compute_fill = [&](uint64_t address, uint64_t size, bool ones = false) {
+        const auto words = static_cast<uint32_t>(size / sizeof(uint32_t));
+        const auto &code = ones ? ones_fill : zero_fill;
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+        const std::array user_data{static_cast<uint32_t>(address),
+            static_cast<uint32_t>(address >> 32u) | (4u << 16u), words, 0x00014004u};
+        for (uint32_t i = 0; i < user_data.size(); i++) shaders.SetCsUserSgpr(i, user_data[i]);
+        executor.DispatchDirect(scheduler.Current(), (words + 63) / 64, 1, 1, 0x41u, false);
+      };
+      const auto masked_fill = [&](uint64_t address, uint64_t size, uint32_t mask, uint32_t value) {
+        const auto records = static_cast<uint32_t>(size / 16);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(MaskedHtileFill.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 12, .tgid_x_en = true});
+        const std::array user_data{static_cast<uint32_t>(address),
+            static_cast<uint32_t>(address >> 32u) | (16u << 16u), records,
+            DstSel(4, 5, 6, 7) |
+                (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt) << 12u),
+            value, value, value, value, mask, mask, mask, mask};
+        for (uint32_t i = 0; i < user_data.size(); i++) shaders.SetCsUserSgpr(i, user_data[i]);
+        executor.DispatchDirect(scheduler.Current(), (records + 63) / 64, 1, 1, 0x41u, false);
+      };
+      const auto expect = [&](const char *order, ImageId id, float value, uint32_t layer = 0) {
+        const auto texel = ReadCachedTexel(name, context, id, {}, {1, 1, 1}, layer);
+        std::printf("[order]   %-46s layer %u: %.2f, expected %.2f\n", order, layer,
+                    std::bit_cast<float>(texel[0]), value);
+        if (texel[0] != std::bit_cast<uint32_t>(value)) failures++;
+      };
+      const auto sample = [&](const Surface &surface) {
+        auto desc = surface.desc;
+        desc.type = BindingType::Texture;
+        desc.info.metadata = {};
+        desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindTexture(id, desc);
+        return id;
+      };
+
+      { // A clear seen before, for comparison.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1);
+        compute_fill(h, slice);
+        bind(depth);
+        expect("clear, bind", depth.id, Cleared);
+        fill_image(depth.id, Drawn);
+        bind(depth);
+        expect("clear, bind, draw, bind", depth.id, Drawn);
+      }
+      { // 1: a fill with a value that does not clear.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1);
+        dma_fill(h, slice, 0xffffffffu);
+        bind(depth);
+        expect("A: fill that expands, bind", depth.id, Old);
+      }
+      { // 1: a fill of one slice, and of a later one.
+        const auto h = htile(3);
+        auto depth = surface_at(h, 3);
+        compute_fill(h, slice);
+        bind(depth, 1, 1);
+        expect("A: clear slice 0, bind 1", depth.id, Old, 1);
+        bind(depth, 0, 1);
+        expect("A: clear slice 0, bind 0", depth.id, Cleared, 0);
+        compute_fill(h + 2 * slice, slice);
+        bind(depth, 2, 1);
+        expect("A: clear slice 2, bind 2", depth.id, Cleared, 2);
+      }
+      { // 2: one fill over the HTile of two surfaces.
+        const auto h = htile(2);
+        auto first = surface_at(h, 1);
+        auto second = surface_at(h + slice, 1);
+        compute_fill(h, 2 * slice);
+        bind(second);
+        expect("A: one clear for two, bind the second", second.id, Cleared);
+        bind(first);
+        expect("A: one clear for two, bind the first", first.id, Cleared);
+      }
+      { // 1: a small surface was once bound inside the HTile of an array.
+        const auto h = htile(4);
+        auto depth = surface_at(h, 4);
+        auto stale = surface_at(h + slice, 1);
+        compute_fill(h + 2 * slice, slice);
+        bind(depth, 2, 1);
+        expect("A: small surface inside, clear slice 2, bind 2", depth.id, Cleared, 2);
+        if (cache.IsWholeMeta(h, slice + slice / 2) || !cache.IsWholeMeta(h, 2 * slice)) {
+          std::printf("[order]   A: a fill of one and a half slices counts as whole: 1, expected 0\n");
+          failures++;
+        }
+      }
+      { // 1: the HTile of a large surface is cleared for a smaller one that then replaces it.
+        const auto h = htile(2);
+        auto large = make_desc(base + next, h, 1);
+        next += 0x100;
+        large.info.metadata.range.size = 2 * slice;
+        Surface before{large, {}};
+        bind(before);
+        auto small = surface_at(h, 1, false);
+        compute_fill(h, slice);
+        bind(small);
+        expect("C: small surface takes over a large one's HTile", small.id, Cleared);
+      }
+      { // 1: layers cleared together.
+        const auto h = htile(2);
+        auto depth = surface_at(h, 2);
+        compute_fill(h, 2 * slice);
+        bind(depth);
+        expect("B: clear 2, bind both", depth.id, Cleared, 1);
+        fill_image(depth.id, Drawn);
+        bind(depth, 1, 1);
+        expect("B: clear 2, bind both, draw, bind 1", depth.id, Drawn, 1);
+        compute_fill(h + slice, slice);
+        bind(depth);
+        expect("B: clear slice 1, bind both", depth.id, Drawn, 0);
+        expect("B: clear slice 1, bind both", depth.id, Cleared, 1);
+      }
+      { // 2: cleared while the memory still holds a color image.
+        const auto h = htile(1);
+        auto depth = make_desc(base + next, h, 1);
+        next += 0x100;
+        auto color = depth;
+        color.type = BindingType::RenderTarget;
+        color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+        color.info.metadata = {};
+        color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        color.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+        const auto color_id = cache.FindImage(color);
+        (void)cache.FindRenderTarget(color_id, color);
+        vk::ClearValue old{};
+        old.color.float32 = std::array{Old, 0.0f, 0.0f, 0.0f};
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), color_id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, old);
+        compute_fill(h, slice);
+        Surface surface{depth, {}};
+        bind(surface);
+        expect("C: clear, depth image replaces color, bind", surface.id, Cleared);
+      }
+      { // 2: the same, with the fill left to the GPU because an image covers the HTile.
+        const auto h = htile(1);
+        auto cover = MakeLinearDesc(h, 2 * slice, vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2 * slice / 4, 1, 1}, 1, 4, 1);
+        (void)cache.FindImage(cover);
+        auto depth = surface_at(h, 1, false);
+        compute_fill(h, slice);
+        bind(depth);
+        expect("C: clear on the GPU, first bind", depth.id, Cleared);
+        fill_image(depth.id, Drawn);
+        compute_fill(h, slice);
+        compute_fill(h, slice, true);
+        bind(depth);
+        expect("C: clear and expand on the GPU, bind", depth.id, Drawn);
+      }
+      { // 1: a second image takes the HTile over.
+        const auto h = htile(2);
+        auto first = surface_at(h, 2, false);
+        first.desc.info.htile_initial_clear = true;
+        cache.GetImage(first.id).info.htile_initial_clear = true;
+        auto second = surface_at(h, 2, false);
+        bind(first, 0, 1); // Leaves layer 1 pending.
+        bind(second, 1, 1);
+        expect("C: new image, another takes over", second.id, Old, 1);
+        compute_fill(h, 2 * slice); // Known to the second image...
+        bind(first, 1, 1);          // ...and bound by the first.
+        expect("C: clear, another takes over", first.id, Cleared, 1);
+        fill_image(first.id, Drawn);
+        fill_image(second.id, Drawn);
+        bind(second, 1, 1);
+        expect("C: clear, bind, draw, another takes over", second.id, Drawn, 1);
+      }
+      { // 2: overwritten before the bind, once noticed and once only in memory.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1, false);
+        dma_fill(h, slice, 0);
+        dma_fill(h, slice, 0xffffffffu);
+        bind(depth);
+        expect("C: clear, expand, first bind", depth.id, Old);
+        const auto h2 = htile(1);
+        auto other = surface_at(h2, 1, false);
+        dma_fill(h2, slice, 0);
+        std::memset(memory + (h2 - base), 0xff, 4);
+        bind(other);
+        expect("C: clear, CPU store, first bind", other.id, Old);
+      }
+      { // 2: a pass whose draws were all dropped.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1);
+        compute_fill(h, slice);
+        expect("D: clear, sample", sample(depth), Cleared);
+        fill_image(depth.id, Drawn);
+        bind(depth);
+        expect("D: clear, sample, draw, bind", depth.id, Drawn);
+        compute_fill(h, slice);
+        cache.UpdateImage(depth.id); // As the resident heap does.
+        expect("D: clear, heap refresh", depth.id, Cleared);
+      }
+      { // 2: Ghost of Yotei clears a layer for each light, then draws only where it has casters.
+        const auto h = htile(2);
+        auto depth = surface_at(h, 2);
+        masked_fill(h + slice, slice, 0x3f0u, 0);
+        expect("D: masked clear of slice 1, sample 0", sample(depth), Old, 0);
+        expect("D: masked clear of slice 1, sample 1", depth.id, Cleared, 1);
+      }
+      { // 1: a clear that a later fill takes back before any draw.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1);
+        masked_fill(h, slice, 0x3f0u, 0);
+        masked_fill(h, slice, 0x3f0u, 0xfu);
+        bind(depth);
+        expect("A: masked clear, masked expand, bind", depth.id, Old);
+        compute_fill(h, slice);
+        dma_fill(h, slice, 0xffffffffu);
+        bind(depth);
+        expect("A: clear, expand, bind", depth.id, Old);
+      }
+      { // A new image keeps what memory held for layers that were never bound.
+        const auto h = htile(2);
+        auto depth = surface_at(h, 2, false);
+        cache.GetImage(depth.id).info.htile_initial_clear = true;
+        bind(depth, 0, 1);
+        expect("D: new image, sample an unbound layer", sample(depth), Old, 1);
+      }
+      { // 2: a pending clear older than the noted fills, then another format.
+        const auto h = htile(1);
+        auto depth = surface_at(h, 1);
+        compute_fill(h, slice);
+        TextureCacheTestAccess::SkipFrames(cache, 4);
+        auto combined = depth;
+        combined.desc.info.pixel_format = combined.desc.view_info.format =
+            vk::Format::eD32SfloatS8Uint;
+        combined.desc.info.stencil = {base + next, 1};
+        next += 0x100;
+        combined.desc.view_info.aspect |= vk::ImageAspectFlagBits::eStencil;
+        bind(combined);
+        expect("D: clear, 4 frames, image gets stencil, bind", combined.id, Cleared);
+      }
+      { // 3: a texture used before its memory is mapped.
+        constexpr uint64_t hole = 0x100000, hole_size = 0x10000;
+        Require(name, "unmap part", Libs::LibKernel::Memory::KernelMunmap(base + hole, hole_size) == 0,
+                "partial unmap failed");
+        auto texture = MakeLinearDesc(base + hole, sizeof(float), vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
+        const auto id = cache.FindImage(texture);
+        (void)cache.FindTexture(id, texture);
+        expect("E: sample unmapped memory", id, 0.0f);
+        void *again = reinterpret_cast<void *>(base + hole);
+        Require(name, "map part", Libs::LibKernel::Memory::KernelMapDirectMemory(&again, hole_size,
+                    0x3, 0x10, direct_offset + hole, 0x4000) == 0 &&
+                    again == reinterpret_cast<void *>(base + hole), "partial map failed");
+        std::memcpy(again, &Drawn, sizeof(Drawn));
+        const auto id2 = cache.FindImage(texture);
+        (void)cache.FindTexture(id2, texture);
+        expect("E: map, store, sample", id2, Drawn);
+      }
+      scheduler.Finish();
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    context.ShutdownGpu();
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "direct-memory unmap failed");
+    Require(name, "release", Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0, "direct-memory release failed");
+    Require(name, "orders", failures == 0, "an HTile or texture order read the wrong contents");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckComputeMetaClearClassification() {
@@ -62433,6 +62810,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMaskedHtileClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-orders-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileClearOrders();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -62791,6 +63173,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultBufferScan();
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
+  vulkan.CheckHtileClearOrders();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckImageFlips();
   vulkan.CheckUnifiedImageViewCache();

@@ -1362,12 +1362,11 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	(void)m_texture_cache.ClearMeta(vaddr, size,
-	                                IsHtileClear(value) ? HtileFill::Clear : HtileFill::Expand);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 		return;
 	}
 
@@ -1375,6 +1374,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Fill);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+	m_texture_cache.NoteMetaFill(vaddr, size, value, false);
 }
 
 bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size) {
