@@ -1357,10 +1357,9 @@ std::array<uint32_t, 5> IndirectBufferLoadKey(const IR::MemoryInfo& mem, uint32_
 	        mem.typed ? uint32_t(Format::DecodeTBufferFormat(mem.data_format, mem.number_format)) : UINT32_MAX};
 }
 
-uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
-	auto& state = ctx.state;
-	const auto mem = ctx.Memory(inst);
-	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+uint32_t LoadBufferWhere(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                         uint32_t components, uint32_t active) {
+	auto&      state  = ctx.state;
 	const auto always = ConstantBool(state, true);
 	const bool every_lane = !mem.formatted && !mem.IsCoherentBufferPairLoad(inst.GetOpcode()) &&
 	                        LoadsInEveryLane(state, mem);
@@ -1383,6 +1382,57 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 			                         every_lane ? active : always);
 		    });
 	    });
+}
+
+constexpr uint32_t MeshWalkTriangleDwords = 6u; // Two per vertex.
+
+// The table's copy of a vertex where the triangle is in the table, else what was loaded.
+uint32_t SelectMeshWalkVertex(ValueEmitContext& ctx, uint32_t triangle, uint32_t in_table,
+                              uint32_t vertex, uint32_t active, uint32_t loaded) {
+	auto&      state  = ctx.state;
+	const auto u32    = TypeU32(state);
+	const auto stored = EmitLogicalAndBool(state, active, in_table);
+	const auto first  = EmitBinaryU32(
+	    state, spv::OpIMul, Select(state, u32, in_table, triangle, ConstantU32(state, 0u)),
+	    ConstantU32(state, MeshWalkTriangleDwords));
+	std::array<uint32_t, 4> values {};
+	for (uint32_t component = 0; component < 2u; component++) {
+		const auto pointer = state.builder.AllocateId();
+		const auto shared  = state.builder.AllocateId();
+		const auto other   = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer,
+		    state.mesh_walk_table,
+		    EmitAddU32(state, first, ConstantU32(state, vertex * 2u + component)));
+		state.builder.AddFunction(spv::OpLoad, u32, shared, pointer);
+		state.builder.AddFunction(spv::OpCompositeExtract, u32, other, loaded, component);
+		values[component] = Select(state, u32, stored, shared, other);
+	}
+	return ConstructU32Composite(state, 2u, values);
+}
+
+uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto& state = ctx.state;
+	const auto mem = ctx.Memory(inst);
+	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	for (const auto& walk: state.mesh_walks) {
+		if (walk.limit == 0u) continue;
+		const auto index  = std::ranges::find(walk.indices, &inst);
+		const auto vertex = std::ranges::find(walk.vertices, &inst);
+		if (index == walk.indices.end() && vertex == walk.vertices.end()) continue;
+		const auto triangle = ctx.Result(*walk.triangle);
+		const auto in_table =
+		    Binary(state, spv::OpULessThan, TypeBool(state), triangle, walk.limit);
+		const auto loaded = LoadBufferWhere(
+		    ctx, inst, mem, components,
+		    EmitLogicalAndBool(state, active, EmitLogicalNotBool(state, in_table)));
+		// Only the vertex loads use an index, and only for triangles past the table.
+		if (index != walk.indices.end()) return loaded;
+		return SelectMeshWalkVertex(ctx, triangle, in_table,
+		                            static_cast<uint32_t>(vertex - walk.vertices.begin()), active,
+		                            loaded);
+	}
+	return LoadBufferWhere(ctx, inst, mem, components, active);
 }
 
 void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
@@ -2052,6 +2102,233 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, ~31u));
 	const auto target = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, index);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
+}
+
+void FindMeshWalks(ValueEmitContext& ctx) {
+	using Op            = IR::ValueOpcode;
+	auto&       state   = ctx.state;
+	const auto& program = state.program;
+	if (program.shader_hash != 0x9ef8d7490c3c2086ull && program.shader_hash != 0x2c38c3b24c35f102ull) {
+		return;
+	}
+	const auto* workgroup = ShaderWorkgroupInput(program.stage, state.input_info);
+	if (workgroup == nullptr || program.dispatcher_fallback ||
+	    InputVariableForKind(state, IR::StageInputKind::LocalInvocationIndex) == 0u) {
+		return;
+	}
+	// The table is filled between barriers. Only a group of one wave is sure to reach them together.
+	uint64_t threads = 1;
+	for (const auto count: workgroup->threads_num) threads *= std::max(count, 1u);
+	if (threads > program.wave_size) return;
+	state.mesh_walk_lanes = state.lane_count == 2 ? 32u : static_cast<uint32_t>(threads);
+	// shortcut: 32 KiB with the guest's LDS, which every desktop GPU has. Triangles past the table are
+	// loaded in the loop as before; raise it to maxComputeSharedMemorySize for larger meshes.
+	constexpr uint32_t shared_bytes = 32u * 1024u;
+	const auto lds_bytes = program.info.uses_lds ? workgroup->lds_size_dwords * 4u : 0u;
+	state.mesh_walk_capacity = (shared_bytes - std::min(lds_bytes, shared_bytes)) /
+	                           (MeshWalkTriangleDwords * 4u);
+	// Whole rounds, as every invocation stores in every round.
+	state.mesh_walk_capacity -= state.mesh_walk_capacity % state.mesh_walk_lanes;
+	if (state.mesh_walk_capacity == 0u) return;
+
+	const auto instruction = [](IR::Value value) -> const IR::Inst* {
+		return value.Resolve().TryInstruction();
+	};
+	// The operand next to an immediate one.
+	const auto beside_immediate = [&](const IR::Inst* inst, Op opcode,
+	                                  uint32_t& immediate) -> const IR::Inst* {
+		if (inst == nullptr || inst->GetOpcode() != opcode) return nullptr;
+		for (size_t arg = 0; arg < 2u; arg++) {
+			const auto value = inst->Arg(arg).Resolve();
+			if (!value.IsImmediate()) continue;
+			immediate = value.U32();
+			return instruction(inst->Arg(1u - arg));
+		}
+		return nullptr;
+	};
+	// Every lane of one round must load the same: no offsets by register, no thread id in the address.
+	const auto same_in_every_lane = [&](const IR::Inst& load) {
+		auto mem = ctx.Memory(load);
+		if (!mem.formatted || mem.coherent || !load.Arg(2).Resolve().IsImmediate() ||
+		    !load.Arg(3).Resolve().IsImmediate()) {
+			return false;
+		}
+		// EmitMeshWalkTables tests the thread id bit of these when the shader runs.
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) return true;
+		if (mem.kind != IR::ResourceKind::Buffer) return false;
+		const auto adds_thread_id = [&](uint32_t resource) {
+			mem.resource = resource;
+			return (StorageBufferPackedStride(state, mem) & (1u << 20u)) != 0u;
+		};
+		const auto& candidates = program.info.buffers.at(mem.resource).indirect_resources;
+		return !adds_thread_id(mem.resource) && std::ranges::none_of(candidates, adds_thread_id);
+	};
+	for (const auto* block: program.blocks) {
+		for (const auto& load: *block) {
+			if (load.GetOpcode() != Op::LoadBufferU32x2) continue;
+			const auto* index = instruction(load.Arg(1));
+			if (index == nullptr || index->GetOpcode() != Op::LoadBufferU32 || index->UseCount() != 1u ||
+			    !same_in_every_lane(load) || !same_in_every_lane(*index)) {
+				continue;
+			}
+			// The index of the index is triangle * 3 + vertex.
+			uint32_t    vertex = 0, factor = 0;
+			const auto* product = instruction(index->Arg(1));
+			if (const auto* base = beside_immediate(product, Op::IAdd32, vertex); base != nullptr) {
+				product = base;
+			}
+			const auto* triangle = beside_immediate(product, Op::IMul32, factor);
+			const auto* active   = instruction(load.Arg(4));
+			if (triangle == nullptr || factor != 3u || vertex >= 3u || active == nullptr ||
+			    active != instruction(index->Arg(4)) || triangle->GetOpcode() != Op::Phi ||
+			    active->GetOpcode() != Op::Phi || active->Parent() != triangle->Parent()) {
+				continue;
+			}
+			auto walk = std::ranges::find(state.mesh_walks, triangle, &MeshWalk::triangle);
+			if (walk == state.mesh_walks.end()) {
+				walk = state.mesh_walks.insert(
+				    walk, MeshWalk {.triangle = triangle, .active = active});
+			}
+			if (walk->active != active) continue;
+			walk->indices[vertex]  = index;
+			walk->vertices[vertex] = &load;
+		}
+	}
+	for (auto& walk: state.mesh_walks) {
+		for (const auto& use: walk.triangle->Uses()) {
+			if (use.user->GetOpcode() == Op::ULessThan32 && use.operand == 0u &&
+			    use.user->Parent() != nullptr) {
+				walk.bound = use.user;
+			}
+		}
+		for (size_t arg = 0; arg < walk.triangle->NumArgs(); arg++) {
+			const auto value = walk.triangle->Arg(arg).Resolve();
+			if (value.IsImmediate() && value.U32() == 0u) walk.preheader = walk.triangle->PhiBlock(arg);
+		}
+	}
+	std::erase_if(state.mesh_walks, [](const MeshWalk& walk) {
+		return walk.vertices[0] == nullptr || walk.vertices[1] == nullptr ||
+		       walk.vertices[2] == nullptr || walk.bound == nullptr || walk.preheader == nullptr || walk.triangle->NumArgs() != 2u ||
+		       !walk.triangle->Parent()->terminator.loop_header ||
+		       walk.preheader->terminator.loop_header ||
+		       walk.preheader->terminator.kind != CFG::TerminatorKind::Branch;
+	});
+	if (state.mesh_walks.empty()) return;
+	state.mesh_walk_table = state.builder.DefineGlobalVariable(
+	    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup,
+	                        state.mesh_walk_capacity * MeshWalkTriangleDwords),
+	    spv::StorageClassWorkgroup);
+	state.builder.AddName(state.mesh_walk_table, "mesh_walk_table");
+}
+
+void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block) {
+	auto&      state = ctx.state;
+	if (state.mesh_walks.empty()) return;
+	const auto ready = [](IR::Value value) {
+		value = value.Resolve();
+		return value.IsImmediate() || value.ResolveInstruction()->Definition(0) != 0u;
+	};
+	// What the descriptor of a load needs is known before the loop.
+	const auto descriptor_ready = [&](const IR::Inst* load) {
+		const auto& mem    = ctx.Memory(*load);
+		const auto& handle = *load->Arg(0).ResolveInstruction();
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+			return ready(handle.Arg(0)) && ready(handle.Arg(1)) && ready(handle.Arg(2)) &&
+			       ready(handle.Arg(3));
+		}
+		return state.program.info.buffers[mem.resource].indirect_root != mem.resource ||
+		       ready(handle.Arg(0));
+	};
+	const auto u32     = TypeU32(state);
+	const auto barrier = [&]() {
+		state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+		                          ConstantU32(state, spv::ScopeWorkgroup),
+		                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+		                                                 spv::MemorySemanticsWorkgroupMemoryMask));
+	};
+	for (auto& walk: state.mesh_walks) {
+		if (walk.preheader != block || !ready(walk.bound->Arg(1)) ||
+		    !std::ranges::all_of(walk.indices, descriptor_ready) ||
+		    !std::ranges::all_of(walk.vertices, descriptor_ready)) {
+			continue;
+		}
+		auto limit = EmitUMin32(state, ctx.Arg(*walk.bound, 1),
+		                        ConstantU32(state, state.mesh_walk_capacity));
+		const auto drop_if_thread_id = [&](const IR::Inst* load) {
+			if (ctx.Memory(*load).kind != IR::ResourceKind::IndirectBuffer) return;
+			// ADD_TID_ENABLE: each lane has its own address, so there is nothing to share.
+			const auto bit = EmitAndConstant(
+			    state, ctx.Arg(*load->Arg(0).ResolveInstruction(), 3), 1u << 23u);
+			limit = Select(state, u32, EmitCompareU32Constant(state, spv::OpIEqual, bit, 0u), limit,
+			               ConstantU32(state, 0u));
+		};
+		std::ranges::for_each(walk.indices, drop_if_thread_id);
+		std::ranges::for_each(walk.vertices, drop_if_thread_id);
+
+		// Every invocation takes every n-th triangle, whatever EXEC is. All leave the loop in the same
+		// round, so that the group is still together at the next vote and barrier: one that is out of
+		// triangles repeats the last one into a slot that is never read.
+		barrier();
+		const auto lane     = EmitLocalInvocationIndex(state);
+		const auto entry    = state.current_label;
+		const auto header   = state.builder.AllocateId();
+		const auto body     = state.builder.AllocateId();
+		const auto cont     = state.builder.AllocateId();
+		const auto merge    = state.builder.AllocateId();
+		const auto first    = state.builder.AllocateId();
+		const auto next     = state.builder.AllocateId();
+		const auto more     = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBranch, header);
+		EmitLabel(state, header);
+		state.builder.AddFunction(spv::OpPhi, u32, first, ConstantU32(state, 0u), entry, next, cont);
+		state.builder.AddFunction(spv::OpGroupNonUniformAny, TypeBool(state), more,
+		                          ConstantU32(state, spv::ScopeSubgroup),
+		                          Binary(state, spv::OpULessThan, TypeBool(state), first, limit));
+		state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+		state.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
+		EmitLabel(state, body);
+		const auto slot     = EmitAddU32(state, first, lane);
+		const auto triangle = EmitUMin32(
+		    state, slot, EmitBinaryU32(state, spv::OpISub, limit, ConstantU32(state, 1u)));
+		// The loop's own loads, with this triangle and every lane active.
+		walk.active->SetDefinition(0, ConstantBool(state, true));
+		const auto first_index =
+		    EmitBinaryU32(state, spv::OpIMul, triangle, ConstantU32(state, 3u));
+		for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+			walk.indices[vertex]->Arg(1).ResolveInstruction()->SetDefinition(
+			    0, EmitAddU32(state, first_index, ConstantU32(state, vertex)));
+			EmitLoadMemory(ctx, *walk.indices[vertex]);
+		}
+		for (const auto* load: walk.vertices) EmitLoadMemory(ctx, *load);
+		const auto first_dword = EmitBinaryU32(state, spv::OpIMul, slot,
+		                                       ConstantU32(state, MeshWalkTriangleDwords));
+		for (uint32_t dword = 0; dword < MeshWalkTriangleDwords; dword++) {
+			const auto value   = state.builder.AllocateId();
+			const auto pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, u32, value,
+			                          walk.vertices[dword / 2u]->Definition(0), dword % 2u);
+			state.builder.AddFunction(
+			    spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer,
+			    state.mesh_walk_table,
+			    EmitAddU32(state, first_dword, ConstantU32(state, dword)));
+			state.builder.AddFunction(spv::OpStore, pointer, value);
+		}
+		// The loop emits them again with its own operands.
+		walk.active->ResetDefinitions();
+		for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+			walk.indices[vertex]->Arg(1).ResolveInstruction()->ResetDefinitions();
+			walk.indices[vertex]->ResetDefinitions();
+			walk.vertices[vertex]->ResetDefinitions();
+		}
+		state.builder.AddFunction(spv::OpBranch, cont);
+		EmitLabel(state, cont);
+		state.builder.AddFunction(spv::OpIAdd, u32, next, first,
+		                          ConstantU32(state, state.mesh_walk_lanes));
+		state.builder.AddFunction(spv::OpBranch, header);
+		EmitLabel(state, merge);
+		barrier();
+		walk.limit = limit;
+	}
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

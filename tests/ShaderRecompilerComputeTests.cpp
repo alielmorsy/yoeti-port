@@ -1643,6 +1643,7 @@ struct TestCase {
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
+  uint64_t shader_hash = 0;
 };
 
 struct GraphicsCase {
@@ -1987,6 +1988,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   }
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Compute;
+  options.shader_hash = test.shader_hash;
   options.profile = test.profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -40388,6 +40390,152 @@ void CheckTwoLaneHelperCarry(VulkanHarness &vulkan) {
       RunCase(&vulkan, TwoLaneHelperCarry(helper, wave));
 }
 
+// Every lane looks for its first triangle in two meshes, as 0x9ef8d7490c3c2086 and
+// 0x2c38c3b24c35f102 do. With such a hash the triangles come from a table in shared memory; the
+// words written must be those of the plain loop.
+TestCase MeshWalkCase(uint64_t hash, u32 threads, u32 active, u32 triangles, bool thread_id) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 targets = 0x400u, vertex_base = 0xa000u, vertices = 512u, output = 0xc000u;
+  constexpr std::array<u32, 2> index_base{0x4000u, 0x7000u};
+  const std::array<u32, 2> counts{triangles, triangles / 2u + 1u};
+  TestCase test;
+  test.name = hash != 0u ? "MeshWalkTable" : "MeshWalkPlain";
+  test.shader_hash = hash;
+  (hash != 0u ? test.required_spirv : test.forbidden_spirv) = {"mesh_walk_table"};
+  test.initial.resize((output + 64u * 16u) / 4u);
+  uint64_t random = 0x9e3779b97f4a7c15ull + triangles;
+  const auto next = [&] {
+    random = random * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<u32>(random >> 32u);
+  };
+  for (u32 word = 0; word < vertices * 4u; ++word) test.initial[vertex_base / 4u + word] = next();
+  auto *bytes = reinterpret_cast<uint8_t *>(test.initial.data());
+  for (u32 mesh = 0; mesh < 2u; ++mesh) {
+    for (u32 index = 0; index < counts[mesh] * 3u; ++index) {
+      // Some vertices do not exist. They load as zero.
+      const auto value = static_cast<uint16_t>(next() % 16u == 0u ? next() : next() % vertices);
+      std::memcpy(bytes + index_base[mesh] + index * 2u, &value, sizeof(value));
+    }
+    const u32 words[] = {
+        static_cast<u32>(GuestBase + index_base[mesh]), (2u << 16u) | 1u, counts[mesh] * 3u,
+        (static_cast<u32>(Prospero::BufferFormat::k16UInt) << 12u) | DstSel(4, 5, 6, 7) |
+            (thread_id ? 1u << 23u : 0u),
+        static_cast<u32>(GuestBase + vertex_base), (16u << 16u) | 1u, vertices,
+        (static_cast<u32>(Prospero::BufferFormat::k32_32UInt) << 12u) | DstSel(4, 5, 6, 7),
+        counts[mesh]};
+    std::ranges::copy(words, test.initial.begin() + 130 + mesh * 30u);
+  }
+  const auto load_index = [&](u32 mesh, u32 index, u32 lane) {
+    index += thread_id ? lane : 0u;
+    uint16_t value = 0;
+    if (index < counts[mesh] * 3u)
+      std::memcpy(&value, bytes + index_base[mesh] + index * 2u, sizeof(value));
+    return static_cast<u32>(value);
+  };
+  const auto load_vertex = [&](u32 vertex, u32 component) {
+    return vertex < vertices ? test.initial[vertex_base / 4u + vertex * 4u + component] : 0u;
+  };
+  // Never, in the first, a middle or the last triangle, in the second mesh, anywhere.
+  for (u32 lane = 0; lane < threads; ++lane) {
+    const std::array<u32, 6> triangle{0u, 0u, counts[0] / 2u, counts[0] - 1u, counts[1] / 2u, 0u};
+    const u32 kind = lane % 6u, mesh = kind == 4u ? 1u : 0u;
+    test.initial[targets / 4u + lane] =
+        kind == 0u || counts[mesh] == 0u ? 0xdeadbeefu
+        : kind == 5u ? load_vertex(next() % vertices, 0u)
+                     : load_vertex(load_index(mesh, triangle[kind] * 3u + 2u, lane), 0u);
+  }
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 20, InlineU32(2), 0), EncodeVop2(0x1a, 21, InlineU32(4), 0),
+                           EncodeVop2(0x25, 21, 255, 21), output,
+                           EncodeMubuf0(0x0cu, targets), EncodeMubuf1(10, 0, 20)});
+  AppendVMovU32(&code, 30, 256u);
+  AppendBufferLoadDword(&code, 30, 30);
+  // The descriptors' place comes from memory, so only the shader knows the V#.
+  code.insert(code.end(), {EncodeVop1(0x02, 20, Vgpr(30)), EncodeSMovB32(17, InlineU32(0))});
+  for (const u32 reg : {11u, 12u, 13u, 14u}) AppendVMovU32(&code, reg, 0u);
+  code.insert(code.end(), {EncodeVopc(0xd4, InlineU32(active), 0), EncodeSop1(0x04, 30, 126)});
+  const auto outer = code.size();
+  code.insert(code.end(), {EncodeSopc(0x0a, 17, InlineU32(2)), EncodeSopp(0x04), // s_cbranch_scc0
+                           EncodeSmem0(0x0a, 8, 0), EncodeSmem1(520, 20), EncodeSmem0(0x0a, 12, 0),
+                           EncodeSmem1(536, 20), EncodeSmem0(0x08, 16, 0), EncodeSmem1(552, 20),
+                           EncodeSMovB32(18, InlineU32(0))});
+  const auto loop = code.size();
+  std::vector<size_t> exits;
+  const auto exit_if = [&](u32 opcode) {
+    exits.push_back(code.size());
+    code.push_back(EncodeSopp(opcode));
+  };
+  const auto branch_to = [](size_t from, size_t to) {
+    return static_cast<u32>(static_cast<int64_t>(to) - static_cast<int64_t>(from) - 1) & 0xffffu;
+  };
+  exit_if(0x08); // s_cbranch_execz
+  code.insert(code.end(), {EncodeSopc(0x0a, 18, 16), EncodeSop2(0x0b, 106, 126, InlineU32(0))});
+  exit_if(0x06); // s_cbranch_vccz
+  code.push_back(EncodeSop2(0x26, 19, 18, InlineU32(3)));
+  AppendVop3(&code, 0x125, 1, InlineU32(2), 19);
+  code.push_back(EncodeVop1(0x01, 4, 19));
+  AppendVop3(&code, 0x125, 5, InlineU32(1), 19);
+  for (const u32 reg : {1u, 4u, 5u})
+    code.insert(code.end(), {EncodeMubuf0(0x00, 0, true, false), EncodeMubuf1(reg, 2, reg)});
+  for (const auto &[to, from] : {std::pair {2u, 1u}, std::pair {6u, 4u}, std::pair {8u, 5u}})
+    code.insert(code.end(), {EncodeMubuf0(0x01, 0, true, false), EncodeMubuf1(to, 3, from)});
+  // v11 = triangle, v12 = a mix of everything loaded, v13 and v14 = parts of the last triangle.
+  code.insert(code.end(), {EncodeVop1(0x01, 11, 18), EncodeVop2(0x25, 12, Vgpr(2), 12),
+                           EncodeVop2(0x1d, 12, Vgpr(3), 12), EncodeVop2(0x25, 12, Vgpr(6), 12),
+                           EncodeVop2(0x1d, 12, Vgpr(7), 12), EncodeVop2(0x25, 12, Vgpr(8), 12),
+                           EncodeVop2(0x1d, 12, Vgpr(9), 12), EncodeVop1(0x01, 13, Vgpr(2)),
+                           EncodeVop1(0x01, 14, Vgpr(9)), EncodeVopc(0xc2, Vgpr(2), 10),
+                           EncodeSop2(0x15, 126, 126, 106)});
+  exit_if(0x08);
+  code.push_back(EncodeSop2(0x02, 18, 18, InlineU32(1)));
+  code.push_back(EncodeSopp(0x02, branch_to(code.size(), loop)));
+  for (const auto at : exits) code[at] |= branch_to(at, code.size());
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 30), EncodeSop2(0x02, 20, 20, 255), 120u,
+                           EncodeSop2(0x02, 17, 17, InlineU32(1))});
+  code.push_back(EncodeSopp(0x02, branch_to(code.size(), outer)));
+  code[outer + 1] |= branch_to(outer + 1, code.size());
+  code.insert(code.end(), {EncodeMubuf0(0x1eu), EncodeMubuf1(11, 12, 21)});
+  AppendEnd(&code);
+
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < active; ++lane) {
+    auto *out = &test.expected[output / 4u + lane * 4u];
+    for (u32 mesh = 0; mesh < 2u; ++mesh) {
+      for (u32 triangle = 0; triangle < counts[mesh]; ++triangle) {
+        std::array<u32, 3> index;
+        for (u32 i = 0; i < 3u; ++i) index[i] = load_index(mesh, triangle * 3u + i, lane);
+        out[0] = triangle;
+        for (const u32 i : {2u, 0u, 1u})
+          out[1] = (out[1] + load_vertex(index[i], 0u)) ^ load_vertex(index[i], 1u);
+        out[2] = load_vertex(index[2], 0u);
+        out[3] = load_vertex(index[1], 1u);
+        if (out[2] == test.initial[targets / 4u + lane]) break;
+      }
+    }
+  }
+  test.bda_mappings = {{GuestBase, 0}};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_READFIRSTLANE_B32, O::S_BUFFER_LOAD_DWORDX4, O::BUFFER_LOAD_FORMAT_X,
+                  O::BUFFER_LOAD_FORMAT_XY, O::S_ANDN2_B64, O::BUFFER_STORE_DWORDX4};
+  return test;
+}
+
+void CheckMeshWalk(VulkanHarness &vulkan) {
+  // The table holds 1344 triangles: 32 KiB / 24 bytes in whole rounds of 32.
+  for (const uint64_t hash : {uint64_t {0}, uint64_t {0x9ef8d7490c3c2086}, uint64_t {0x2c38c3b24c35f102}})
+    for (const u32 threads : {64u, 32u})
+      for (const u32 active : {threads, 8u}) {
+        for (const u32 triangles : {0u, 1u, 2u, 31u, 32u, 33u, 306u, 1343u, 1344u, 1345u, 2048u})
+          RunCase(&vulkan, MeshWalkCase(hash, threads, active, triangles, false));
+        RunCase(&vulkan, MeshWalkCase(hash, threads, active, 306u, true));
+      }
+}
+
 TestCase BufferStoreDwordx4DropsOnlyOutOfBoundsTail() {
   using O = ShaderOpcode;
 
@@ -61031,6 +61179,11 @@ int main(int argc, char **argv) {
     for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--mesh-walk-only") == 0) {
+    VulkanHarness vulkan;
+    CheckMeshWalk(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--indirect-buffer-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ScalarBufferFromLoopReadlane(32));
@@ -61939,6 +62092,7 @@ int main(int argc, char **argv) {
   CheckRuntimeBufferRecords(vulkan);
   CheckSharedIndirectBufferLoads(vulkan);
   CheckTwoLaneHelperCarry(vulkan);
+  CheckMeshWalk(vulkan);
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
   if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
   if (vulkan.IsNvidia()) CheckNativeFloat16(vulkan);

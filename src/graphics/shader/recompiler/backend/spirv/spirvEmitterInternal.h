@@ -76,6 +76,18 @@ struct ImageDefinition {
 	uint32_t sampled_type = 0;
 };
 
+// A loop that tests the triangles of a mesh one after the other. In every round every lane loads the
+// same three indices and three vertices.
+struct MeshWalk {
+	const IR::Inst*                triangle  = nullptr; // Loop counter.
+	const IR::Inst*                active    = nullptr; // EXEC of the loads.
+	const IR::Inst*                bound     = nullptr; // triangle < count.
+	const IR::Block*               preheader = nullptr;
+	std::array<const IR::Inst*, 3> indices {};
+	std::array<const IR::Inst*, 3> vertices {};
+	uint32_t                       limit = 0; // Id of the number of triangles in the table.
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -140,6 +152,10 @@ struct EmitterState {
 	uint32_t                                         lds_base_dwords         = 0;
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
+	std::vector<MeshWalk>                            mesh_walks;
+	uint32_t                                         mesh_walk_table         = 0;
+	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
+	uint32_t                                         mesh_walk_lanes         = 0; // Invocations per group.
 	std::array<uint32_t, 2>                          scratch_variable {};
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
@@ -532,6 +548,9 @@ void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
+void FindMeshWalks(ValueEmitContext& ctx);
+// Loads the triangles of the walks that start after this block into shared memory.
+void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);
 uint32_t BvhNode(EmitterState& state, uint32_t address);
