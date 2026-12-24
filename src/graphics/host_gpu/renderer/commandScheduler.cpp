@@ -3,13 +3,16 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <functional>
 #include <optional>
+#include <type_traits>
 
 namespace Libs::Graphics {
 
@@ -28,6 +31,44 @@ namespace {
 [[nodiscard]] vk::PipelineStageFlags2 ToStageFlags2(vk::PipelineStageFlags stage) {
 	return static_cast<vk::PipelineStageFlags2>(
 	    static_cast<VkPipelineStageFlags2>(static_cast<VkPipelineStageFlags>(stage)));
+}
+
+struct QueuedSubmit {
+	GraphicContext*   graphics;
+	vk::CommandBuffer buffer;
+	SubmitInfo        submit;
+	uint64_t          tick;
+};
+static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
+
+// Also called by the CommandRecorder's thread.
+void QueueSubmit(const void* data) {
+	const auto& [graphics, buffer, submit, tick] = *static_cast<const QueuedSubmit*>(data);
+
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
+	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
+	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
+	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
+	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
+	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
+	submit_info.commandBufferCount   = 1;
+	submit_info.pCommandBuffers      = &buffer;
+	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
+	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+
+	vk::Result result;
+	{
+		Common::LockGuard lock(graphics->queue_mutex);
+		result = graphics->queue.submit(1, &submit_info, nullptr);
+	}
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+	}
 }
 
 } // namespace
@@ -236,6 +277,8 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_parallel_cp(ReadSchedulerEnvFlag("KYTY_PARALLEL_CP")),
       m_early_submit(!ReadSchedulerEnvFlagOff("KYTY_EARLY_SUBMIT") && !m_coalesce_submit &&
                      !m_parallel_cp),
+      m_recorded(CommandRecorder::Enabled() && this == &context.GetCommandScheduler() &&
+                 !m_coalesce_submit && !m_parallel_cp),
       m_command_pool(graphics, m_master, m_pool_reuse || m_parallel_cp), m_command(*this), m_gpu_timer(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
 
@@ -577,6 +620,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
+	const CommandRecorder::FinishedWork finished(m_recorded);
 	for (;;) {
 		PendingOperation operation;
 		{
@@ -627,6 +671,7 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	const CommandRecorder::FinishedWork finished(m_recorded);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -702,6 +747,9 @@ CommandBuffer& CommandScheduler::Current() {
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
+	if (m_recorded) {
+		CommandRecorder::Route(m_command.m_buffer);
+	}
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
 	m_gpu_timer.BeginBuffer();
@@ -717,40 +765,20 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 
 	m_gpu_timer.EndBuffer();
 	m_command.End();
-	const auto buffer   = m_command.m_buffer;
-	auto&      graphics = m_graphics;
-	EXIT_IF(graphics.queue == nullptr);
+	EXIT_IF(m_graphics.queue == nullptr);
 
-	vk::Result result;
-	uint64_t   tick;
-	{
-		Common::LockGuard lock(graphics.queue_mutex);
-		tick = m_master.NextTick();
-		submit.AddSignal(m_master.Handle(), tick);
-
-		vk::TimelineSemaphoreSubmitInfo timeline_info {};
-		timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
-		timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
-		timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
-		timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
-
-		vk::SubmitInfo submit_info {};
-		submit_info.pNext                = &timeline_info;
-		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
-		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
-		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &buffer;
-		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
-		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
-
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+	// Only one thread at a time submits a scheduler's work, so ticks follow the order of submission.
+	const auto tick = m_master.NextTick();
+	submit.AddSignal(m_master.Handle(), tick);
+	const QueuedSubmit work {&m_graphics, m_command.m_buffer, submit, tick};
+	if (m_recorded) {
+		CommandRecorder::EnqueueSubmit(&QueueSubmit, &work, sizeof(work));
+	} else {
+		// A presented frame was drawn by the submissions before it.
+		CommandRecorder::SyncQueue();
+		QueueSubmit(&work);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
-
-	if (result != vk::Result::eSuccess) {
-		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
-	}
 
 	m_command.m_buffer = nullptr;
 	return tick;

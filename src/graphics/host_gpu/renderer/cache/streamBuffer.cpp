@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <cstring>
@@ -130,6 +131,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer
 
 Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
+		CommandRecorder::DrainBeforeDestroy();
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
 }

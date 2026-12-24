@@ -1,88 +1,82 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDRECORDER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDRECORDER_H_
 
+#include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
-// The driver cost of recording the render scheduler's Vulkan commands (the vkCmd* calls) moves off the GPU thread (stage 1
-// of the multithreading plan: the GPU thread ~8 ms per frame less).
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+
+// The driver cost of the render scheduler's Vulkan commands and submissions, moved off the GPU
+// thread. From Erlou93/KytyPS5-Yotei 68990911 (GPL-2.0).
 //
 // - Install() replaces the vkCmd* members of the default Vulkan-Hpp dispatcher.
-// - Route(buffer) is called once the render scheduler has begun a command buffer. From then until
-//   that buffer is ended, the hooked commands recorded into it are copied (arguments, the arrays
-//   and structs they point to) into a ring and a worker thread calls the driver with the copies, in
-//   the same order. Commands of any other command buffer (the presentation scheduler's, the
-//   readback and upload helper buffers) are not routed: they go straight to the driver.
-// - vkEndCommandBuffer on the routed buffer first waits until the worker has recorded everything
-//   appended; so do all other vkCmd* commands that are not serialized and everything that could
-//   observe or destroy what the ring still references (see commandRecorder.cpp).
-// - A RECORD_THREAD line with counters is printed to stderr about every 5 s.
+// - The render scheduler calls Route(buffer) before it begins a command buffer. From then until that
+//   buffer is ended, the hooked commands recorded into it are copied (arguments, the arrays and
+//   structs they point to) into a ring and a worker thread calls the driver with the copies, in the
+//   same order. Then the worker submits the buffer. Commands of any other command buffer (the
+//   presentation scheduler's, the readback and upload helper buffers) go straight to the driver.
+// - Commands that are not serialized, and everything that could observe or destroy what the ring
+//   still references, wait for the worker first (see commandRecorder.cpp).
+//
+// A tick is given out once its submission is in the ring, which is visible to the worker at once. So
+// a wait for a tick needs nothing else, and a finished tick means the worker has passed its commands.
 namespace Libs::Graphics::CommandRecorder {
 
 namespace detail {
-extern bool g_active; // Set once by Install() when the flag is on.
+extern bool g_active; // Between Install() and Shutdown().
 void        DrainBeforeDestroySlow();
 } // namespace detail
 
-// Whether Install() put the hooks in place (the device dispatcher was ready).
 [[nodiscard]] inline bool Enabled() noexcept {
 	return detail::g_active;
 }
 
-// Installs the hooks. Call right after VULKAN_HPP_DEFAULT_DISPATCHER.init(device), before any other thread records
-// commands.
+// Installs the hooks and starts the worker. Call right after
+// VULKAN_HPP_DEFAULT_DISPATCHER.init(device), before any other thread records commands.
 void Install();
 
-// The render scheduler's command buffer was begun: commands recorded into it are routed from now
-// on, until vkEndCommandBuffer. The calling thread is the one that records (Vulkan requires
-// recording into one command buffer to be externally synchronized).
-void Route(vk::CommandBuffer buffer);
-
-// After the last command buffer was submitted and waited for: stops the worker thread.
+// Stops the worker. Call once the renderer is gone, before the device is.
 void Shutdown();
 
-// The routed buffer is begun, ended and
-// submitted by the worker, so the recording thread never waits for it at a command-buffer boundary. The buffer is
-// routed before it is begun; queue calls of other threads first call SyncQueue.
-[[nodiscard]] bool AsyncSubmit() noexcept;
+// Commands recorded into `buffer` go to the ring from now on, until vkEndCommandBuffer. The calling
+// thread is the one that records.
+void Route(vk::CommandBuffer buffer);
 
-// Every queue call outside the render scheduler (present, overlay, bindless init,
-// readback submits) calls this BEFORE it takes the queue lock: it waits until the worker made every render
-// submission enqueued so far (the worker takes that lock to submit; a later batch waiting for a timeline value
-// of an earlier, not yet submitted batch on the same queue would never run). A no-op otherwise.
+// The worker calls `submit` with a copy of `data`, after everything appended before.
+void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t bytes);
+
+// Waits until the worker made every submission appended so far. Queue calls that rely on them, by
+// order on the queue or by a semaphore they signal, call this BEFORE they take the queue mutex,
+// which the worker takes to submit.
 void SyncQueue();
 
-// The worker calls `call` with a copy of `bytes` of `blob`, after everything appended before (the recording thread
-// only). Made visible to the worker at once.
-void EnqueueCall(void (*call)(const void* blob), const void* blob, size_t bytes);
+// Before a library records into `buffer` with driver functions of its own.
+void DrainForDirect(vk::CommandBuffer buffer);
 
-// The record packets (step 1 of option O1): room for `bytes` of data of
-// one call the worker makes on `buffer` after everything appended before it (the recording thread only). Null when
-// commands of `buffer` go straight to the driver (no worker, or another buffer): the caller then makes the call itself.
-// Otherwise the caller fills the bytes and calls CommitCall; `call` gets them and makes its Vulkan calls through the
-// dispatcher, which on the worker go straight to the driver. No other command may be recorded in between.
-[[nodiscard]] void* ReserveCall(vk::CommandBuffer buffer, size_t bytes);
-void                CommitCall(void (*call)(const void* blob));
-
-// The record packets (recordPackets.h): whether the commands of `buffer` recorded by the calling thread now are
-// made by the recording thread (the worker runs, `buffer` is routed, the caller is not the worker). No side effects.
-[[nodiscard]] bool RecordedByWorker(vk::CommandBuffer buffer) noexcept;
-
-// The record packets: descriptor writes into a set the recording thread binds (the bindless set), from any thread.
-// They are copied (the writes and the infos their type reads) into a queue in call order; the recording side moves the
-// queue into the ring before its next packet, so the recording thread makes them after every command appended before
-// that point and before every command appended after it (in particular the commit that binds the set and the submission
-// of the command buffer). False when the queue is not used (no recording thread with submissions, or it stopped): the
-// caller makes the call itself. A write with a pNext chain or a descriptor type the ring does not copy ends the emulator.
-[[nodiscard]] bool QueueDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes);
-
-// Before a resource is destroyed that is not owned by the dispatcher's functions (VMA's buffers and
-// images): waits until the worker has recorded everything appended so far, since an appended
-// command may still name the resource. Cheap when the flag is off.
+// Before a resource is destroyed other than through the dispatcher (VMA's buffers and images): an
+// appended command may still name it. Not under the queue mutex, as any vkDestroy*.
 inline void DrainBeforeDestroy() {
 	if (detail::g_active) {
 		detail::DrainBeforeDestroySlow();
 	}
 }
+
+// While one lives, what the calling thread destroys was released by a tick that finished, so the
+// worker has passed every command that names it, and destroying waits for nothing.
+class FinishedWork {
+public:
+	explicit FinishedWork(bool finished = true);
+	~FinishedWork();
+	KYTY_CLASS_NO_COPY(FinishedWork);
+
+private:
+	bool m_outer;
+};
+
+// The counters since the last call. On the recording thread.
+void Print(FILE* out, double seconds, uint64_t frames);
 
 } // namespace Libs::Graphics::CommandRecorder
 

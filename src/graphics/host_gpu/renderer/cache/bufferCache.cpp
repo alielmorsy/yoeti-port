@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -205,6 +206,7 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 		const vk::FenceCreateInfo fence_info {};
 		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &fence),
 		                     "create BDA page table fence");
+		CommandRecorder::SyncQueue();
 		{
 			Common::LockGuard lock(m_graphics.queue_mutex);
 			RequireVulkanSuccess(m_graphics.queue.bindSparse(1, &info, fence),
@@ -425,6 +427,10 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	}
 	auto& stats = PerfDiag::GetStats();
 	(finished ? stats.finished_copies : stats.unfinished_copies).fetch_add(1, std::memory_order_relaxed);
+	if (!finished) {
+		// A queue that waits for a tick not submitted yet is valid, but froze RTX 50 cards elsewhere.
+		CommandRecorder::SyncQueue();
+	}
 	// The semaphore wait also makes the finished graphics-queue writes visible to the copy.
 	const auto                            master = m_scheduler.GetMasterSemaphore().Handle();
 	const vk::PipelineStageFlags          stage  = vk::PipelineStageFlagBits::eTransfer;

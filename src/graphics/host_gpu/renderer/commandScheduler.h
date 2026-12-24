@@ -199,6 +199,7 @@ private:
 	bool                                     m_pool_reuse      = false;
 	bool                                     m_parallel_cp     = false;
 	bool                                     m_early_submit    = false;
+	bool                                     m_recorded        = false; // By the CommandRecorder.
 	uint64_t                                 m_work_tick       = 0; // Tick m_work counts for.
 	uint32_t                                 m_work            = 0; // Draws and dispatches.
 	CommandPool                              m_command_pool;

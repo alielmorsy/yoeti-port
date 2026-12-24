@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
@@ -267,6 +268,7 @@ void RenderContext::RunGarbageCollector() {
 	double diag_sec = 0.0;
 	if (PerfDiag::TakePrintInterval(diag_sec)) {
 		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
+		CommandRecorder::Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
 		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);
 		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
 		const uint32_t heap_count = m_graphics.GetHeapUsage(heaps);

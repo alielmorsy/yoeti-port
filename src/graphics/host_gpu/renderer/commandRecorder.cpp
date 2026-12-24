@@ -1,37 +1,26 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
-#include "graphics/host_gpu/queueLockSite.h"
-#include "graphics/host_gpu/graphicContext.h" // TexMoveCheck (texture relocation's stale-view guard)
 
-#include "common/threads.h"
 #include "common/assert.h"
-#include "common/common.h"
-#include "common/emulatorConfig.h"
-#include "common/envRead.h"
 #include "common/profiler.h"
-#include "graphics/host_gpu/renderer/perfCounters.h"
-#include "graphics/host_gpu/renderer/gpuTimer.h"
-#include "graphics/host_gpu/renderer/recordPackets.h"
+#include "common/threads.h"
 
-#include <mutex>
-#include <optional>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <new>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
-// The render scheduler's Vulkan commands are copied into a ring and recorded
-// by a worker thread. See commandRecorder.h for the overview; this file holds the details.
+// From Erlou93/KytyPS5-Yotei 68990911 (GPL-2.0), without its record packets, queued descriptor
+// writes and traces. See commandRecorder.h for the overview; this file holds the details.
 //
-// Which calls go where (the dispatcher members are replaced once, in Install, and never again):
+// Which calls go where (the dispatcher members are replaced in Install):
 // - Serialized (KYTY_RECORD_CUSTOM_HOOKS and KYTY_RECORD_POD_HOOKS): every command the renderer
 //   records, into the routed command buffer, is copied into the ring and later made by the worker with
 //   the real function pointer. Arguments are copied by value; arrays and structs they point to are
@@ -41,17 +30,16 @@
 //   every hook calls the driver directly: one relaxed load and a compare.
 // - All other vkCmd* functions (KYTY_RECORD_FALLBACK_HOOKS, one per remaining dispatcher member) into
 //   the routed buffer: drain the ring, then call the driver directly.
-// - vkBeginCommandBuffer/vkResetCommandBuffer on the routed buffer drain first. vkEndCommandBuffer on it
-//   drains, ends the buffer (the caller sees the real result) and stops routing it.
+// - vkBeginCommandBuffer and vkEndCommandBuffer on the routed buffer are packets too, since the worker
+//   uses the pool; the end stops routing. A failure ends the emulator on the worker.
 // - Pool and destroy calls (KYTY_RECORD_POOL_HOOKS, KYTY_RECORD_DESTROY_HOOKS, and the VMA destroy
-//   sites through DrainBeforeDestroy) drain what is published: an appended command may still name the
-//   object. Vulkan only allows that after the commands finished, but nothing here relies on it.
+//   sites through DrainBeforeDestroy) drain what is published: the worker may be using the pool, and
+//   an appended command may still name the object.
 //
-// The worker never submits, presents, waits for a fence or takes a lock of the emulator: it only calls
-// vkCmd* functions with arguments out of the ring. A thread waits for it only before ending a routed
-// buffer, before direct commands, before destroying and when the ring is full, and the worker never
-// waits for such a thread, so the waits end whenever the driver returns from the recorded calls.
-// A wait that lasts more than a few seconds prints a RECORD_THREAD warning with the ring positions.
+// The worker takes one lock, the queue mutex, to submit. So nothing that waits for the ring may hold
+// it: not SyncQueue, and none of the pool and destroy calls. The worker waits for no other thread, so
+// the waits end whenever the driver returns. A wait that lasts more than a few seconds prints a
+// RECORD_THREAD warning with the ring positions.
 
 namespace Libs::Graphics::CommandRecorder {
 
@@ -65,28 +53,25 @@ using Clock = std::chrono::steady_clock;
 
 // Why a thread waited for the ring (counted in the RECORD_THREAD line).
 enum class Reason : uint8_t {
-	End,         // vkEndCommandBuffer on the routed buffer
-	Fallback,    // a command nothing serializes, or begin/reset of the routed buffer
+	Fallback,    // a command nothing serializes, or a reset of the routed buffer
 	Destroy,     // a resource is destroyed
 	Pool,        // a command pool call
 	Space,       // the ring was full
 	Unsupported, // a serialized command with a shape that is not copied
-	Shutdown,
-	Other,
-	Queue,       // another queue call (present, overlay or readback submits, idle waits) waits for the ring
+	Direct,      // a library records into the routed buffer
+	Queue,       // another queue call needs the submissions made before it
 	Count,
 };
 
 constexpr std::array<const char*, static_cast<size_t>(Reason::Count)> ReasonNames {
-    "end", "fallback", "destroy", "pool", "space", "unsupported", "shutdown", "other", "queue"};
+    "fallback", "destroy", "pool", "space", "unsupported", "direct", "queue"};
 
 constexpr size_t   RingBytes    = size_t {32} << 20u;
 constexpr size_t   MaxPacket    = RingBytes / 8u; // Larger calls are made directly.
 constexpr size_t   Align        = 16;
 constexpr size_t   ClosureMax   = 96;   // The largest closure (static_assert in Packet::Commit).
 constexpr uint64_t PublishBytes = 4096; // Appended bytes that are published without a draw or dispatch.
-constexpr auto     SpinTime     = std::chrono::microseconds(1500); // How long the recording worker busy-waits before it sleeps.
-constexpr auto     ReportEvery  = std::chrono::seconds(5);
+constexpr auto     SpinTime     = std::chrono::microseconds(1500); // How long the worker busy-waits before it sleeps.
 constexpr auto     StallWarning = std::chrono::seconds(3);
 
 // A packet: this header, copies of the arrays and structs the call points to, then the closure that
@@ -108,72 +93,21 @@ template <typename T>
 	return HeaderBytes + array_bytes + ClosureMax <= MaxPacket;
 }
 
-// Statistics only: a single writer in practice (the recording thread), so no atomic read-modify-write.
-void Bump(std::atomic<uint64_t>& counter, uint64_t amount = 1) noexcept {
-	counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
-}
-
 [[nodiscard]] const void* ThreadToken() noexcept {
 	static thread_local char token;
 	return &token;
 }
 
-// The worker's thread token (null before it starts): queue calls made by the worker itself do not wait for it.
-std::atomic<const void*> g_worker_token {nullptr};
-
-// Set while the worker replays packets: commands it makes are not routed again.
-thread_local bool t_replaying = false;
-class ReplayScope {
-public:
-	ReplayScope() noexcept: m_outer(t_replaying) { t_replaying = true; }
-	~ReplayScope() { t_replaying = m_outer; }
-	KYTY_CLASS_NO_COPY(ReplayScope);
-
-private:
-	bool m_outer;
-};
-
-// Based on chenxiao07/KytyPS5 v20261020b (vulkan-recording.h), GPL-2.0 (commit 030c2a412).
-// The record packets (recordPackets.h): descriptor writes of the bindless set, queued by any thread in call order
-// (QueueDescriptorWrites) and moved into the ring by the recording side before its next packet (FlushQueuedWritesIfAny),
-// so that only the recording thread updates the set. A write keeps its struct with the info pointers cleared; the infos
-// its descriptor type reads are kept in `infos` at `info`.
-struct QueuedWrite {
-	VkWriteDescriptorSet write {};
-	size_t               info  = 0;
-	uint32_t             bytes = 0;
-	uint8_t              kind  = 0; // 0: pImageInfo, 1: pBufferInfo, 2: pTexelBufferView
-};
-struct WriteQueue {
-	std::mutex               mutex;
-	VkDevice                 device = nullptr;
-	std::vector<QueuedWrite> writes;
-	std::vector<uint8_t>     infos;
-	std::atomic<uint32_t>    count {0}; // writes queued and not moved yet (the recording side's cheap check)
-	std::atomic<uint64_t>    queued {0};
-	std::atomic<uint64_t>    flushes {0};
-	uint64_t                 reported_queued  = 0; // the report's last values (the recording side only)
-	uint64_t                 reported_flushes = 0;
-};
-WriteQueue g_write_queue;
-// Set while the recording side moves the queue into the ring (the packets it makes do not move it again).
-thread_local bool t_flushing_writes = false;
-// The recording side, before it appends a packet (and before it drains): the queued writes go first. Defined after Packet.
-void FlushQueuedWritesSlow();
-inline void FlushQueuedWritesIfAny() {
-	if (g_write_queue.count.load(std::memory_order_acquire) != 0 && !t_flushing_writes) [[unlikely]] {
-		FlushQueuedWritesSlow();
-	}
-}
+// Set while the calling thread only destroys what a finished tick released (FinishedWork).
+thread_local bool t_finished_work = false;
 
 class Recorder {
 public:
-	Recorder(): m_ring(static_cast<uint8_t*>(::operator new(RingBytes))), m_last_report(Clock::now()) {}
+	Recorder(): m_ring(static_cast<uint8_t*>(::operator new(RingBytes))) {}
 	KYTY_CLASS_NO_COPY(Recorder);
 
-	[[nodiscard]] bool Stopped() const noexcept { return m_stopped.load(std::memory_order_acquire); }
-
 	void Start() {
+		m_stop.store(false, std::memory_order_relaxed);
 		m_thread = std::thread([this] { ConsumerMain(); });
 	}
 
@@ -199,14 +133,12 @@ public:
 	// The packet at the last Reserve is complete and `used` bytes long.
 	void Commit(size_t used) {
 		m_pending += used;
-		const uint64_t count = m_cmds.load(std::memory_order_relaxed) + 1u;
-		m_cmds.store(count, std::memory_order_relaxed);
-		Bump(m_bytes, used);
+		m_bytes += used;
 		if (m_pending - m_published >= PublishBytes) {
 			PublishPending();
 		}
-		if ((count & 63u) == 0) {
-			NoteBacklog(m_pending - m_read.load(std::memory_order_relaxed));
+		if ((++m_commands & 63u) == 0) {
+			m_max_ring = std::max(m_max_ring, m_pending - m_read.load(std::memory_order_relaxed));
 		}
 	}
 
@@ -224,69 +156,75 @@ public:
 		}
 	}
 
+	// A submission was appended. It is published at once, since a thread may wait for its tick.
+	void PublishSubmit() {
+		m_submitted.store(m_pending, std::memory_order_release);
+		PublishPending();
+	}
+
 	// Waits until everything appended is recorded.
 	void Drain(Reason reason) {
-		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
-		FlushQueuedWritesIfAny(); // the record packets: the queued descriptor writes are part of "everything"
 		PublishPending();
-		NoteBacklog(m_published - m_read.load(std::memory_order_relaxed));
 		WaitForRead(m_published, reason);
 	}
+
+	// ---- Any thread.
 
 	// Pool and destroy calls. The recording thread publishes what it appended and waits for all of it.
 	// Another thread waits only for what is published, since it cannot publish for the recording
 	// thread; an object it destroys (the renderer does that once the tick of the last use completed)
 	// is not named by the commands that are still being appended.
 	void DrainForObjects(Reason reason) {
-		// A packet's own calls (the record packets: the recording thread's descriptor heap resets its pools): the
-		// thread replaying is the one that would have to read further; what it replays was appended before the object
-		// stopped being used.
-		if (t_replaying) {
+		if (reason == Reason::Destroy && t_finished_work) {
 			return;
 		}
-		const bool recording_thread = m_owner.load(std::memory_order_relaxed) == ThreadToken();
-		if (recording_thread) {
-			// The record packets: queued descriptor writes may name the object too. Another thread cannot move them;
-			// it needs not: the objects they name are freed only after the tick they were queued in completed, and the
-			// queue is moved into the ring before that tick's submission.
-			FlushQueuedWritesIfAny();
+		if (m_owner.load(std::memory_order_relaxed) == ThreadToken()) {
 			PublishPending();
 		}
-		const uint64_t target = m_write.load(std::memory_order_acquire);
-		if (m_read.load(std::memory_order_acquire) >= target) {
-			return;
-		}
-		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
-		WaitForRead(target, reason);
+		WaitForRead(m_write.load(std::memory_order_acquire), reason);
 	}
+
+	// Waits until the worker made every submission appended so far.
+	void SyncSubmits() { WaitForRead(m_submitted.load(std::memory_order_acquire), Reason::Queue); }
 
 	void SetOwner() noexcept { m_owner.store(ThreadToken(), std::memory_order_relaxed); }
 
-	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) { m_fallbacks.push_back({name, hits, 0}); }
+	void ClearFallbacks() { m_fallbacks.clear(); }
+	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) {
+		m_fallbacks.emplace_back(name, hits);
+	}
 
-	void Report(bool is_final);
-	void Stop();
+	void Print(FILE* out, double seconds, uint64_t frames);
 
-private:
+	void Stop() {
+		Drain(Reason::Direct);
+		m_stop.store(true, std::memory_order_seq_cst);
+		Wake();
+		m_thread.join();
+	}
+
 	// ---- The worker.
 
+	// The packet being replayed is a submission: others may wait for just that, so the read position
+	// is published after it.
+	void NoteSubmitted() noexcept { m_submit_replayed = true; }
+
+private:
 	void ConsumerMain() {
 		KYTY_PROFILER_THREAD("Thread_VkRecord");
-		// The stage's core, normal priority: it spins while the ring is empty.
-		Config::ConfigureGpuStageThread(Config::GpuStageThread::Recording);
-		g_worker_token.store(ThreadToken(), std::memory_order_release);
-		uint64_t position = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// As the GPU thread: guest job threads that spin must not take its core.
+		if (!Common::Thread::SetCurrentPriorityHighest()) {
+			Log::WriteToConsoleAndLog("GPU: could not raise the recording thread priority\n");
+		}
+#endif
+		uint64_t position = m_read.load(std::memory_order_relaxed);
 		for (;;) {
 			const uint64_t available = m_write.load(std::memory_order_acquire);
 			if (position != available) {
-				if (RecordBusyOn()) { // KYTY_TRACE_RECORD_BUSY (project 15 way B W0): the time spent replaying
-					const auto t0 = Clock::now();
-					position      = Replay(position, available);
-					m_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
-					                      std::memory_order_relaxed);
-				} else {
-					position = Replay(position, available);
-				}
+				const auto start = Clock::now();
+				position         = Replay(position, available);
+				m_replay_ns.fetch_add(Nanoseconds(start), std::memory_order_relaxed);
 				continue;
 			}
 			if (m_stop.load(std::memory_order_acquire)) {
@@ -323,11 +261,9 @@ private:
 	}
 
 	// Makes the calls of the packets in [position, available) and publishes the read position (every
-	// 64 KiB while it goes, and when it is done). Returns the new position.
+	// 64 KiB while it goes, after a submission, and when it is done). Returns the new position.
 	uint64_t Replay(uint64_t position, uint64_t available) {
-		// A packet's own Vulkan calls (CommitCall packets call the dispatcher) go straight to the driver.
-		const ReplayScope replaying;
-		uint64_t          stored = position;
+		uint64_t stored = position;
 		while (position != available) {
 			const uint8_t* start  = m_ring + position % RingBytes;
 			const Header   header = *reinterpret_cast<const Header*>(start);
@@ -339,7 +275,8 @@ private:
 				header.run(start + header.closure_offset);
 				position += header.size;
 			}
-			if (position - stored >= 65536u) {
+			if (position - stored >= 65536u || m_submit_replayed) {
+				m_submit_replayed = false;
 				m_read.store(position, std::memory_order_release);
 				stored = position;
 			}
@@ -364,45 +301,32 @@ private:
 		if (m_pending + bytes - m_cached_read <= RingBytes) {
 			return;
 		}
-		WaitForSpaceSlow(bytes);
-	}
-
-	void WaitForSpaceSlow(size_t bytes) {
-		KYTY_PROFILER_BLOCK("RecordThread::RingFull");
-		m_drains[static_cast<size_t>(Reason::Space)].fetch_add(1, std::memory_order_relaxed);
 		// The worker frees only what it can see.
 		PublishPending();
-		NoteBacklog(m_pending - m_cached_read);
-		const auto start = Clock::now();
 		WaitUntil(
 		    [&] {
 			    m_cached_read = m_read.load(std::memory_order_acquire);
 			    return m_pending + bytes - m_cached_read <= RingBytes;
 		    },
 		    Reason::Space);
-		AddWait(start);
 	}
 
 	void WaitForRead(uint64_t target, Reason reason) {
-		if (m_read.load(std::memory_order_acquire) >= target) {
-			return;
+		const auto done = [&] { return m_read.load(std::memory_order_acquire) >= target; };
+		if (!done()) {
+			WaitUntil(done, reason);
 		}
-		KYTY_PROFILER_BLOCK("RecordThread::Wait");
-		const auto start = Clock::now();
-		if (m_sleeping.load(std::memory_order_seq_cst)) {
-			Wake();
-		}
-		WaitUntil([&] { return m_read.load(std::memory_order_acquire) >= target; }, reason);
-		AddWait(start);
-		if (GpuTimer::Enabled() && GpuTimer::TimelineCpuActive()) GpuTimer::NoteCpuWait('r', start); // KYTY_TRACE_GPU_TIMELINE
 	}
 
 	// Spins, then yields. A worker that went to sleep is woken again now and then; a wait that goes on
-	// is reported (the worker waits for no one, so it means the driver does not return).
+	// is reported.
 	template <typename Done>
 	void WaitUntil(Done&& done, Reason reason) {
-		auto     next_warning = Clock::now() + StallWarning;
-		uint32_t spins        = 0;
+		KYTY_PROFILER_BLOCK("RecordThread::Wait");
+		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+		const auto start        = Clock::now();
+		auto       next_warning = start + StallWarning;
+		uint32_t   spins        = 0;
 		while (!done()) {
 			if (++spins < 256u) {
 				_mm_pause();
@@ -413,47 +337,25 @@ private:
 				if (m_sleeping.load(std::memory_order_seq_cst)) {
 					Wake();
 				}
-				const auto now = Clock::now();
-				if (now >= next_warning) {
+				if (const auto now = Clock::now(); now >= next_warning) {
 					next_warning = now + StallWarning;
-					// The holder of the Vulkan queue lock (QueueLockGuard), when the worker may be blocked taking it.
-					const char*   lock_site = QueueLockSite::site.load(std::memory_order_acquire);
-					const int64_t lock_ms   = lock_site != nullptr
-					                              ? (QueueLockSite::NowNs() -
-					                                 QueueLockSite::since_ns.load(std::memory_order_relaxed)) /
-					                                    1000000
-					                              : 0;
 					std::fprintf(stderr,
 					             "RECORD_THREAD warning: still waiting for the recording thread (%s): "
-					             "read=%" PRIu64 " published=%" PRIu64 " pending=%" PRIu64 " sleeping=%d queue_lock=%s held_ms=%lld\n",
+					             "read=%" PRIu64 " published=%" PRIu64 " sleeping=%d\n",
 					             ReasonNames[static_cast<size_t>(reason)],
 					             m_read.load(std::memory_order_relaxed),
-					             m_write.load(std::memory_order_relaxed), m_pending,
-					             m_sleeping.load(std::memory_order_relaxed) ? 1 : 0, lock_site != nullptr ? lock_site : "-",
-					             static_cast<long long>(lock_ms));
+					             m_write.load(std::memory_order_relaxed),
+					             m_sleeping.load(std::memory_order_relaxed) ? 1 : 0);
 				}
 			}
 		}
+		m_wait_ns.fetch_add(Nanoseconds(start), std::memory_order_relaxed);
 	}
 
-	void AddWait(Clock::time_point start) {
-		m_wait_us.fetch_add(
-		    static_cast<uint64_t>(
-		        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()),
-		    std::memory_order_relaxed);
+	[[nodiscard]] static uint64_t Nanoseconds(Clock::time_point start) {
+		return static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
 	}
-
-	void NoteBacklog(uint64_t bytes) {
-		if (bytes > m_max_ring.load(std::memory_order_relaxed)) {
-			m_max_ring.store(bytes, std::memory_order_relaxed);
-		}
-	}
-
-	struct FallbackEntry {
-		const char*            name;
-		std::atomic<uint64_t>* hits;
-		uint64_t               reported;
-	};
 
 	uint8_t* const m_ring;
 
@@ -462,43 +364,33 @@ private:
 	uint64_t                 m_pending     = 0; // Bytes appended; the ring position of the next packet.
 	uint64_t                 m_published   = 0; // The value last stored into m_write.
 	uint64_t                 m_cached_read = 0; // The last m_read seen.
+	uint64_t                 m_commands    = 0; // Since the last Print, as the two below.
+	uint64_t                 m_bytes       = 0;
+	uint64_t                 m_max_ring    = 0; // The most the worker was behind, where it was looked at.
 	std::atomic<const void*> m_owner {nullptr}; // The thread that last called Route.
-	std::atomic<uint64_t>    m_cmds {0};
-	std::atomic<uint64_t>    m_bytes {0};
 	uint8_t                  m_pad0[64] {};
 
 	// 2. what the recording side changes once a batch and the worker polls while it waits,
-	std::atomic<uint64_t> m_write {0};         // Bytes published.
-	std::atomic<bool>     m_sleeping {false};  // The worker is about to wait on m_signal, or does.
+	std::atomic<uint64_t> m_write {0};     // Bytes published.
+	std::atomic<uint64_t> m_submitted {0}; // The end of the last submission appended.
+	std::atomic<bool>     m_sleeping {false}; // The worker is about to wait on m_signal, or does.
 	std::atomic<uint32_t> m_signal {0};
 	std::atomic<bool>     m_stop {false};
-	std::atomic<bool>     m_stopped {false};
 	uint8_t               m_pad1[64] {};
 
 	// 3. what the worker changes as it goes.
 	std::atomic<uint64_t> m_read {0}; // Bytes recorded.
+	bool                  m_submit_replayed = false;
 	uint8_t               m_pad2[64] {};
 
 	std::thread m_thread;
 
-	// Statistics.
-	std::atomic<uint64_t> m_wakes {0};
-	std::atomic<uint64_t> m_wait_us {0};
-	std::atomic<uint64_t> m_replay_ns {0}; // KYTY_TRACE_RECORD_BUSY
-	uint64_t              m_last_replay_ns = 0;
-	static bool           RecordBusyOn() {
-        static const bool on = std::getenv("KYTY_TRACE_RECORD_BUSY") != nullptr;
-        return on;
-	}
-	std::atomic<uint64_t> m_max_ring {0};
+	// Statistics since the last Print.
+	std::atomic<uint64_t>                                                m_wakes {0};
+	std::atomic<uint64_t>                                                m_wait_ns {0};
+	std::atomic<uint64_t>                                                m_replay_ns {0};
 	std::array<std::atomic<uint64_t>, static_cast<size_t>(Reason::Count)> m_drains {};
-	std::vector<FallbackEntry>                                            m_fallbacks;
-	Clock::time_point m_last_report;
-	uint64_t          m_last_cmds  = 0;
-	uint64_t          m_last_bytes = 0;
-	uint64_t          m_last_wakes = 0;
-	uint64_t          m_last_wait  = 0;
-	std::array<uint64_t, static_cast<size_t>(Reason::Count)> m_last_drains {};
+	std::vector<std::pair<const char*, std::atomic<uint64_t>*>>          m_fallbacks;
 };
 
 Recorder* g_recorder = nullptr;
@@ -507,122 +399,42 @@ Recorder* g_recorder = nullptr;
 std::atomic<VkCommandBuffer> g_routed {nullptr};
 
 [[nodiscard]] inline bool IsRouted(VkCommandBuffer buffer) noexcept {
-	const bool routed = buffer != nullptr && buffer == g_routed.load(std::memory_order_relaxed) && !t_replaying;
-	return routed;
+	return buffer != nullptr && buffer == g_routed.load(std::memory_order_relaxed);
 }
 
-void Recorder::Report(bool is_final) {
-	const auto now = Clock::now();
-	if (!is_final && (now - m_last_report < ReportEvery || !Common::EnvRead::PerfLines())) {
-		return;
+void Recorder::Print(FILE* out, double seconds, uint64_t frames) {
+	const double per_frame = 1.0 / static_cast<double>(std::max<uint64_t>(frames, 1));
+	const auto   take      = [&](std::atomic<uint64_t>& counter) {
+        return static_cast<double>(counter.exchange(0, std::memory_order_relaxed)) * per_frame;
+	};
+	const double replay_ms = take(m_replay_ns) / 1e6;
+	std::fprintf(out,
+	             "  RECORD_THREAD: %.0f commands and %.1f KB/frame, %.2f ms/frame busy (%.0f%%) | "
+	             "waits %.2f ms/frame, per frame:",
+	             static_cast<double>(m_commands) * per_frame,
+	             static_cast<double>(m_bytes) * per_frame / 1024.0, replay_ms,
+	             replay_ms / per_frame / seconds / 10.0, take(m_wait_ns) / 1e6);
+	for (size_t i = 0; i < m_drains.size(); ++i) {
+		std::fprintf(out, " %s=%.2f", ReasonNames[i], take(m_drains[i]));
 	}
-	const double seconds = std::chrono::duration<double>(now - m_last_report).count();
-	m_last_report        = now;
-
-	const uint64_t cmds  = m_cmds.load(std::memory_order_relaxed);
-	const uint64_t bytes = m_bytes.load(std::memory_order_relaxed);
-	const uint64_t wakes = m_wakes.load(std::memory_order_relaxed);
-	const uint64_t wait  = m_wait_us.load(std::memory_order_relaxed);
-	std::array<uint64_t, static_cast<size_t>(Reason::Count)> drains {};
-	for (size_t i = 0; i < drains.size(); ++i) {
-		drains[i] = m_drains[i].load(std::memory_order_relaxed);
-	}
-	// "cmds" and "bytes" are packets and ring bytes appended in the last interval; max_ring is the
-	// most the worker was behind (bytes appended and not yet recorded) at the points where it was
-	// looked at, in that interval.
-	std::fprintf(stderr,
-	             "RECORD_THREAD%s s=%.1f cmds=%" PRIu64 " bytes=%" PRIu64 " drains(end=%" PRIu64
-	             " fallback=%" PRIu64 " destroy=%" PRIu64 " pool=%" PRIu64 " space=%" PRIu64
-	             " unsupported=%" PRIu64 " shutdown=%" PRIu64 " other=%" PRIu64 ") wait_ms=%.1f wakes=%" PRIu64
-	             " max_ring=%" PRIu64 " total_cmds=%" PRIu64 "\n",
-	             is_final ? " final" : "", seconds, cmds - m_last_cmds, bytes - m_last_bytes,
-	             drains[0] - m_last_drains[0], drains[1] - m_last_drains[1],
-	             drains[2] - m_last_drains[2], drains[3] - m_last_drains[3],
-	             drains[4] - m_last_drains[4], drains[5] - m_last_drains[5],
-	             drains[6] - m_last_drains[6], drains[7] - m_last_drains[7],
-	             static_cast<double>(wait - m_last_wait) / 1000.0, wakes - m_last_wakes,
-	             m_max_ring.exchange(0, std::memory_order_relaxed), cmds);
-	if (RecordBusyOn()) {
-		const uint64_t replay = m_replay_ns.load(std::memory_order_relaxed);
-		std::fprintf(stderr, "RECORD_BUSY s=%.1f replay_ms=%.1f busy=%.1f%%\n", seconds, static_cast<double>(replay - m_last_replay_ns) / 1e6,
-		             seconds > 0 ? 100.0 * static_cast<double>(replay - m_last_replay_ns) / 1e9 / seconds : 0.0);
-		m_last_replay_ns = replay;
-	}
-	m_last_cmds   = cmds;
-	m_last_bytes  = bytes;
-	m_last_wakes  = wakes;
-	m_last_wait   = wait;
-	m_last_drains = drains;
-	{ // the record packets: the RECORD_PACKETS line, with the descriptor-write queue's counters of the interval.
-		auto&          q       = g_write_queue;
-		const uint64_t queued  = q.queued.load(std::memory_order_relaxed);
-		const uint64_t flushes = q.flushes.load(std::memory_order_relaxed);
-		RecordPackets::Report(seconds, queued - q.reported_queued, flushes - q.reported_flushes);
-		q.reported_queued  = queued;
-		q.reported_flushes = flushes;
-	}
-
-	// The unserialized commands that were recorded most since the last line: candidates for a hook.
-	const FallbackEntry* top[3] = {};
-	uint64_t             top_n[3] = {};
-	for (auto& entry: m_fallbacks) {
-		const uint64_t n = entry.hits->load(std::memory_order_relaxed) - entry.reported;
-		for (size_t slot = 0; n != 0 && slot < 3; ++slot) {
-			if (n > top_n[slot]) {
-				for (size_t move = 2; move > slot; --move) {
-					top[move]   = top[move - 1];
-					top_n[move] = top_n[move - 1];
-				}
-				top[slot]   = &entry;
-				top_n[slot] = n;
-				break;
-			}
+	std::fprintf(out, " | wakes=%.1f max_ring=%.1f KB\n", take(m_wakes),
+	             static_cast<double>(m_max_ring) / 1024.0);
+	m_commands = m_bytes = m_max_ring = 0;
+	// The unserialized commands: candidates for a hook.
+	for (const auto& [name, hits]: m_fallbacks) {
+		if (hits->load(std::memory_order_relaxed) != 0) {
+			std::fprintf(out, "    fallback %s=%.2f/frame\n", name, take(*hits));
 		}
 	}
-	if (top[0] != nullptr) {
-		std::fprintf(stderr, "RECORD_THREAD fallback_top");
-		for (size_t slot = 0; slot < 3 && top[slot] != nullptr; ++slot) {
-			std::fprintf(stderr, " %s=%" PRIu64, top[slot]->name, top_n[slot]);
-		}
-		std::fprintf(stderr, "\n");
-	}
-	for (auto& entry: m_fallbacks) {
-		entry.reported = entry.hits->load(std::memory_order_relaxed);
-	}
-}
-
-void Recorder::Stop() {
-	if (m_stopped.load(std::memory_order_acquire)) {
-		return;
-	}
-	FlushQueuedWritesIfAny(); // the record packets: the last queued descriptor writes are made too
-	// Everything appended is recorded first; nothing is appended any more (the last buffer was
-	// ended and submitted), but a caller that appended after all gets the same wait.
-	m_drains[static_cast<size_t>(Reason::Shutdown)].fetch_add(1, std::memory_order_relaxed);
-	PublishPending();
-	WaitForRead(m_published, Reason::Shutdown);
-	m_stop.store(true, std::memory_order_seq_cst);
-	Wake();
-	if (m_thread.joinable()) {
-		m_thread.join();
-	}
-	m_stopped.store(true, std::memory_order_release);
-	Report(true);
 }
 
 // ---- Packets.
-
-// The record packets: the queued descriptor writes go into the ring before the packet that is reserved now.
-[[nodiscard]] uint8_t* ReserveAfterQueuedWrites(size_t bytes) {
-	FlushQueuedWritesIfAny();
-	return g_recorder->Reserve(bytes);
-}
 
 class Packet {
 public:
 	// Room for `array_bytes` of copied arrays and structs (a sum of ArrayBytes) and the closure.
 	explicit Packet(size_t array_bytes)
-	    : m_start(ReserveAfterQueuedWrites(HeaderBytes + array_bytes + ClosureMax)),
+	    : m_start(g_recorder->Reserve(HeaderBytes + array_bytes + ClosureMax)),
 	      m_next(m_start + HeaderBytes), m_end(m_start + HeaderBytes + array_bytes) {}
 	KYTY_CLASS_NO_COPY(Packet);
 
@@ -636,14 +448,6 @@ public:
 		std::memcpy(static_cast<void*>(target), static_cast<const void*>(source),
 		            sizeof(T) * static_cast<size_t>(count));
 		m_next += ArrayBytes<T>(count);
-		EXIT_IF(m_next > m_end);
-		return target;
-	}
-
-	// Room for `count` bytes the caller fills (ReserveCall).
-	[[nodiscard]] uint8_t* Take(uint32_t count) {
-		auto* target = m_next;
-		m_next += ArrayBytes<uint8_t>(count);
 		EXIT_IF(m_next > m_end);
 		return target;
 	}
@@ -669,68 +473,6 @@ private:
 	uint8_t* m_next;
 	uint8_t* m_end;
 };
-
-// The record packets: the queued descriptor writes, in their order, as packets of the recording thread's
-// vkUpdateDescriptorSets (as many writes per packet as fit). The recording side only.
-void FlushQueuedWritesSlow() {
-	if (g_recorder == nullptr || g_recorder->Stopped()) {
-		return; // Shutdown: Stop moved the queue before it stopped; nothing records any more.
-	}
-	auto&                                        q = g_write_queue;
-	static thread_local std::vector<QueuedWrite> writes;
-	static thread_local std::vector<uint8_t>     infos;
-	VkDevice                                     device = nullptr;
-	{
-		std::lock_guard lock(q.mutex);
-		writes.swap(q.writes);
-		infos.swap(q.infos);
-		q.writes.clear();
-		q.infos.clear();
-		device = q.device;
-		q.count.store(0, std::memory_order_relaxed);
-	}
-	if (writes.empty()) {
-		return;
-	}
-	t_flushing_writes = true;
-	const PFN_vkUpdateDescriptorSets update = VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSets;
-	EXIT_IF(update == nullptr || device == nullptr);
-	size_t first = 0;
-	while (first < writes.size()) {
-		// As many writes as fit one packet (at least one).
-		size_t last  = first;
-		size_t bytes = 0;
-		for (; last < writes.size(); ++last) {
-			const size_t add = ArrayBytes<VkWriteDescriptorSet>(1) + ArrayBytes<uint8_t>(writes[last].bytes);
-			if (last > first && !Fits(bytes + add)) break;
-			bytes += add;
-		}
-		EXIT_IF(!Fits(bytes));
-		const auto n = static_cast<uint32_t>(last - first);
-		Packet     packet(bytes);
-		auto*      out =
-		    reinterpret_cast<VkWriteDescriptorSet*>(packet.Take(static_cast<uint32_t>(sizeof(VkWriteDescriptorSet) * n)));
-		for (size_t k = first; k < last; ++k) {
-			const auto& entry = writes[k];
-			auto&       copy  = out[k - first];
-			copy              = entry.write;
-			uint8_t* info     = packet.Take(entry.bytes);
-			std::memcpy(info, infos.data() + entry.info, entry.bytes);
-			switch (entry.kind) {
-				case 0: copy.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(info); break;
-				case 1: copy.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(info); break;
-				default: copy.pTexelBufferView = reinterpret_cast<const VkBufferView*>(info); break;
-			}
-		}
-		const VkWriteDescriptorSet* copies = out;
-		packet.Commit([=] { update(device, n, copies, 0, nullptr); });
-		first = last;
-	}
-	q.flushes.fetch_add(1, std::memory_order_relaxed);
-	writes.clear();
-	infos.clear();
-	t_flushing_writes = false;
-}
 
 // A draw or dispatch ends a batch the worker may start on.
 void PublishBatch() {
@@ -803,6 +545,7 @@ template <typename T>
 	X(vkCmdDrawMeshTasksEXT, true)                                                                 \
 	X(vkCmdDrawMeshTasksIndirectEXT, true)                                                         \
 	X(vkCmdDispatch, true)                                                                         \
+	X(vkCmdDispatchBase, true)                                                                     \
 	X(vkCmdDispatchIndirect, true)                                                                 \
 	X(vkCmdFillBuffer, false)                                                                      \
 	X(vkCmdWriteTimestamp, false)                                                                  \
@@ -811,6 +554,8 @@ template <typename T>
 	X(vkCmdBeginQuery, false)                                                                      \
 	X(vkCmdEndQuery, false)                                                                        \
 	X(vkCmdEndConditionalRenderingEXT, false)                                                      \
+	X(vkCmdSetCullMode, false)                                                                     \
+	X(vkCmdSetFrontFace, false)                                                                    \
 	X(vkCmdSetLineWidth, false)                                                                    \
 	X(vkCmdSetDepthBias, false)                                                                    \
 	X(vkCmdSetDepthBiasEnable, false)                                                              \
@@ -848,7 +593,8 @@ template <typename T>
 	X(vkResetDescriptorPool)                                                                       \
 	X(vkFreeDescriptorSets)                                                                        \
 	X(vkFreeMemory)                                                                                \
-	X(vkDestroyQueryPool)
+	X(vkDestroyQueryPool)                                                                          \
+	X(vkDestroyAccelerationStructureKHR)
 
 #include "graphics/host_gpu/renderer/commandRecorderFallbacks.inc"
 
@@ -925,7 +671,7 @@ VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCom
 			Packet                         packet(0);
 			packet.Commit([=] {
 				const VkResult result = g_real.vkBeginCommandBuffer(buffer, &copy);
-				EXIT_IF(result != VK_SUCCESS);
+				EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 			});
 			return VK_SUCCESS;
 		}
@@ -935,13 +681,13 @@ VkResult VKAPI_PTR Hook_vkBeginCommandBuffer(VkCommandBuffer buffer, const VkCom
 }
 
 // Commands recorded after the end (invalid for Vulkan anyway) are not routed. The end is a packet (the worker ends the
-// buffer and then submits it, see EnqueueCall); the caller does not wait, and a failure ends the emulator on the worker.
+// buffer and then submits it, see EnqueueSubmit); the caller does not wait, and a failure ends the emulator on the worker.
 VkResult VKAPI_PTR Hook_vkEndCommandBuffer(VkCommandBuffer buffer) {
 	if (IsRouted(buffer)) {
 		Packet packet(0);
 		packet.Commit([=] {
 			const VkResult result = g_real.vkEndCommandBuffer(buffer);
-			EXIT_IF(result != VK_SUCCESS);
+			EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 		});
 		g_routed.store(nullptr, std::memory_order_release);
 		return VK_SUCCESS;
@@ -1144,7 +890,7 @@ void VKAPI_PTR Hook_vkCmdUpdateBuffer(VkCommandBuffer buffer, VkBuffer destinati
 				return;
 			}
 		}
-		g_recorder->Drain(Reason::Fallback); // as the fallback hook did
+		Unsupported();
 	}
 	g_real.vkCmdUpdateBuffer(buffer, destination, offset, size, data);
 }
@@ -1459,51 +1205,40 @@ void VKAPI_PTR Hook_vkCmdSetColorWriteEnableEXT(VkCommandBuffer buffer, uint32_t
 
 // ---- Install.
 
-struct HookedNames {
-	std::vector<const char*> names;
-};
-HookedNames g_hooked;
-
-[[nodiscard]] bool IsHooked(const char* name) {
-	for (const char* hooked: g_hooked.names) {
-		if (std::strcmp(hooked, name) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
 } // namespace
 
 namespace detail {
 
 void DrainBeforeDestroySlow() {
-	if (g_recorder != nullptr) {
-		g_recorder->DrainForObjects(Reason::Destroy);
-	}
+	g_recorder->DrainForObjects(Reason::Destroy);
 }
 
 } // namespace detail
 
+FinishedWork::FinishedWork(bool finished): m_outer(t_finished_work) {
+	t_finished_work |= finished;
+}
+
+FinishedWork::~FinishedWork() {
+	t_finished_work = m_outer;
+}
+
 void Install() {
-	if (g_recorder != nullptr) {
-		return;
+	EXIT_IF(detail::g_active);
+	if (g_recorder == nullptr) {
+		g_recorder = new Recorder(); // Kept for the process, as the hooks are.
 	}
 	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
-	if (d.vkBeginCommandBuffer == nullptr || d.vkEndCommandBuffer == nullptr ||
-	    d.vkResetCommandBuffer == nullptr || d.vkQueueSubmit == nullptr) {
-		std::fprintf(stderr, "RECORD_THREAD: the device functions are not loaded yet; recording stays on the calling thread\n");
-		return;
-	}
-	g_recorder = new Recorder(); // Kept for the process: the worker may outlive any owner.
+	// Another device loads the dispatcher again, which removes the hooks.
+	if (d.vkEndCommandBuffer != Hook_vkEndCommandBuffer) {
+		g_recorder->ClearFallbacks();
 
 #define KYTY_INSTALL_CUSTOM_HOOK(name)                                                             \
 	g_real.name = d.name;                                                                          \
 	if (d.name != nullptr) {                                                                       \
 		d.name = Hook_##name;                                                                      \
-		g_hooked.names.push_back(#name);                                                           \
 	}
-	KYTY_RECORD_CUSTOM_HOOKS(KYTY_INSTALL_CUSTOM_HOOK)
+		KYTY_RECORD_CUSTOM_HOOKS(KYTY_INSTALL_CUSTOM_HOOK)
 #undef KYTY_INSTALL_CUSTOM_HOOK
 
 #define KYTY_INSTALL_POD_HOOK(name, ends_batch)                                                    \
@@ -1512,193 +1247,84 @@ void Install() {
 		using Hook = PodHook<Tag, ends_batch, decltype(d.name)>;                                   \
 		Hook::real = d.name;                                                                       \
 		d.name     = Hook::Call;                                                                   \
-		g_hooked.names.push_back(#name);                                                           \
 	}
-	KYTY_RECORD_POD_HOOKS(KYTY_INSTALL_POD_HOOK)
+		KYTY_RECORD_POD_HOOKS(KYTY_INSTALL_POD_HOOK)
 #undef KYTY_INSTALL_POD_HOOK
 
-#define KYTY_INSTALL_POOL_HOOK(name)                                                               \
+#define KYTY_INSTALL_DRAIN_HOOK(name, reason)                                                      \
 	if (d.name != nullptr) {                                                                       \
 		struct Tag {};                                                                             \
-		using Hook = DrainHook<Tag, Reason::Pool, decltype(d.name)>;                               \
+		using Hook = DrainHook<Tag, reason, decltype(d.name)>;                                     \
 		Hook::real = d.name;                                                                       \
 		d.name     = Hook::Call;                                                                   \
-		g_hooked.names.push_back(#name);                                                           \
 	}
-	KYTY_RECORD_POOL_HOOKS(KYTY_INSTALL_POOL_HOOK)
+#define KYTY_INSTALL_POOL_HOOK(name)    KYTY_INSTALL_DRAIN_HOOK(name, Reason::Pool)
+#define KYTY_INSTALL_DESTROY_HOOK(name) KYTY_INSTALL_DRAIN_HOOK(name, Reason::Destroy)
+		KYTY_RECORD_POOL_HOOKS(KYTY_INSTALL_POOL_HOOK)
+		KYTY_RECORD_DESTROY_HOOKS(KYTY_INSTALL_DESTROY_HOOK)
 #undef KYTY_INSTALL_POOL_HOOK
-
-#define KYTY_INSTALL_DESTROY_HOOK(name)                                                            \
-	if (d.name != nullptr) {                                                                       \
-		struct Tag {};                                                                             \
-		using Hook = DrainHook<Tag, Reason::Destroy, decltype(d.name)>;                            \
-		Hook::real = d.name;                                                                       \
-		d.name     = Hook::Call;                                                                   \
-		g_hooked.names.push_back(#name);                                                           \
-	}
-	KYTY_RECORD_DESTROY_HOOKS(KYTY_INSTALL_DESTROY_HOOK)
 #undef KYTY_INSTALL_DESTROY_HOOK
-
-
+#undef KYTY_INSTALL_DRAIN_HOOK
 
 #define KYTY_INSTALL_FALLBACK_HOOK(name)                                                           \
-	if (d.name != nullptr && !IsHooked(#name)) {                                                   \
+	if (d.name != nullptr) {                                                                       \
 		struct Tag {};                                                                             \
 		using Hook = FallbackHook<Tag, decltype(d.name)>;                                          \
 		Hook::real = d.name;                                                                       \
 		d.name     = Hook::Call;                                                                   \
 		g_recorder->NoteFallback(#name, &Hook::hits);                                              \
 	}
-	KYTY_RECORD_FALLBACK_HOOKS(KYTY_INSTALL_FALLBACK_HOOK)
+		KYTY_RECORD_FALLBACK_HOOKS(KYTY_INSTALL_FALLBACK_HOOK)
 #undef KYTY_INSTALL_FALLBACK_HOOK
+	}
 
 	g_recorder->Start();
 	detail::g_active = true;
 }
 
+void Shutdown() {
+	if (detail::g_active) {
+		detail::g_active = false;
+		g_recorder->Stop();
+	}
+}
+
 void Route(vk::CommandBuffer buffer) {
-	if (g_recorder == nullptr || g_recorder->Stopped()) {
-		return;
-	}
-	static bool warned = false;
-	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkEndCommandBuffer != Hook_vkEndCommandBuffer) {
-		// The dispatcher was initialized again after Install: its functions are the driver's.
-		if (!warned) {
-			warned = true;
-			std::fprintf(stderr, "RECORD_THREAD: the dispatcher was reloaded; commands are recorded directly\n");
-		}
-		return;
-	}
 	if (g_routed.load(std::memory_order_relaxed) != nullptr) {
-		// The previous buffer was not ended through vkEndCommandBuffer.
-		g_recorder->Drain(Reason::Other);
+		// Another renderer's open buffer: its next commands go straight to the driver.
+		g_recorder->Drain(Reason::Direct);
 	}
 	g_recorder->SetOwner();
 	g_routed.store(static_cast<VkCommandBuffer>(buffer), std::memory_order_release);
-	g_recorder->Report(false);
 }
 
-bool AsyncSubmit() noexcept {
-	return detail::g_active && g_recorder != nullptr && !g_recorder->Stopped();
+void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t bytes) {
+	const auto  size = static_cast<uint32_t>(bytes);
+	Packet      packet(ArrayBytes<uint8_t>(size));
+	const auto* copy = packet.Copy(static_cast<const uint8_t*>(data), size);
+	packet.Commit([=] {
+		submit(copy);
+		g_recorder->NoteSubmitted();
+	});
+	g_recorder->PublishSubmit();
 }
 
 void SyncQueue() {
-	if (detail::g_active && g_recorder != nullptr) {
-		g_recorder->DrainForObjects(Reason::Queue);
+	if (detail::g_active) {
+		g_recorder->SyncSubmits();
 	}
 }
 
-void EnqueueCall(void (*call)(const void* blob), const void* blob, size_t bytes) {
-	EXIT_IF(g_recorder == nullptr || call == nullptr || bytes == 0 || bytes > UINT32_MAX);
-	Packet      packet(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes)));
-	const auto* copy = packet.Copy(static_cast<const uint8_t*>(blob), static_cast<uint32_t>(bytes));
-	packet.Commit([=] { call(copy); });
-	g_recorder->PublishPending();
+void DrainForDirect(vk::CommandBuffer buffer) {
+	if (IsRouted(static_cast<VkCommandBuffer>(buffer))) {
+		g_recorder->Drain(Reason::Direct);
+	}
 }
 
-namespace {
-// The packet ReserveCall opened (the recording thread only; at most one at a time).
-std::optional<Packet> g_open_call;
-uint8_t*              g_open_blob = nullptr;
-} // namespace
-
-void* ReserveCall(vk::CommandBuffer buffer, size_t bytes) {
-	if (!detail::g_active || g_recorder == nullptr || !IsRouted(static_cast<VkCommandBuffer>(buffer))) {
-		return nullptr;
+void Print(FILE* out, double seconds, uint64_t frames) {
+	if (detail::g_active) {
+		g_recorder->Print(out, seconds, frames);
 	}
-	EXIT_IF(g_open_call.has_value() || bytes == 0 || bytes > UINT32_MAX ||
-	        !Fits(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes))));
-	g_open_call.emplace(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes)));
-	g_open_blob = g_open_call->Take(static_cast<uint32_t>(bytes));
-	return g_open_blob;
-}
-
-void CommitCall(void (*call)(const void* blob)) {
-	EXIT_IF(!g_open_call.has_value() || call == nullptr);
-	const void* blob = g_open_blob;
-	g_open_call->Commit([=] { call(blob); });
-	g_open_call.reset();
-	g_open_blob = nullptr;
-}
-
-bool RecordedByWorker(vk::CommandBuffer buffer) noexcept {
-	const auto handle = static_cast<VkCommandBuffer>(buffer);
-	return detail::g_active && g_recorder != nullptr && !g_recorder->Stopped() && !t_replaying && handle != nullptr && handle == g_routed.load(std::memory_order_relaxed);
-}
-
-bool QueueDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
-	if (count == 0 || writes == nullptr || !AsyncSubmit()) {
-		return false;
-	}
-	// Texture relocation's stale-view guard: queued writes (the bindless slots) pass by the dispatcher's wrappers.
-	if (g_texmove_watch.load(std::memory_order_relaxed)) {
-		for (uint32_t i = 0; i < count; ++i) {
-			if (writes[i].pImageInfo == nullptr) continue;
-			for (uint32_t j = 0; j < writes[i].descriptorCount; ++j)
-				TexMoveCheck(writes[i].pImageInfo[j].imageView, "queued_descriptor_write");
-		}
-	}
-	auto&           q = g_write_queue;
-	std::lock_guard lock(q.mutex);
-	EXIT_IF(q.device != nullptr && q.device != device);
-	q.device = device;
-	for (uint32_t i = 0; i < count; ++i) {
-		const auto& write = writes[i];
-		// Every caller writes images, samplers or buffers without extensions; anything else would have to wait for the
-		// writes queued before it, which a thread that does not record cannot do.
-		if (write.pNext != nullptr) {
-			EXIT("QueueDescriptorWrites: a descriptor write with a pNext chain\n");
-		}
-		QueuedWrite entry;
-		entry.write                  = write;
-		entry.write.pImageInfo       = nullptr;
-		entry.write.pBufferInfo      = nullptr;
-		entry.write.pTexelBufferView = nullptr;
-		const void* source           = nullptr;
-		size_t      item             = 0;
-		switch (write.descriptorType) {
-			case VK_DESCRIPTOR_TYPE_SAMPLER:
-			case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-			case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-			case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-			case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-				entry.kind = 0;
-				source     = write.pImageInfo;
-				item       = sizeof(VkDescriptorImageInfo);
-				break;
-			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-				entry.kind = 1;
-				source     = write.pBufferInfo;
-				item       = sizeof(VkDescriptorBufferInfo);
-				break;
-			case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-			case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-				entry.kind = 2;
-				source     = write.pTexelBufferView;
-				item       = sizeof(VkBufferView);
-				break;
-			default: EXIT("QueueDescriptorWrites: descriptor type %d is not copied\n", static_cast<int>(write.descriptorType));
-		}
-		EXIT_IF(source == nullptr || write.descriptorCount == 0);
-		entry.bytes = static_cast<uint32_t>(item * write.descriptorCount);
-		entry.info  = q.infos.size();
-		q.infos.insert(q.infos.end(), static_cast<const uint8_t*>(source), static_cast<const uint8_t*>(source) + entry.bytes);
-		q.writes.push_back(entry);
-	}
-	q.queued.fetch_add(count, std::memory_order_relaxed);
-	q.count.store(static_cast<uint32_t>(q.writes.size()), std::memory_order_release);
-	return true;
-}
-
-void Shutdown() {
-	if (g_recorder == nullptr) {
-		return;
-	}
-	g_routed.store(nullptr, std::memory_order_release);
-	g_recorder->Stop();
 }
 
 } // namespace Libs::Graphics::CommandRecorder

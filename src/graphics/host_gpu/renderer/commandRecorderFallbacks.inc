@@ -17,7 +17,6 @@
 	X(vkCmdNextSubpass) \
 	X(vkCmdEndRenderPass) \
 	X(vkCmdSetDeviceMask) \
-	X(vkCmdDispatchBase) \
 	X(vkCmdBeginRenderPass2) \
 	X(vkCmdNextSubpass2) \
 	X(vkCmdEndRenderPass2) \
@@ -30,8 +29,6 @@
 	X(vkCmdWaitEvents2) \
 	X(vkCmdBlitImage2) \
 	X(vkCmdResolveImage2) \
-	X(vkCmdSetCullMode) \
-	X(vkCmdSetFrontFace) \
 	X(vkCmdSetPrimitiveTopology) \
 	X(vkCmdSetRasterizerDiscardEnable) \
 	X(vkCmdSetPrimitiveRestartEnable) \

@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -320,6 +321,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	CommandRecorder::DrainBeforeDestroy();
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	m_texture_device_bytes -= std::exchange(image.texture_device_bytes, 0);
 	image.image      = nullptr;

@@ -3,6 +3,7 @@
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -72,6 +73,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 			                                     {request.context, {}, nullptr});
 		}
 		context->creation = *creation;
+		CommandRecorder::DrainForDirect(command);
 		context->feature  = Upscaler::Create(command, *creation);
 		reset             = true;
 	}
@@ -79,6 +81,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 		return false;
 	}
 	MemoryBarrier(command);
+	CommandRecorder::DrainForDirect(command);
 	if (!context->feature->Evaluate(command, request, inputs, reset)) {
 		release(context->feature);
 		return false;

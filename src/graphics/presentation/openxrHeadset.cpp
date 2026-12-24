@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/vrInput.h"
@@ -695,6 +696,7 @@ void OpenXrShutdown() {
 	if (g.graphics == nullptr) {
 		return;
 	}
+	Graphics::CommandRecorder::SyncQueue();
 	{
 		Common::LockGuard queue_lock(g.graphics->queue_mutex);
 		(void)g.graphics->device.waitIdle();
