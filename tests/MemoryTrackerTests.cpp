@@ -392,6 +392,13 @@ void TestRangeSetModel() {
           }
         }
       }
+      // Taken as the buffer cache takes its sets: inline and in blocks, then used again.
+      const RangeSetModel taken{base, std::exchange(model.set, {}), model.flags};
+      taken.Compare(0, Window);
+      std::ranges::fill(model.flags, uint8_t{0});
+      model.Compare(0, Window);
+      model.Change(true, 1, 2);
+      model.Compare(0, Window);
     }
 
     // Mostly adding and mostly subtracting in turn takes the set through all sizes.
