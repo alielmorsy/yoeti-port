@@ -163,6 +163,7 @@ private:
 	uint64_t              m_texture_device_limit = UINT64_MAX;
 	std::atomic<uint64_t> m_texture_device_bytes {0};
 	std::atomic<uint64_t> m_hidden_host_blocks {0};
+	std::atomic<uint32_t> m_device_memories {0}; // Live VkDeviceMemory objects.
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

@@ -81,12 +81,14 @@ bool GraphicContext::CreateAllocator() {
 	callbacks.pUserData   = this;
 	callbacks.pfnAllocate = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
 		auto& context = *static_cast<GraphicContext*>(data);
+		context.m_device_memories++;
 		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
 			context.m_hidden_host_blocks += size;
 		}
 	};
 	callbacks.pfnFree = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
 		auto& context = *static_cast<GraphicContext*>(data);
+		context.m_device_memories--;
 		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
 			context.m_hidden_host_blocks -= size;
 		}
@@ -316,9 +318,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	// Large images get memory of their own, which goes back to the driver with them. The driver
-	// rounds it up to 64 KiB.
+	// rounds it up to 64 KiB. A device promises only so many (4096 on NVIDIA), and VMA does not watch
+	// the limit when asked for dedicated memory, so the last quarter is kept for shared blocks.
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	if (device.getImageMemoryRequirements(query).memoryRequirements.size >= 512u << 10u) {
+	if (m_device_memories < physical_device_properties.limits.maxMemoryAllocationCount / 4u * 3u &&
+	    device.getImageMemoryRequirements(query).memoryRequirements.size >= 512u << 10u) {
 		alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 	}
 

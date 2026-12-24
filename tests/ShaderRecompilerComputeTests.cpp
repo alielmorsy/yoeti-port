@@ -2515,6 +2515,16 @@ public:
     graphics.DeleteImage(images[3]);
     Require(name, "large image retirement", blocks() == before,
             "deleted large images kept their memory");
+    // Near the device's limit of memory objects, large images share blocks too.
+    auto &limit = graphics.physical_device_properties.limits.maxMemoryAllocationCount;
+    const auto allowed = std::exchange(limit, 0u);
+    created = graphics.CreateImage(create, images[2], true) &&
+              graphics.CreateImage(create, images[3], true);
+    limit = allowed;
+    Require(name, "memory object limit", created && memory(images[2]) == memory(images[3]),
+            "large images took memory objects the device does not have");
+    graphics.DeleteImage(images[2]);
+    graphics.DeleteImage(images[3]);
     graphics.DeleteImage(images[0]);
     graphics.DeleteImage(images[1]);
     std::printf("[host]    %-32s ok\n", name);
