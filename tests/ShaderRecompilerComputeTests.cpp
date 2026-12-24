@@ -803,6 +803,13 @@ struct PipelineCacheTestAccess {
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
 
+  static std::vector<const ShaderModule *> Modules(const PipelineCache &cache) {
+    std::vector<const ShaderModule *> modules;
+    for (const auto &[id, module] : cache.MapModules())
+      if (module != nullptr) modules.push_back(module);
+    return modules;
+  }
+
   template <typename InputInfo>
   static const ShaderModule *GetProgram(PipelineCache &cache, const ShaderParams &params,
                                         InputInfo &input,
@@ -1686,6 +1693,14 @@ struct CompiledShader {
   ShaderRecompiler::IR::Program program;
   ShaderRecompiler::IR::ResourceSnapshot resources;
   std::vector<u32> packed_user_data;
+  ShaderRecompiler::IR::ResourceSpecialization specialization;
+};
+
+// One module for several variants, as the pipeline cache shares it: the first case that uses it
+// makes it from the known variants.
+struct SharedModule {
+  std::vector<const ShaderRecompiler::IR::ResourceSpecialization *> known;
+  std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
 };
 
 std::array<u32, 64> MakeNativeUserData(const std::array<u32, 64> *source) {
@@ -1976,7 +1991,8 @@ ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
   return plan;
 }
 
-CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
+CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64,
+                           SharedModule *shared = nullptr) {
   auto user_data =
       MakeNativeUserData(test.has_user_data ? &test.user_data : nullptr);
   const auto uses_image =
@@ -2026,6 +2042,19 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
             ShaderRecompiler::IR::MaterializeResources(
                 resource_plan, runtime, resources, specialization),
             "translated resources could not be materialized");
+  }
+  if (shared != nullptr) {
+    using namespace ShaderRecompiler::IR;
+    const auto wanted = specialization;
+    if (!shared->specialization) {
+      MergeSpecializations(resource_plan, shared->known, &resources, specialization);
+      shared->specialization = specialization;
+    }
+    specialization = *shared->specialization;
+    Require(test.name, "shared module",
+            ServesSpecialization(resource_plan, specialization, wanted, &resources),
+            "a variant needed a module of its own");
+    FitSnapshot(resource_plan, specialization, wanted, resources);
   }
   auto result = ShaderRecompiler::CompileProgram(
       std::move(translated), options, specialization);
@@ -2118,7 +2147,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
         offset << ((index % 4u) * 8u);
   }
   return {std::move(result.spirv), std::move(result.program),
-          std::move(resources), std::move(packed_user_data)};
+          std::move(resources), std::move(packed_user_data), std::move(specialization)};
 }
 
 // Translates and materializes test without compiling it; returns whether materialization succeeded.
@@ -49573,6 +49602,220 @@ void CheckMixedDimensionImageTable(VulkanHarness &vulkan) {
   }
 }
 
+// Float and integer textures in changing number and order, as streaming leaves them in a table: one
+// module gives every bit that each table's own module does.
+void CheckSharedImageTables(VulkanHarness &vulkan) {
+  using O = ShaderOpcode;
+  constexpr u32 base = 256u, table_offset = 0x100u, rows = 24u;
+  // The first texture names the kind of the empty root, which all variants of a module share.
+  constexpr std::array<std::string_view, 6> tables{
+      "FFFF", "FUFFU", "FFFFFUU-F", "-FUFFFFFFFFFFFFFFFFFFFUF", "FUUUU", "FU"};
+  for (const bool dense : {false, true}) {
+    std::vector<CompiledShader> own;
+    std::vector<std::vector<u32>> results;
+    SharedModule shared;
+    std::vector<u32> shared_spirv;
+    for (const bool share : {false, true}) {
+      if (share) {
+        // The table that starts the module is not the largest, and one variant is new to it.
+        for (size_t i = 1; i + 1u < own.size(); ++i) shared.known.push_back(&own[i].specialization);
+      }
+      for (size_t index = 0; index < tables.size(); ++index) {
+        TestCase test;
+        test.name = dense ? "SharedDenseImageTables" : "SharedSearchedImageTables";
+        test.dispatch_x = rows;
+        test.bda_mappings = {{0u, 0u}};
+        test.initial.resize((base + table_offset + rows * 32u) / 4u);
+        for (u32 row = 0; row < tables[index].size(); ++row) {
+          if (tables[index][row] == '-') continue;
+          auto image = MakeSampledTextureData(tables[index][row] == 'F' ? Prospero::BufferFormat::k32Float
+                                                                        : Prospero::BufferFormat::k32UInt);
+          image[0] = 100u * static_cast<u32>(index + 1u) + row;
+          image[3] = DstSel(4, 0, 0, 1) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u);
+          std::copy_n(image.begin(), 8, test.initial.begin() + (base + table_offset + row * 32u) / 4u);
+        }
+        test.user_data[0] = base;
+        const auto output = MakeStructuredStorageBufferData(0u, rows * 4u);
+        std::copy_n(output.begin(), 4, test.user_data.begin() + 48);
+        test.has_user_data = test.has_compute_info = true;
+        test.compute_info.wave_size = 64u;
+        test.compute_info.threads_num[0] = test.compute_info.threads_num[1] =
+            test.compute_info.threads_num[2] = 1u;
+        test.compute_info.group_id[0] = true;
+        test.compute_info.workgroup_register = 44u;
+        auto &code = test.code;
+        AppendVMovLiteral(&code, 10, std::bit_cast<u32>(0.5f));
+        AppendVMovLiteral(&code, 11, std::bit_cast<u32>(0.5f));
+        // A clamp bounds the rows without the dispatch size, which gives a dense table.
+        code.push_back(dense ? EncodeSop2(0x07, 22, 44, InlineU32(rows - 1u)) : EncodeSop1(0x03, 22, 44));
+        code.insert(code.end(), {EncodeSop2(0x1e, 23, 22, InlineU32(5)),
+            EncodeSop2(0x02, 23, 23, 255), table_offset, EncodeSmem0(0x03, 8), EncodeSmem1(0, 23),
+            EncodeMimg0(0x27, 1), EncodeMimg1(5, 10, 2, 13),
+            EncodeSop2(0x1e, 25, 44, InlineU32(2)), EncodeVop1(0x01, 30, 25)});
+        AppendBufferStoreDword(&code, 5, 30);
+        AppendEnd(&code);
+        test.opcodes = {O::V_MOV_B32, dense ? O::S_MIN_U32 : O::S_MOV_B32, O::S_LSHL_B32, O::S_ADD_I32,
+                        O::S_LOAD_DWORDX8, O::IMAGE_SAMPLE, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+        auto compiled = CompileCase(test, vulkan.SubgroupSize(), share ? &shared : nullptr);
+        if (share) {
+          if (shared_spirv.empty()) shared_spirv = compiled.spirv;
+          Require(test.name, "shared SPIR-V", compiled.spirv == shared_spirv, "the module was not shared");
+        } else {
+          Require(test.name, "table layout",
+                  (compiled.specialization.images[0].indirect_search_iterations == 0u) == dense,
+                  "the table was planned the other way");
+        }
+        std::vector<VulkanHarness::Image> images;
+        for (size_t image = 0; image < compiled.resources.images.size(); ++image) {
+          const auto value = compiled.resources.images[image].dwords[0];
+          const bool real = compiled.program.info.images[image].numeric_class ==
+                            Prospero::TextureNumericClass::Float;
+          images.push_back(vulkan.CreateImage2D(test.name, 1, 1,
+              real ? vk::Format::eR32Sfloat : vk::Format::eR32Uint, vk::ImageUsageFlagBits::eSampled,
+              {real ? std::bit_cast<u32>(static_cast<float>(value)) : value}, 1,
+              vk::ImageLayout::eShaderReadOnlyOptimal));
+        }
+        const auto sampler = vulkan.CreateSampler(test.name, 1);
+        auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+        vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, nullptr, sampler, images);
+        auto actual = vulkan.ReadBuffer(test.name, buffer, test.initial.size());
+        vulkan.DestroyBuffer(&buffer);
+        vulkan.Device().destroySampler(sampler);
+        for (auto &image : images) vulkan.DestroyImage(&image);
+        if (share) {
+          CompareWords(test, "shared module against the table's own", results[index], actual);
+          continue;
+        }
+        auto expected = test.initial;
+        for (u32 row = 0; row < rows; ++row) {
+          const auto value = 100u * static_cast<u32>(index + 1u) + row;
+          const char kind = row < tables[index].size() ? tables[index][row] : '-';
+          expected[row] = kind == 'F' ? std::bit_cast<u32>(static_cast<float>(value)) : kind == 'U' ? value : 0u;
+        }
+        CompareWords(test, "table rows", expected, actual);
+        results.push_back(std::move(actual));
+        own.push_back(std::move(compiled));
+      }
+    }
+    std::printf("[compute] %s ok\n", dense ? "SharedDenseImageTables" : "SharedSearchedImageTables");
+  }
+}
+
+// The same through the pipeline cache, with a resident image heap before the mixed table, as in
+// Yotei's 0x501705e5884124be.
+void CheckHeapBesideSharedImageTable(VulkanHarness &vulkan) {
+  namespace Memory = LibKernel::Memory;
+  using F = Prospero::BufferFormat;
+  constexpr const char *name = "HeapBesideSharedImageTable";
+  constexpr uintptr_t base = 0x0000000207000000ull;
+  constexpr uint64_t allocation_size = 0x200000, heap = base + 0x7000, tables = base + 0x8000,
+                     textures = base + 0x10000;
+  constexpr u32 rows = 24u;
+  constexpr std::array<std::string_view, 6> kinds{
+      "FFFF", "FUFFU", "FFFFFUU-F", "-FUFFFFFFFFFFFFFFFFFFFUF", "FUUUU", "FU"};
+  // Row min(x, 23) of the heap's table and row x of the other one, sampled at the center.
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 10, std::bit_cast<u32>(0.5f));
+  AppendVMovLiteral(&code, 11, std::bit_cast<u32>(0.5f));
+  for (u32 sgpr = 12; sgpr < 16u; ++sgpr) code.push_back(EncodeSMovB32(sgpr, InlineU32(0)));
+  code.insert(code.end(), {EncodeSop2(0x07, 22, 8, InlineU32(rows - 1u)), EncodeSop2(0x1e, 23, 22, InlineU32(5)),
+      EncodeSmem0(0x03, 24, 2), EncodeSmem1(0, 23), EncodeSop2(0x1e, 40, 8, InlineU32(5)),
+      EncodeSmem0(0x03, 32, 3), EncodeSmem1(0, 40), EncodeMimg0(0x27, 1), EncodeMimg1(5, 10, 6, 3),
+      EncodeMimg0(0x27, 1), EncodeMimg1(6, 10, 8, 3), EncodeSop2(0x1e, 41, 8, InlineU32(3)),
+      EncodeVop1(0x01, 30, 41), EncodeMubuf0(0x1c), EncodeMubuf1(5, 0, 30), EncodeMubuf0(0x1c, 4),
+      EncodeMubuf1(6, 0, 30)});
+  AppendEnd(&code);
+  ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                    {.type = Prospero::ShaderBinaryType::kCs,
+                     .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  int64_t direct_offset = -1;
+  void *mapped = reinterpret_cast<void *>(base);
+  Require(name, "guest memory",
+          Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(), allocation_size,
+                                             allocation_size, 0, &direct_offset) == 0 &&
+              Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10, direct_offset,
+                                            allocation_size) == 0,
+          "allocation or mapping failed");
+  using Output = std::array<std::array<u32, rows * 2u>, kinds.size()>;
+  Output expected{};
+  const auto fill = [&] {
+    std::memset(mapped, 0, allocation_size);
+    expected = {};
+    const auto put = [&](uint64_t row, u32 texture, char kind) {
+      const uint64_t address = textures + texture * 0x1000u;
+      const u32 word = kind == 'F' ? std::bit_cast<u32>(static_cast<float>(1000u + texture)) : 1000u + texture;
+      std::fill_n(reinterpret_cast<u32 *>(address), 0x1000u / 4u, word);
+      const std::array<u32, 8> descriptor{
+          static_cast<u32>(address >> 8u),
+          static_cast<u32>(address >> 40u) | (static_cast<u32>(kind == 'F' ? F::k32Float : F::k32UInt) << 20u),
+          3u | (3u << 14u), DstSel(4, 0, 0, 1) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u)};
+      std::memcpy(reinterpret_cast<void *>(row), descriptor.data(), sizeof(descriptor));
+      return word;
+    };
+    for (u32 row = 0; row < rows; ++row) {
+      const auto word = put(heap + row * 32u, 200u + row, row % 3u == 1u ? 'U' : 'F');
+      for (auto &table : expected) table[row * 2u] = word;
+    }
+    for (u32 table = 0; table < kinds.size(); ++table)
+      for (u32 row = 0; row < kinds[table].size(); ++row)
+        if (kinds[table][row] != '-')
+          expected[table][row * 2u + 1u] = put(tables + table * 0x400u + row * 32u, table * rows + row, kinds[table][row]);
+  };
+  // Dispatches the tables [begin, end) with one pipeline cache; returns how many modules that took.
+  const auto run = [&](u32 begin, u32 end, Output &output) {
+    fill();
+    RenderContext context(vulkan.RuntimeContext());
+    context.InitializeGpu(nullptr);
+    Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+      context.MapMemory(base, allocation_size);
+      for (u32 table = begin; table < end; ++table) {
+        const auto target = base + table * 0x400u, source = tables + table * 0x400u;
+        const std::array<u32, 8> user_data{
+            static_cast<u32>(target), static_cast<u32>(target >> 32u), rows * 8u,
+            DstSel(4, 5, 6, 7) | (static_cast<u32>(F::k32UInt) << 12u) | (3u << 28u),
+            static_cast<u32>(heap), static_cast<u32>(heap >> 32u), static_cast<u32>(source),
+            static_cast<u32>(source >> 32u)};
+        for (u32 i = 0; i < user_data.size(); ++i) shaders.SetCsUserSgpr(i, user_data[i]);
+        processor.DispatchDirect(rows, 1, 1, 0x41u);
+      }
+      context.GetBufferCache().ReadMemory(base, kinds.size() * 0x400u);
+      for (u32 table = begin; table < end; ++table)
+        (void)Memory::TryReadBacking(base + table * 0x400u, output[table].data(), sizeof(output[table]));
+      context.UnmapMemory(base, allocation_size);
+      context.GetCommandScheduler().Finish();
+    });
+    context.ShutdownGpu();
+    Memory::InstallGpuResources(nullptr);
+    const auto &cache = context.GetPipelineCache();
+    for (const auto *module : PipelineCacheTestAccess::Modules(cache))
+      Require(name, "layout",
+              module->info.info.uses_image_heap && module->specialization.images[0].heap &&
+                  !module->specialization.images[1].heap,
+              "the first table is not resident or the second one is");
+    return PipelineCacheTestAccess::Compiled(cache)[static_cast<size_t>(ShaderType::Compute)];
+  };
+  Output own{}, shared{};
+  for (u32 table = 0; table < kinds.size(); ++table)
+    Require(name, "own module", run(table, table + 1u, own) == 1u, "one table took more than one module");
+  Require(name, "table rows", own == expected, "a table's own module read a wrong texel");
+  // The first table's own module, a shared one, and a larger one for the table of 23 textures.
+  const auto modules = run(0, static_cast<u32>(kinds.size()), shared);
+  Require(name, "shared modules", modules == 3u, "modules=" + std::to_string(modules) + ", expected=3");
+  Require(name, "shared rows", shared == own, "a shared module read another texel than the table's own");
+  Require(name, "guest memory release",
+          Memory::KernelMunmap(base, allocation_size) == 0 &&
+              Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+          "release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 void CheckClampedSiblingImageTable(VulkanHarness &vulkan) {
   using O = ShaderOpcode;
   constexpr u32 base = 256u, table_offset = 0x100u, lanes = 64u;
@@ -53984,6 +54227,38 @@ void CheckGraphicsPushDataModules(VulkanHarness &vulkan) {
           vertex_module->info.bindings.push_data_start_dword == 0 &&
               lookup(vertex_params, ShaderVertexInputInfo{}, {}) == vertex_module,
           "a vertex program's push data moved with the pixel program's");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// The module of a second variant serves later ones in pixel and vertex programs as in compute.
+void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
+  constexpr const char *name = "SharedGraphicsModules";
+  // v_mov_b32 v0, 0; buffer_load_dword v1, v0, s[0:3] idxen; exp v1, v1, v1, v1
+  const auto program = [](u32 target) {
+    return std::vector<u32>{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, true, false),
+                            EncodeMubuf1(1, 0, 0), EncodeExp0(target, 0xf), EncodeExp1(1, 1, 1, 1),
+                            EncodeSopp(0x01)};
+  };
+  const auto pixel = program(0x00), vertex = program(0x0c);
+  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+  const auto lookup = [&](const std::vector<u32> &code, auto input, u32 hash, u32 stride) {
+    ShaderParams params{.code = code, .user_data_count = 4, .hash = hash};
+    const ShaderBufferResource buffer{{0x10000u, stride << 16u, 64,
+        DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+    std::copy_n(buffer.fields, 4, params.user_data.begin());
+    return PipelineCacheTestAccess::GetProgram(cache, params, input);
+  };
+  const auto check = [&](const std::vector<u32> &code, auto input, u32 hash) {
+    const auto first = lookup(code, input, hash, 4)->id, second = lookup(code, input, hash, 8)->id;
+    Require(name, "shared module",
+            first != second && lookup(code, input, hash, 16)->id == second &&
+                lookup(code, input, hash, 4)->id == first && lookup(code, input, hash, 8)->id == second,
+            "a graphics variant that another module serves was compiled");
+  };
+  check(pixel, ShaderPixelInputInfo{}, 11);
+  auto from_s8 = vertex; // Where a vertex program's user data starts.
+  from_s8[2] = EncodeMubuf1(1, 2, 0);
+  check(from_s8, ShaderVertexInputInfo{}, 12);
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
@@ -61103,6 +61378,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    CheckGraphicsPushDataModules(vulkan);
+    CheckSharedGraphicsModules(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
@@ -62262,6 +62539,8 @@ int main(int argc, char **argv) {
     CheckWorkgroupDividedImageTable(vulkan);
     CheckWaterfallFloorImageTable(vulkan);
     CheckMixedDimensionImageTable(vulkan);
+    CheckSharedImageTables(vulkan);
+    CheckHeapBesideSharedImageTable(vulkan);
     CheckClampedSiblingImageTable(vulkan);
     CheckLaneCountedImageTable(vulkan);
     CheckGuardedSelectorImageTable(vulkan);
@@ -62465,6 +62744,8 @@ int main(int argc, char **argv) {
   CheckWorkgroupDividedImageTable(vulkan);
   CheckWaterfallFloorImageTable(vulkan);
   CheckMixedDimensionImageTable(vulkan);
+  CheckSharedImageTables(vulkan);
+  CheckHeapBesideSharedImageTable(vulkan);
   CheckClampedSiblingImageTable(vulkan);
   CheckLaneCountedImageTable(vulkan);
   CheckGuardedSelectorImageTable(vulkan);
@@ -62496,6 +62777,7 @@ int main(int argc, char **argv) {
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
   CheckGraphicsPushDataModules(vulkan);
+  CheckSharedGraphicsModules(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   vulkan.CheckOrderedDispatch();

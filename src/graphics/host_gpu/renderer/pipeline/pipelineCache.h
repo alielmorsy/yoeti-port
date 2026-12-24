@@ -239,6 +239,9 @@ private:
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
 		bool                                         needs_readbacks = false; // Seen to wait for them.
+		// The last search for a graphics module that serves another variant, and what it found.
+		ShaderRecompiler::IR::ResourceSpecialization shared_for;
+		size_t                                       shared_module = SIZE_MAX;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -247,6 +250,8 @@ private:
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data,
 		                         bool                                    materialized = false);
+		// Whether a module may serve other variants than its own.
+		[[nodiscard]] bool SharesModules() const;
 		// Makes a new variant's module serve later variants too.
 		void GeneralizeSpecialization();
 	};

@@ -77,7 +77,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 // Whether a module compiled for one specialization gives what another asks for. It may differ in
 // the shape of a buffer whose descriptor is empty, since any shape reads and writes such a buffer
 // alike, in strides it takes at runtime, and may have room for more entries and keys in indirect
-// tables. Without a snapshot, only shapes that are always empty count as such.
+// tables, whose entries of different kinds may come in another order. Without a snapshot, only shapes that are always empty count as such.
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
                           const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot);
 

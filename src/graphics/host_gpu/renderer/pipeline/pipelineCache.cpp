@@ -489,19 +489,33 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		return &candidate;
 	}
 	if constexpr (HasCalls) return nullptr;
-	// Graphics stages share push data and pipeline keys, so only compute reuses other variants.
-	if (resource_plan.stage != ShaderType::Compute) return nullptr;
-	ShaderModule* best = nullptr;
-	for (auto& candidate: modules) {
+	if (!SharesModules()) return nullptr;
+	const auto serves = [&](const ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
-		// The smallest table binds the fewest unused descriptors; the oldest module wins a tie.
-		if ((best == nullptr ||
-		     candidate.specialization.buffers.size() < best->specialization.buffers.size()) &&
-		    layout.push_data_start_dword ==
-		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
-		    ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
-		                                               specialization, &resources)) {
-			best = &candidate;
+		return layout.push_data_start_dword ==
+		           push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		       ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
+		                                                  specialization, &resources);
+	};
+	ShaderModule* best = nullptr;
+	if (resource_plan.stage != ShaderType::Compute) {
+		// Each module costs a pipeline per state. The oldest one that serves stays the same when
+		// modules are added, so its pipelines exist already.
+		if (shared_module < modules.size() && shared_for == specialization && serves(modules[shared_module])) {
+			best = &modules[shared_module];
+		} else if (const auto oldest = std::ranges::find_if(modules, serves); oldest != modules.end()) {
+			best          = &*oldest;
+			shared_module = static_cast<size_t>(oldest - modules.begin());
+			shared_for    = specialization;
+		}
+	} else {
+		for (auto& candidate: modules) {
+			// The smallest table binds the fewest unused descriptors; the oldest module wins a tie.
+			if ((best == nullptr ||
+			     candidate.specialization.buffers.size() < best->specialization.buffers.size()) &&
+			    serves(candidate)) {
+				best = &candidate;
+			}
 		}
 	}
 	if (best != nullptr) {
@@ -510,8 +524,15 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	return best;
 }
 
+bool PipelineCache::Program::SharesModules() const {
+	// Where the push data of a later vertex stage starts depends on the size of an earlier one's.
+	const auto stage = resource_plan.stage;
+	return call_source == nullptr &&
+	       (stage == ShaderType::Compute || stage == ShaderType::Pixel || stage == ShaderType::Vertex);
+}
+
 void PipelineCache::Program::GeneralizeSpecialization() {
-	if (resource_plan.stage != ShaderType::Compute || call_source != nullptr || modules.empty()) return;
+	if (!SharesModules() || modules.empty()) return;
 	const auto wanted = specialization;
 	std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> known;
 	for (const auto& module: modules) known.push_back(&module.specialization);

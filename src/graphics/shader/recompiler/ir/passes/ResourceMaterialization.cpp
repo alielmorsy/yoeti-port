@@ -2003,15 +2003,41 @@ bool CanPad(const ResourceSpecialization::Image& root) {
 	return !root.heap;
 }
 
+// The entries of a table that one access of the shader serves alike.
+template <typename T> struct ChildKind {
+	const T* shape;
+	size_t   count;
+};
+
+template <typename T> ChildKind<T>& KindOf(std::vector<ChildKind<T>>& kinds, const T& shape) {
+	const auto found = std::ranges::find_if(
+	    kinds, [&](const ChildKind<T>& kind) { return ServesShape(*kind.shape, shape); });
+	return found != kinds.end() ? *found : kinds.emplace_back(&shape, 0u);
+}
+
+// Finds an entry of the compiled tables for each wanted one. Which textures a table holds changes
+// all the time, and with it the order of their kinds, so a module needs enough entries of each kind
+// in any order. For each root, places gets the ordinals that take the place of 1, 2 and so on.
 template <typename T>
-bool ServesChildren(const std::vector<T>& compiled, const std::vector<T>& wanted, size_t roots) {
+bool PlaceChildren(const std::vector<T>& compiled, const std::vector<T>& wanted, size_t roots,
+                   std::vector<std::vector<uint32_t>>* places = nullptr) {
+	if (places != nullptr) places->assign(roots, {});
 	if (compiled.size() == roots && wanted.size() == roots) return true;
 	const auto ours = TableChildren(compiled, roots), needed = TableChildren(wanted, roots);
+	std::vector<ChildKind<T>> kinds;
 	for (uint32_t root = 0; root < roots; ++root) {
+		const bool any_order = CanPad(wanted[root]);
 		if (ours[root].size() < needed[root].size() ||
-		    (ours[root].size() != needed[root].size() && !CanPad(wanted[root]))) return false;
-		for (size_t i = 0; i < needed[root].size(); ++i) {
-			if (!ServesShape(compiled[ours[root][i]], wanted[needed[root][i]])) return false;
+		    (ours[root].size() != needed[root].size() && !any_order)) return false;
+		kinds.clear();
+		size_t next = 0;
+		for (const auto child: needed[root]) {
+			// Entries of its kind before this one are taken.
+			auto& at = any_order ? KindOf(kinds, wanted[child]).count : next;
+			while (any_order && at < ours[root].size() && !ServesShape(compiled[ours[root][at]], wanted[child])) ++at;
+			if (at == ours[root].size() || !ServesShape(compiled[ours[root][at]], wanted[child])) return false;
+			++at;
+			if (places != nullptr) (*places)[root].push_back(static_cast<uint32_t>(at));
 		}
 	}
 	return true;
@@ -2091,11 +2117,11 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 		if (!ServesShape(compiled.images[i], wanted.images[i]) &&
 		    !ServesDirectImage(compiled.images[i], wanted.images[i], i, snapshot)) return false;
 	}
-	if (!ServesChildren(compiled.buffers, wanted.buffers, info.buffers.size()) ||
-	    !ServesChildren(compiled.images, wanted.images, info.images.size())) return false;
+	if (!PlaceChildren(compiled.buffers, wanted.buffers, info.buffers.size()) ||
+	    !PlaceChildren(compiled.images, wanted.images, info.images.size())) return false;
 	// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
-	if (compiled.images.size() != wanted.images.size() &&
-	    std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask)) return false;
+	if (std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask) &&
+	    !std::ranges::equal(compiled.images, wanted.images, ServesShape<ResourceSpecialization::Image>)) return false;
 	// Each table's keys must fit before the next table's, and none may reach the words before them.
 	const auto ours   = Tables(program, compiled, NoRoot);
 	const auto needed = Tables(program, wanted, FlatSize(snapshot));
@@ -2117,25 +2143,35 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 		if (compiled.buffers[i] != wanted.buffers[i] && EmptyShape(program.info.buffers[i], wanted.buffers[i]))
 			snapshot.buffers[i] = {.dword_count = 4u};
 	}
-	// Ordinals index a root's own children, so null entries follow each root's last one. No key
-	// maps to them.
-	const auto pad = [](const auto& ours, const auto& needed, size_t roots, uint32_t dwords,
-	                    std::vector<DescriptorValue>& descriptors) {
-		if (ours.size() == needed.size()) return;
-		const auto to = TableChildren(ours, roots), from = TableChildren(needed, roots);
-		std::vector<DescriptorValue> padded(ours.size(), DescriptorValue {.dword_count = dwords});
-		std::copy_n(descriptors.begin(), roots, padded.begin());
-		for (size_t root = 0; root < roots; ++root) {
-			for (size_t i = 0; i < from[root].size(); ++i) padded[to[root][i]] = descriptors[from[root][i]];
+	// Ordinals index a root's own children. The entries left over are null, and no key maps to them.
+	const auto place = [](const auto& ours, const auto& needed, size_t roots, uint32_t dwords,
+	                      std::vector<DescriptorValue>& descriptors) {
+		std::vector<std::vector<uint32_t>> places;
+		EXIT_IF(!PlaceChildren(ours, needed, roots, &places));
+		bool moved = false;
+		for (const auto& ordinals: places) {
+			for (size_t i = 0; i < ordinals.size(); ++i) moved |= ordinals[i] != i + 1u;
 		}
-		descriptors = std::move(padded);
+		if (!moved) places.clear();
+		if (!moved && ours.size() == needed.size()) return places;
+		const auto to = TableChildren(ours, roots), from = TableChildren(needed, roots);
+		std::vector<DescriptorValue> placed(ours.size(), DescriptorValue {.dword_count = dwords});
+		std::copy_n(descriptors.begin(), roots, placed.begin());
+		for (size_t root = 0; root < roots; ++root) {
+			for (size_t i = 0; i < from[root].size(); ++i)
+				placed[to[root][moved ? places[root][i] - 1u : i]] = descriptors[from[root][i]];
+		}
+		descriptors = std::move(placed);
+		return places;
 	};
-	pad(compiled.buffers, wanted.buffers, program.info.buffers.size(), 4u, snapshot.buffers);
-	pad(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images);
+	const std::array places {
+	    place(compiled.buffers, wanted.buffers, program.info.buffers.size(), 4u, snapshot.buffers),
+	    place(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images)};
 	auto&      flat   = snapshot.flattened_srt;
 	const auto ours   = Tables(program, compiled, NoRoot);
 	const auto needed = Tables(program, wanted, FlatSize(&snapshot));
-	if (std::ranges::equal(ours, needed, [](const TableKeys& lhs, const TableKeys& rhs) {
+	if (places[0].empty() && places[1].empty() &&
+	    std::ranges::equal(ours, needed, [](const TableKeys& lhs, const TableKeys& rhs) {
 		    return lhs.kind == rhs.kind && lhs.root == rhs.root && lhs.offset == rhs.offset;
 	    })) return;
 	// Zeros fill the gaps, so a table without keys counts none.
@@ -2144,7 +2180,19 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 	for (const auto& table: ours) {
 		const auto* keys = FindTable(needed, table);
 		flat.resize(std::max<size_t>(flat.size(), table.offset + (keys != nullptr ? keys->length : 2u)), 0u);
-		if (keys != nullptr) std::copy_n(old.begin() + keys->offset, keys->length, flat.begin() + table.offset);
+		if (keys == nullptr) continue;
+		std::copy_n(old.begin() + keys->offset, keys->length, flat.begin() + table.offset);
+		// The words of an image heap are its slot count and slot address.
+		if (table.kind == 2u || (table.kind == 1u && wanted.images[table.root].heap) ||
+		    places[table.kind].empty() || places[table.kind][table.root].empty()) continue;
+		// A searched table maps each key to an ordinal, a dense one holds only the ordinals.
+		const bool dense = (table.kind == 0u ? wanted.buffers[table.root].indirect_search_iterations
+		                                     : wanted.images[table.root].indirect_search_iterations) == 0u;
+		const uint32_t step = dense ? 1u : 2u;
+		for (uint32_t key = 0; key < flat[table.offset]; ++key) {
+			auto& ordinal = flat[table.offset + (key + 1u) * step];
+			if (ordinal != 0u) ordinal = places[table.kind][table.root][ordinal - 1u];
+		}
 	}
 }
 
@@ -2154,6 +2202,38 @@ void MergeSpecializations(const ResourcePlan& program,
 	const auto& info   = program.info;
 	auto        merged = specialization;
 	auto        keys   = Tables(program, specialization, FlatSize(snapshot));
+	const auto  count_kinds = []<typename T>(const std::vector<T>& resources, size_t roots) {
+		std::vector<std::vector<ChildKind<T>>> kinds(roots);
+		for (auto i = roots; i < resources.size(); ++i) KindOf(kinds[resources[i].indirect_root], resources[i]).count++;
+		return kinds;
+	};
+	auto buffer_kinds = count_kinds(specialization.buffers, info.buffers.size());
+	auto image_kinds  = count_kinds(specialization.images, info.images.size());
+	// A table takes as many entries of each kind as any of the known ones has. Every access selects
+	// among the kinds, so buffers, whose tables rarely mix them, take no new ones.
+	const auto grow = [&]<typename T>(std::vector<T>& ours, std::vector<std::vector<ChildKind<T>>>& kinds,
+	                                  const std::vector<T>& theirs) {
+		constexpr bool images = std::is_same_v<T, ResourceSpecialization::Image>;
+		const auto     more   = count_kinds(theirs, kinds.size());
+		for (uint32_t root = 0; root < kinds.size(); ++root) {
+			auto& table = ours[root];
+			if constexpr (images) {
+				if (kinds[root].empty() && ServesDirectImage(theirs[root], table, root, snapshot)) table = theirs[root];
+			}
+			const auto steps = std::max(table.indirect_search_iterations, theirs[root].indirect_search_iterations);
+			auto       other = theirs[root];
+			other.indirect_search_iterations = steps;
+			if (table.indirect_root != root || !CanPad(table) || !ServesShape(other, table)) continue;
+			if (table.indirect_search_iterations != 0u) table.indirect_search_iterations = steps;
+			for (const auto& kind: more[root]) {
+				if (!images && std::ranges::none_of(kinds[root], [&](const ChildKind<T>& mine) {
+					    return ServesShape(*mine.shape, *kind.shape);
+				    })) continue;
+				auto& mine = KindOf(kinds[root], *kind.shape);
+				mine.count = std::max(mine.count, kind.count);
+			}
+		}
+	};
 	for (const auto* other: known) {
 		for (uint32_t i = 0; i < info.buffers.size(); ++i) {
 			auto&       shape = merged.buffers[i];
@@ -2166,34 +2246,8 @@ void MergeSpecializations(const ResourcePlan& program,
 				shape.packed_stride = BufferResource::RuntimeStride;
 			}
 		}
-		// A table takes the larger one's entries, if the smaller one's are the first of them.
-		const auto grow = [&](auto& ours, const auto& theirs, const auto& resources) {
-			const auto roots    = resources.size();
-			const auto children = TableChildren(ours, roots), more = TableChildren(theirs, roots);
-			auto       result   = ours;
-			result.resize(roots);
-			for (uint32_t root = 0; root < roots; ++root) {
-				bool larger = more[root].size() > children[root].size() && ServesShape(theirs[root], ours[root]);
-				for (size_t i = 0; larger && i < children[root].size(); ++i)
-					larger = ServesShape(theirs[more[root][i]], ours[children[root][i]]);
-				if constexpr (requires { ours[root].heap; }) {
-					if (children[root].empty() && ServesDirectImage(theirs[root], ours[root], root, snapshot)) {
-						result[root] = theirs[root];
-						larger       = true;
-					}
-				}
-				if (result[root].indirect_root == root && theirs[root].indirect_root == root &&
-				    result[root].indirect_search_iterations != 0u) {
-					result[root].indirect_search_iterations = std::max(
-					    result[root].indirect_search_iterations, theirs[root].indirect_search_iterations);
-				}
-				for (const auto child: larger ? more[root] : children[root])
-					result.push_back(larger ? theirs[child] : ours[child]);
-			}
-			ours = std::move(result);
-		};
-		grow(merged.buffers, other->buffers, info.buffers);
-		grow(merged.images, other->images, info.images);
+		grow(merged.buffers, buffer_kinds, other->buffers);
+		grow(merged.images, image_kinds, other->images);
 		for (const auto& table: Tables(program, *other, NoRoot)) {
 			const auto found = std::ranges::find_if(keys, [&](const TableKeys& mine) {
 				return mine.kind == table.kind && mine.root == table.root;
@@ -2203,19 +2257,15 @@ void MergeSpecializations(const ResourcePlan& program,
 			else if (table.length != NoRoot) found->length = std::max(found->length, table.length);
 		}
 	}
-	const auto pad = [](auto& ours, size_t roots) {
-		const auto children = TableChildren(ours, roots);
-		const auto old      = ours;
-		ours.resize(roots);
-		for (uint32_t root = 0; root < roots; ++root) {
-			for (const auto child: children[root]) ours.push_back(old[child]);
-			if (!children[root].empty() && CanPad(old[root]))
-				ours.insert(ours.end(), TableCapacity(children[root].size()) - children[root].size(),
-				            old[children[root].back()]);
+	const auto pad = [](auto& ours, const auto& kinds) {
+		ours.resize(kinds.size());
+		for (size_t root = 0; root < kinds.size(); ++root) {
+			for (const auto& kind: kinds[root])
+				ours.insert(ours.end(), CanPad(ours[root]) ? TableCapacity(kind.count) : kind.count, *kind.shape);
 		}
 	};
-	pad(merged.buffers, info.buffers.size());
-	if (std::ranges::none_of(merged.images, &ResourceSpecialization::Image::fmask)) pad(merged.images, info.images.size());
+	pad(merged.buffers, buffer_kinds);
+	if (std::ranges::none_of(merged.images, &ResourceSpecialization::Image::fmask)) pad(merged.images, image_kinds);
 	// The keys need the same room, and a search enough steps for it.
 	uint32_t next = NoRoot;
 	for (const auto& table: keys) next = std::min(next, table.offset);

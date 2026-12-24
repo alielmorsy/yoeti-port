@@ -1881,6 +1881,8 @@ void TestTableCapacitySharesModule() {
   other.buffers.back().packed_stride = 8u;
   Check(ServesSpecialization(plan, other, small, &small_snapshot), "an unused entry's shape mattered");
   other.buffers[1].packed_stride = 8u;
+  Check(ServesSpecialization(plan, other, small, &small_snapshot), "the place of an entry mattered");
+  for (uint32_t i = 2; i < 5u; ++i) other.buffers[i].packed_stride = 8u;
   Check(!ServesSpecialization(plan, other, small, &small_snapshot), "a used entry changed its shape");
   other = large;
   other.images[0].cube = true;
@@ -1981,6 +1983,130 @@ void TestSearchedImageTablesShareModule() {
   other = merged;
   other.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
   Check(!ServesSpecialization(plan, other, direct, &direct_snapshot), "a direct image changed its class");
+}
+
+// Entries of two kinds in changing order: the module needs enough of each, and every key still
+// leads to the descriptor it had.
+void TestMixedTablesShareModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Class = Prospero::TextureNumericClass;
+  for (const uint32_t steps : {0u, 5u}) {
+    ResourcePlan plan;
+    plan.stage = ShaderType::Pixel;
+    plan.info.images.resize(2u);
+    const auto variant = [&](std::array<std::string_view, 2> kinds, ResourceSnapshot &snapshot) {
+      ResourceSpecialization result;
+      snapshot = {.flattened_srt = {77u}};
+      result.images.resize(2u, {.numeric_class = Class::Float});
+      snapshot.images.resize(2u, {.dword_count = 8u});
+      for (uint32_t root = 0; root < 2u; ++root) {
+        auto &table = result.images[root];
+        table.indirect_root = root;
+        table.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+        table.indirect_search_iterations = steps;
+        // Every entry has two keys, and one key at the end leads to the null root.
+        const auto entries = static_cast<uint32_t>(kinds[root].size());
+        snapshot.flattened_srt.push_back(entries * 2u + 1u);
+        for (uint32_t key = 0; key <= entries * 2u; ++key) {
+          if (steps != 0u) snapshot.flattened_srt.push_back(key * 4u);
+          snapshot.flattened_srt.push_back(key == entries * 2u ? 0u : key % entries + 1u);
+        }
+        for (uint32_t i = 0; i < entries; ++i) {
+          result.images.push_back({.numeric_class = kinds[root][i] == 'U' ? Class::Uint : Class::Float,
+                                   .indirect_root = root});
+          snapshot.images.push_back({.dwords = {root * 1000u + i + 1u}, .dword_count = 8u});
+        }
+      }
+      return result;
+    };
+    // The kind and descriptor of each key, read as the shader does.
+    const auto read = [&](const ResourceSpecialization &module, const ResourceSnapshot &snapshot) {
+      std::vector<std::array<uint32_t, 2>> result;
+      for (uint32_t root = 0; root < 2u; ++root) {
+        std::vector<uint32_t> table{root};
+        for (uint32_t i = 2; i < module.images.size(); ++i)
+          if (module.images[i].indirect_root == root) table.push_back(i);
+        const auto offset = module.images[root].indirect_mapping_offset;
+        for (uint32_t key = 0; key < snapshot.flattened_srt[offset]; ++key) {
+          const auto image = table.at(snapshot.flattened_srt[offset + (key + 1u) * (steps == 0u ? 1u : 2u)]);
+          result.push_back({static_cast<uint32_t>(module.images[image].numeric_class),
+                            snapshot.images.at(image).dwords[0]});
+        }
+      }
+      return result;
+    };
+    std::array<ResourceSnapshot, 4> snapshots;
+    const std::array variants{variant({"FFUF", "F"}, snapshots[0]), variant({"UFF", "UFFFFFFFFFFFFFFFFFFF"}, snapshots[1]),
+                              variant({"FFFFF", "UU"}, snapshots[2]), variant({"UUUFF", "FUF"}, snapshots[3])};
+    Check(!ServesSpecialization(plan, variants[2], variants[0], &snapshots[0]), "a table without integer images served one");
+    auto merged = variants[0];
+    const std::array known{&variants[1], &variants[2]};
+    MergeSpecializations(plan, known, &snapshots[0], merged);
+    // 16 of each kind, and 32 for the 19 float images of the second table.
+    Check(merged.images.size() == 2u + 32u + 48u, "the merged tables have the wrong size");
+    for (size_t i = 0; i < variants.size(); ++i) {
+      Check(ServesSpecialization(plan, merged, variants[i], &snapshots[i]), "a mixed table needed its own module");
+      const auto wanted = read(variants[i], snapshots[i]);
+      FitSnapshot(plan, merged, variants[i], snapshots[i]);
+      Check(snapshots[i].images.size() == merged.images.size() && read(merged, snapshots[i]) == wanted,
+            "a key of a mixed table found another image");
+    }
+  }
+}
+
+// Renumbering a table must leave the words of a resident heap beside it alone.
+void TestHeapBesideMixedTable() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Class = Prospero::TextureNumericClass;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Pixel;
+  plan.info.images.resize(2u);
+  const auto variant = [](std::string_view kinds, ResourceSnapshot &snapshot) {
+    ResourceSpecialization result;
+    // One word of the shader, then the heap's slot count and slot address, then the table's keys.
+    snapshot = {.flattened_srt = {77u, 40000u, 0x20000000u, 0x7fu}};
+    result.images.resize(2u, {.numeric_class = Class::Float});
+    snapshot.images.resize(2u, {.dword_count = 8u});
+    result.images[0].indirect_root = 0u;
+    result.images[0].indirect_mapping_offset = 1u;
+    result.images[0].heap = true;
+    result.images[1].indirect_root = 1u;
+    result.images[1].indirect_mapping_offset = 4u;
+    for (const auto kind : {Class::Float, Class::Uint}) {
+      auto child = result.images[0];
+      child.numeric_class = kind;
+      result.images.push_back(child);
+      snapshot.images.push_back({.dword_count = 8u});
+    }
+    snapshot.flattened_srt.push_back(static_cast<uint32_t>(kinds.size()));
+    for (uint32_t i = 0; i < kinds.size(); ++i) {
+      snapshot.flattened_srt.push_back(i + 1u);
+      result.images.push_back({.numeric_class = kinds[i] == 'U' ? Class::Uint : Class::Float, .indirect_root = 1u});
+      snapshot.images.push_back({.dwords = {i + 1u}, .dword_count = 8u});
+    }
+    return result;
+  };
+  std::array<ResourceSnapshot, 2> snapshots;
+  const auto first = variant("FU", snapshots[0]), second = variant("UFF", snapshots[1]);
+  auto merged = second;
+  const std::array known{&first};
+  MergeSpecializations(plan, known, &snapshots[1], merged);
+  Check(ServesSpecialization(plan, merged, second, &snapshots[1]), "a table beside a heap needed its own module");
+  FitSnapshot(plan, merged, second, snapshots[1]);
+  const auto &flat = snapshots[1].flattened_srt;
+  const auto heap = merged.images[0].indirect_mapping_offset, table = merged.images[1].indirect_mapping_offset;
+  Check(flat[heap] == 40000u && flat[heap + 1u] == 0x20000000u && flat[heap + 2u] == 0x7fu, "a heap's slot words changed");
+  std::vector<uint32_t> children;
+  for (uint32_t i = 2; i < merged.images.size(); ++i)
+    if (merged.images[i].indirect_root == 1u) children.push_back(i);
+  for (uint32_t key = 0; key < 3u; ++key) {
+    const auto image = children.at(flat[table + 1u + key] - 1u);
+    Check(snapshots[1].images[image].dwords[0] == key + 1u &&
+              merged.images[image].numeric_class == (key == 0u ? Class::Uint : Class::Float),
+          "a key beside a heap found another image");
+  }
 }
 
 void TestShaderCacheRecords() {
@@ -2088,6 +2214,8 @@ int main() {
   TestRuntimeStrideSharesModule();
   TestTableCapacitySharesModule();
   TestSearchedImageTablesShareModule();
+  TestMixedTablesShareModule();
+  TestHeapBesideMixedTable();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
