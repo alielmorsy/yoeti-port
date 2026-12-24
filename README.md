@@ -1,5 +1,7 @@
 # Ghost of Yōtei PC Port
 
+> [!IMPORTANT]
+> Please note this still very early in development contributing is very very welcomed. If you don't know what to do here, I suggest you to tell your claude probably to find what parts of the draw calls can be optimized (Yes still GPU is the issue after all these edits)
 Ghost of Yōtei PC port, written on top of [KytyPS5](https://github.com/KytyPS5/KytyPS5) with custom patches.
 
 > [!IMPORTANT]
