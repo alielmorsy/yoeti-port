@@ -474,6 +474,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+	const auto extensions_before_dlss = static_cast<uint32_t>(device_extensions.size());
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
@@ -736,8 +737,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 
 	vk::Device device = nullptr;
-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
-	                     "vkCreateDevice");
+	auto       result = physical_device.createDevice(&create.get(), nullptr, &device);
+	if (result != vk::Result::eSuccess && extension_count > extensions_before_dlss) {
+		// VK_NVX_binary_import needs a CUDA address window; see ReserveGuestRegions.
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "WARNING: DLSS: no Vulkan device with its extensions ({}); continuing without DLSS.\n",
+		    vk::to_string(result)));
+		Dlss::Shutdown();
+		create.get<vk::DeviceCreateInfo>().enabledExtensionCount = extensions_before_dlss;
+		result = physical_device.createDevice(&create.get(), nullptr, &device);
+	}
+	RequireVulkanSuccess(result, "vkCreateDevice");
 	return device;
 }
 

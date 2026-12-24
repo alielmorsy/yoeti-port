@@ -1,9 +1,11 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
+#include "graphics/host_gpu/renderer/upscaler/fsr3Passes.h"
 
 #include <SDL3/SDL_loadso.h>
 #include <array>
+#include <cmath>
 #include <gtest/gtest.h>
 #include <map>
 #include <optional>
@@ -297,6 +299,68 @@ TEST(DlssTest, EvaluationPassesTheRequest) {
 	Dlss::SetEvaluation(recorder, request, inputs, false);
 	EXPECT_EQ(values["ExposureTexture"], Value(static_cast<void*>(&exposure)));
 	EXPECT_EQ(values["Reset"], Value(0));
+}
+
+TEST(DlssTest, Fsr3ConstantsBecomeARequest) {
+	Fsr3::Constants constants {};
+	constants.render_size[0]     = 1664;
+	constants.render_size[1]     = 936;
+	constants.upscale_size[0]    = 2560;
+	constants.upscale_size[1]    = 1440;
+	constants.jitter[0]          = 0.25f;
+	constants.jitter[1]          = -0.375f;
+	constants.motion_scale[0]    = -1.0f; // the game's vectors point with the motion, in UV
+	constants.motion_scale[1]    = -1.0f;
+	constants.delta_pre_exposure = 2.0f;
+	constants.frame_index        = 7.0f;
+	float         pre_exposure   = 0.5f;
+	Pssr::Request request {};
+	ASSERT_TRUE(Fsr3::Translate(constants, pre_exposure, request));
+	EXPECT_EQ(request.width, 1664u);
+	EXPECT_EQ(request.height, 936u);
+	EXPECT_EQ(request.jitter[0], 0.25f);
+	EXPECT_EQ(request.jitter[1], -0.375f);
+	EXPECT_EQ(request.motion_scale[0], -1664.0f);
+	EXPECT_EQ(request.motion_scale[1], -936.0f);
+	EXPECT_EQ(request.pre_exposure, 1.0f);
+	EXPECT_EQ(pre_exposure, 1.0f);
+	EXPECT_EQ(request.flags, Pssr::kReverseDepth | Pssr::kAutoExposure);
+
+	// Frame 0 discards the history, and with it the known pre-exposure.
+	constants.frame_index = 0.0f;
+	pre_exposure          = 8.0f;
+	ASSERT_TRUE(Fsr3::Translate(constants, pre_exposure, request));
+	EXPECT_EQ(request.flags, Pssr::kReverseDepth | Pssr::kAutoExposure | Pssr::kReset);
+	EXPECT_EQ(request.pre_exposure, 1.0f);
+
+	const auto refuses = [&](auto change) {
+		auto changed = constants;
+		change(changed);
+		return !Fsr3::Translate(changed, pre_exposure, request);
+	};
+	EXPECT_TRUE(refuses([](auto& changed) { changed.render_size[0] = 0; }));
+	EXPECT_TRUE(refuses([](auto& changed) { changed.render_size[1] = 1441; }));
+	EXPECT_TRUE(refuses([](auto& changed) { changed.jitter[0] = NAN; }));
+	EXPECT_TRUE(refuses([](auto& changed) { changed.motion_scale[1] = 0.0f; }));
+}
+
+TEST(DlssTest, EitherOptionSelectsDlss) {
+	EXPECT_FALSE(Config::DlssEnabled());
+	Config::Initialize();
+	Config::ConfigOptions options;
+	Config::Load(options);
+	EXPECT_FALSE(Config::DlssEnabled());
+	options.fsr3_to_dlss = true;
+	Config::Load(options);
+	EXPECT_TRUE(Config::DlssEnabled());
+	options.fsr3_to_dlss  = false;
+	options.pssr_upscaler = Config::PssrUpscaler::DLSS;
+	Config::Load(options);
+	EXPECT_FALSE(Config::DlssEnabled());
+	options.pro_enabled = true;
+	Config::Load(options);
+	EXPECT_TRUE(Config::DlssEnabled());
+	Config::Shutdown();
 }
 
 // DLSS loads NGX, which needs one instance extension, only when selected with a folder.

@@ -13,7 +13,7 @@ enum class PageFaultAccess;
 namespace Libs::LibKernel::Memory {
 
 void Initialize();
-// Idempotent entry point kept for startup ordering; Regions 0-2 are now reserved up front in
+// Idempotent entry point kept for startup ordering; all regions are now reserved up front in
 // Initialize() before host subsystems can claim HOST_USER_MIN (0x1000000000).
 void ReserveGuestAddressSpace();
 void Shutdown();

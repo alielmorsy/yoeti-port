@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -9,11 +10,14 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/fsr3Passes.h"
 #include "graphics/shader/shaderBindings.h"
+#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <utility>
 
 namespace Libs::Graphics {
 namespace {
@@ -109,11 +113,27 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
 	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
 	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
+	(void)RecordUpscale(buffer, request, true);
+}
+
+bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& request,
+                                   bool pssr) {
+	ShaderTextureResource input_descriptor {}, output_descriptor {};
+	std::copy_n(request.input, 8, input_descriptor.fields);
+	std::copy_n(request.output, 8, output_descriptor.fields);
 	const auto input_width = std::max(1u, (input_descriptor.Width5() + 1u) >>
 	                                         input_descriptor.BaseLevel());
 	const auto input_height = std::max(1u, (input_descriptor.Height5() + 1u) >>
 	                                          input_descriptor.BaseLevel());
-	EXIT_IF(request.width > input_width || request.height > input_height);
+	// PSSR's requests come from our library. A game's own FSR3 may bring anything.
+	const auto refused = [&](bool unusable) {
+		EXIT_IF(pssr && unusable);
+		if (unusable) {
+			ResetBindings();
+		}
+		return unusable;
+	};
+	if (refused(request.width > input_width || request.height > input_height)) return false;
 	PssrParameters parameters {{request.width, request.height},
 	                           {output_descriptor.Width5() + 1u, output_descriptor.Height5() + 1u},
 	                           {4, 4, 4, 4}};
@@ -146,8 +166,10 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	BindImage(input.image_id, false);
 	auto output = resolve(request.output, true);
 	BindImage(output.image_id, true);
-	EXIT_IF(input.desc.info.data.address < output.desc.info.data.End() &&
-	        output.desc.info.data.address < input.desc.info.data.End());
+	if (refused(input.desc.info.data.address < output.desc.info.data.End() &&
+	            output.desc.info.data.address < input.desc.info.data.End())) {
+		return false;
+	}
 	// Depth, motion vectors and exposure for DLSS or FSR, which write the output unswizzled.
 	const std::array<const uint32_t*, 3>         dlss_words {request.depth, request.motion,
 	                                                         request.exposure};
@@ -183,11 +205,13 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	auto& destination = cache.GetImage(output.image_id);
 	const auto& source_view = input.desc.view_info;
 	const auto& destination_view = output.desc.view_info;
-	EXIT_IF(source.info.IsDepth() || destination.info.IsDepth() ||
-	        source.backing.samples != 1 || destination.backing.samples != 1 ||
-	        (input.image_id == output.image_id &&
-	         source_view.base_level == destination_view.base_level &&
-	         source_view.base_layer == destination_view.base_layer));
+	if (refused(source.info.IsDepth() || destination.info.IsDepth() ||
+	            source.backing.samples != 1 || destination.backing.samples != 1 ||
+	            (input.image_id == output.image_id &&
+	             source_view.base_level == destination_view.base_level &&
+	             source_view.base_layer == destination_view.base_layer))) {
+		return false;
+	}
 
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
@@ -250,8 +274,12 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
 		if (readable && Upscale(command, request, inputs)) {
 			ResetBindings();
-			return;
+			return true;
 		}
+	}
+	if (!pssr) {
+		ResetBindings();
+		return false;
 	}
 	auto& graphics = m_context.GetGraphics();
 	if (m_pssr_pipeline == nullptr) {
@@ -301,6 +329,63 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	                 (parameters.output_size[1] + 7) / 8, 1);
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
+	return true;
+}
+
+bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
+	if (Dlss::Capabilities() == nullptr || Fsr::Enabled()) {
+		return false;
+	}
+	const auto& info      = input.stage.module->info;
+	const auto& resources = *input.stage.resources;
+	const auto  image     = [&](size_t index) { return resources.images[index].dwords.data(); };
+	switch (info.shader_hash) {
+		case Fsr3::PREPARE_INPUTS: {
+			m_fsr3_request.reset();
+			Fsr3::Constants constants;
+			const auto      address =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]).Base48();
+			Pssr::Request request {};
+			if (!m_context.GetBufferCache().HasGpuDirtyBytes(address, sizeof(constants)) &&
+			    LibKernel::Memory::TryReadBacking(address, &constants, sizeof(constants)) &&
+			    Fsr3::Translate(constants, m_fsr3_pre_exposure, request)) {
+				std::copy_n(image(0), 8, request.depth);
+				std::copy_n(image(1), 8, request.motion);
+				std::copy_n(image(3), 8, request.input);
+				request.context = info.shader_hash;
+				m_fsr3_request  = request;
+			}
+			break;
+		}
+		case Fsr3::PYRAMIDS:
+		case Fsr3::SHADING_CHANGE:
+		case Fsr3::PREPARE_REACTIVITY:
+		case Fsr3::LUMA_INSTABILITY: break;
+		case Fsr3::ACCUMULATE: {
+			auto request = std::exchange(m_fsr3_request, std::nullopt);
+			// Both passes read the color image, so their bindings are in the expected order.
+			if (request && std::equal(request->input, request->input + 8, image(6))) {
+				std::copy_n(image(9), 8, request->output);
+				buffer.EndRendering();
+				auto&      timer = m_context.GetCommandScheduler().GetGpuTimer();
+				const auto span  = timer.BeginSpan(info.shader_hash, true);
+				m_fsr3_replaced = RecordUpscale(buffer, *request, false);
+				timer.EndSpan(span);
+			} else {
+				m_fsr3_replaced = false;
+			}
+			static bool warned = false;
+			if (!m_fsr3_replaced && !std::exchange(warned, true)) {
+				Log::WriteToConsoleAndLog(
+				    "WARNING: DLSS did not take the game's FSR3 pass; FSR3 runs.\n");
+			}
+			return m_fsr3_replaced;
+		}
+		default: return false;
+	}
+	// What these passes write is read by FSR3 alone. They run until DLSS has upscaled a frame.
+	// shortcut: when DLSS fails later, FSR3 blends stale history for some frames; reset it if seen.
+	return m_fsr3_request && m_fsr3_replaced;
 }
 
 } // namespace Libs::Graphics

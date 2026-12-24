@@ -422,6 +422,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		return;
 	}
 
+	if (Config::Fsr3ToDlssEnabled() && ReplaceFsr3(input_info, buffer)) {
+		ResetBindings();
+		return;
+	}
+
 	if (use_thread_dimensions) {
 		thread_group_x = input_info.workgroup_counts[0];
 		thread_group_y = input_info.workgroup_counts[1];

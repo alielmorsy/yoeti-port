@@ -59,6 +59,8 @@ static void PrintUsage() {
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
 	         "                                       DLSS, or FSR. Default: Linear.\n");
+	::printf("  --fsr3-to-dlss                       Run DLSS in place of the game's own FSR3,\n"
+	         "                                       in games whose FSR3 shaders are known.\n");
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
@@ -206,6 +208,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
     {"--trinity", &ConfigOptions::pro_enabled},
+    {"--fsr3-to-dlss", &ConfigOptions::fsr3_to_dlss},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
     {"--network-connected", &ConfigOptions::network_connected},

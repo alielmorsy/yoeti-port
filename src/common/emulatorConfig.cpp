@@ -141,6 +141,16 @@ const std::filesystem::path& GetFsrFolder() {
 	return g_config->fsr_folder;
 }
 
+bool Fsr3ToDlssEnabled() {
+	return g_config->fsr3_to_dlss;
+}
+
+bool DlssEnabled() {
+	return g_config != nullptr &&
+	       (g_config->fsr3_to_dlss ||
+	        (g_config->pro_enabled && g_config->pssr_upscaler == PssrUpscaler::DLSS));
+}
+
 bool AmdCpuEnabled() {
 	return g_config->amd_cpu_enabled;
 }

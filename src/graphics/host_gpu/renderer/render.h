@@ -296,6 +296,10 @@ private:
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
+	// Upscales with DLSS or FSR; PSSR falls back to linear scaling. False if nothing was written.
+	bool RecordUpscale(CommandBuffer& buffer, const Pssr::Request& request, bool pssr);
+	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
+	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
 
 	// A null feature is one the upscaler refused or failed.
 	struct UpscalerContext {
@@ -325,6 +329,10 @@ private:
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
+	// Of the FSR3 frame being recorded; its images are what the game passed in.
+	std::optional<Pssr::Request>          m_fsr3_request;
+	float                                 m_fsr3_pre_exposure = 1.0f;
+	bool                                  m_fsr3_replaced     = false; // in the last FSR3 frame
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 
 	friend class CommandProcessor;

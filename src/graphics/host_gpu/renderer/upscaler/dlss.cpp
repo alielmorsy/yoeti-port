@@ -91,7 +91,9 @@ float ComputeFrameTimeMs(const Feature* feature, bool reset) {
 }
 
 void Warn(std::string_view text) {
-	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
+	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; {}.\n", text,
+	                                      Config::Fsr3ToDlssEnabled() ? "the game's FSR3 runs"
+	                                                                  : "PSSR scales linearly"));
 }
 
 // Falls back to <executable-dir>/dlss when no --dlss-folder is set, so DLSS works with just
@@ -262,7 +264,7 @@ void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& 
 }
 
 void Load() {
-	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
+	if (!Config::DlssEnabled()) {
 		return;
 	}
 	if (DlssFolder().empty()) {
@@ -362,7 +364,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 		Shutdown();
 		return;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("DLSS: upscaling PSSR with the model in {}\n", folder));
+	Log::WriteToConsoleAndLog(fmt::format("DLSS: using the model in {}\n", folder));
 }
 
 void Shutdown() {

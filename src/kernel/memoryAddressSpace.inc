@@ -53,7 +53,7 @@ public:
 			     "this up front, so the paging file is usually what needs to be larger.\n",
 			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
 		}
-		// Place the internal writable alias strictly above all guest regions (Regions 0-2), so it
+		// Place the internal writable alias strictly above all guest regions, so it
 		// can never collide with HOST_USER_MIN (0x1000000000) or any guest mapping.
 		MEM_ADDRESS_REQUIREMENTS addr_req {};
 		addr_req.LowestStartingAddress =
@@ -524,22 +524,22 @@ public:
 		GetSystemInfo(&info);
 		m_granularity = info.dwAllocationGranularity;
 #endif
-		// Reserve all guest address regions (Regions 0-2) up front before mapping the
+		// Reserve all guest address regions up front before mapping the
 		// backing alias or initializing host drivers/Vulkan. Leaving Region 1 (0x1000000000..)
 		// unreserved lets Windows/Vulkan/SDL allocate at HOST_USER_MIN (0x1000000000), causing
 		// libc.prx's fixed heap BatchMap at 0x1000000000 to fail with EINVAL.
-		ReserveGuestRegions(0, 3);
+		ReserveGuestRegions(0, 4);
 		m_remaining_reserved = true;
 		m_backing            = new GuestBackingStore(backing_size);
 	}
 
-	// Reserves the user address space and extended memory (Regions 1 and 2). Must be called
+	// Reserves the user address space and extended memory (Regions 1 to 3). Must be called
 	// after host GPU/DLSS initialization. Returns true if newly reserved on this call.
 	bool ReserveRemainingGuestRegions() {
 		if (m_remaining_reserved) {
 			return false;
 		}
-		ReserveGuestRegions(1, 3);
+		ReserveGuestRegions(1, 4);
 		m_remaining_reserved = true;
 		return true;
 	}
@@ -961,10 +961,16 @@ private:
 	}
 #endif
 
-	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 3) {
-		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
+	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 4) {
+		// DLSS needs VK_NVX_binary_import, for which the NVIDIA driver places a CUDA window below
+		// 1 TiB when the device is created. Keep one free, above what games have been seen to map.
+		constexpr uint64_t CUDA_WINDOW_MIN = 0xdc00000000ull;
+		constexpr uint64_t CUDA_WINDOW_END = 0xec00000000ull;
+		const bool         cuda_window     = Config::DlssEnabled();
+		const std::array<std::pair<uint64_t, uint64_t>, 4> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
-		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
+		    {HOST_USER_MIN, cuda_window ? CUDA_WINDOW_MIN : HOST_USER_MAX + 1u},
+		    {cuda_window ? CUDA_WINDOW_END : HOST_USER_MAX + 1u, HOST_USER_MAX + 1u},
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
 
