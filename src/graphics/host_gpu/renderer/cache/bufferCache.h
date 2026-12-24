@@ -63,12 +63,18 @@ public:
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
-	// the work that writes them is submitted, and publishes the finished ones.
+	// the work that writes them is finished, and publishes the copies that landed.
 	void                   CopyHotPages() {
-		if (m_hot_pages.AnyWritten() && m_hot_tick != CurrentTick()) {
-			StartHotCopies();
+		if (!m_hot_pages.AnyWritten() && m_hot_transfers.empty()) {
+			return;
 		}
-		if (!m_hot_transfers.empty() && ++m_hot_polls % 64 == 0) {
+		const bool poll = ++m_hot_polls % 64 == 0;
+		if (m_hot_pages.AnyWritten()) {
+			if (const auto limit = HotCopyLimit(poll); limit != m_hot_tick) {
+				StartHotCopies(limit);
+			}
+		}
+		if (poll) {
 			PublishHotCopies();
 		}
 	}
@@ -192,7 +198,10 @@ private:
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
 	void TouchBuffer(const Buffer& buffer);
 	[[nodiscard]] uint64_t CurrentTick() const;
-	void                   StartHotCopies();
+	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
+	// that would have to wait for the GPU itself is not worth a place in the queue.
+	[[nodiscard]] uint64_t HotCopyLimit(bool refresh);
+	void                   StartHotCopies(uint64_t limit);
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
@@ -236,6 +245,7 @@ private:
 		uint64_t                    first   = 0; // Guest address of staging's first byte.
 		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
 		uint64_t                    tick    = 0; // The writes it waits for.
+		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
@@ -254,11 +264,15 @@ private:
 	                                         GuestWait* wait);
 	[[nodiscard]] GuestTransfer* SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
 	                                                 uint64_t size, uint64_t write_tick);
-	// Publishes the pages of a finished transfer that the GPU did not write meanwhile.
+	// Whether the transfer only waits for another one ahead of it, which a new copy would pass.
+	[[nodiscard]] bool IsHeldUp(const GuestTransfer& transfer);
+	// Publishes the pages of a finished transfer that the GPU did not write meanwhile. Transfers can
+	// finish in any order: pages written or published since this one was submitted are left alone.
 	void FinishGuestTransfer(GuestTransfer& transfer);
 	// Buffers must outlive the transfers reading them.
 	void WaitGuestTransfers();
-	void SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick);
+	// Returns whether the writes were finished already.
+	bool SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick);
 	void                   CopyHostStores();
 	// Stores downloaded bytes in guest memory, except those a host thread stored since.
 	void                   PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size);
@@ -285,8 +299,8 @@ private:
 	vk::Fence                                         m_transfer_fence   = nullptr;
 	std::array<GuestTransfer, 32>                     m_guest_transfers;
 	HotPages                                          m_hot_pages;
-	std::deque<GuestTransfer*>                        m_hot_transfers; // In submission order.
-	uint64_t                                          m_hot_tick  = 0; // Of the last start.
+	std::deque<GuestTransfer*>                        m_hot_transfers;
+	uint64_t                                          m_hot_tick  = 0; // Limit of the last start.
 	uint32_t                                          m_hot_polls = 0;
 	// Pages whose unfinished writes made the GPU thread wait.
 	RangeSet                                          m_awaited_pages;

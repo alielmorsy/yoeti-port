@@ -651,15 +651,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
 	device_features.sparseResidencyBuffer = graphics.sparse_buffers_enabled;
 	const bool transfer_queue = graphics.transfer_queue_family != static_cast<uint32_t>(-1);
-	std::fprintf(stderr, "Vulkan: transfer-queue readbacks %s, sparse BDA page table %s\n",
-	             transfer_queue ? "on" : "off", graphics.sparse_buffers_enabled ? "on" : "off");
+	const auto transfer_queues =
+	    GraphicContext::TransferQueueCount(physical_device, graphics.transfer_queue_family);
+	std::fprintf(stderr, "Vulkan: transfer-queue readbacks %s (%u queues), sparse BDA page table %s\n",
+	             transfer_queue ? "on" : "off", transfer_queue ? transfer_queues : 0u,
+	             graphics.sparse_buffers_enabled ? "on" : "off");
 
-	const float                     queue_priority = 1.0f;
+	const float                     queue_priorities[] {1.0f, 1.0f};
 	const vk::DeviceQueueCreateInfo queue_create_infos[] {
-	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority},
+	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = queue_priorities},
 	    {.queueFamilyIndex = graphics.transfer_queue_family,
-	     .queueCount       = 1,
-	     .pQueuePriorities = &queue_priority}};
+	     .queueCount       = transfer_queues,
+	     .pQueuePriorities = queue_priorities}};
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = transfer_queue ? 2u : 1u,
 	                                        .pQueueCreateInfos       = queue_create_infos,
@@ -1040,6 +1043,11 @@ void WindowContext::CreateVulkan() {
 	if (graphic_ctx.transfer_queue_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
 		                            &graphic_ctx.transfer_queue);
+		if (GraphicContext::TransferQueueCount(graphic_ctx.physical_device,
+		                                       graphic_ctx.transfer_queue_family) > 1) {
+			graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 1,
+			                            &graphic_ctx.ready_transfer_queue);
+		}
 	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

@@ -292,6 +292,15 @@ void TestHotPages() {
   hot.NoteWrite(page * 6, 8, 50);
   hot.Forget(4 + Libs::Graphics::HotPages::IdleFrames);
   Check(hot.Size() == 0 && !hot.AnyWritten(), "an idle page stayed hot");
+
+  // A page still being written neither holds up a finished one nor gets lost.
+  for (const uint64_t address : {page * 4, page * 6})
+    for (uint64_t frame = 1; frame <= 2; ++frame) hot.NoteWait(address, frame);
+  hot.NoteWrite(page * 4, 8, 61);
+  hot.NoteWrite(page * 6, 8, 60);
+  Check(copy(61, 6) == 1 && copied[0] == std::pair {page * 6, uint64_t {60}} && hot.AnyWritten() &&
+            copy(62, 6) == 1 && copied[0] == std::pair {page * 4, uint64_t {61}} && !hot.AnyWritten(),
+        "an unfinished page held up a finished one or was forgotten");
 }
 
 void TestSharedWatcherCounts() {

@@ -128,6 +128,14 @@ struct Stats {
 	std::atomic<uint64_t>                           gpu_instance_counts {0};
 	std::atomic<uint64_t>                           hot_copies {0}; // Copied before a read.
 	std::atomic<uint64_t>                           hot_pages {0};
+	// Transfer-queue copies whose writes were finished at submission, and the others.
+	std::atomic<uint64_t>                           finished_copies {0};
+	std::atomic<uint64_t>                           unfinished_copies {0};
+	std::atomic<uint64_t>                           held_up_copies {0}; // Not waited for: see IsHeldUp.
+	// What threads waited for a copy of finished writes.
+	std::atomic<uint64_t>                           finished_waits {0};
+	std::atomic<uint64_t>                           finished_wait_ns {0};
+	std::atomic<uint64_t>                           finished_wait_peak {0}; // Since the last print.
 	std::array<std::atomic<uint64_t>, kComputeBarrierNames.size()> compute_barriers {};
 	std::atomic<uint64_t>                           compute_dispatches {0};
 	std::atomic<uint64_t>                           compute_overlaps {0};
@@ -415,6 +423,13 @@ inline void RecordPeak(std::atomic<uint64_t>& peak, uint64_t value) noexcept {
 	}
 }
 
+inline void RecordFinishedCopyWait(uint64_t ns) noexcept {
+	auto& s = GetStats();
+	s.finished_waits.fetch_add(1, std::memory_order_relaxed);
+	s.finished_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+	RecordPeak(s.finished_wait_peak, ns);
+}
+
 inline void RecordOrderedAppend(uint64_t groups) noexcept {
 	auto& s = GetStats();
 	s.ordered_append_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -628,6 +643,16 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out, "  HOT_PAGES: %llu pages, %.1f copies/s ahead of reads\n",
 	             static_cast<unsigned long long>(s.hot_pages.load(std::memory_order_relaxed)),
 	             s.hot_copies.exchange(0, std::memory_order_relaxed) / seconds);
+	const auto copy_waits = s.finished_waits.exchange(0, std::memory_order_relaxed);
+	std::fprintf(out,
+	             "  TRANSFER_COPIES: of finished writes %.1f/s, waited for %.1f/s, avg %.3f ms, longest "
+	             "%.2f ms | of unfinished writes %.1f/s, held up and passed by %.1f/s\n",
+	             s.finished_copies.exchange(0, std::memory_order_relaxed) / seconds, copy_waits / seconds,
+	             s.finished_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 /
+	                 static_cast<double>(std::max<uint64_t>(copy_waits, 1)),
+	             s.finished_wait_peak.exchange(0, std::memory_order_relaxed) / 1e6,
+	             s.unfinished_copies.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.held_up_copies.exchange(0, std::memory_order_relaxed) / seconds);
 	std::vector<std::pair<uint32_t, std::pair<uint64_t, WaitReason>>> top;
 	for (const auto& [site, count]: ReadbackSites()) {
 		top.emplace_back(count, site);

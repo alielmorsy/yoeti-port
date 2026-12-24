@@ -8294,6 +8294,53 @@ public:
       Require(name, "submitted write", read(0x9000) == 163, "a submitted write was stale");
     });
 
+    // A copy of finished bytes does not wait behind one whose write is still running, and an older
+    // copy that lands after newer bytes were published does not replace them.
+    {
+      bool overtook = false;
+      double copy_us = 0, write_us = 0;
+      for (u32 round = 0; round < 50 && !overtook; ++round) {
+        on_gpu([&] {
+          write(0x10000, 800 + round);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
+          for (u32 fill = 0; fill < 2000; ++fill)
+            buffer.Fill(buffer.Offset(base + 0x80000), 0x60000, fill);
+          write(0xf0000, 900 + round);
+          cache.StampGpuWrites();
+          const auto running = scheduler.CurrentTick();
+          scheduler.Flush();
+          Require(name, "copy of a running write", !cache.PollReadback(base + 0xf0000, 4) ||
+                      read(0xf0000) == 900 + round, "a poll returned a stale value");
+          const auto start = std::chrono::steady_clock::now();
+          const auto elapsed = [&] {
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+          };
+          cache.ReadMemory(base + 0x10000, 4);
+          copy_us = elapsed();
+          overtook = !scheduler.IsFree(running);
+          Require(name, "finished copy", read(0x10000) == 800 + round, "a finished copy was stale");
+          // Rewritten while the first copy waits, then read at once.
+          write(0xf0000, 1900 + round);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          write_us = elapsed();
+          cache.ReadMemory(base + 0xf0000, 4);
+          Require(name, "newer copy", read(0xf0000) == 1900 + round, "the newer copy was stale");
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while (cache.HasPolledReadback() && std::chrono::steady_clock::now() < deadline)
+            (void)cache.FinishPolledReadbacks();
+          Require(name, "older copy", !cache.HasPolledReadback() && read(0xf0000) == 1900 + round,
+                  "an older copy replaced newer bytes");
+        });
+      }
+      std::printf("[gpu]     %s: with %d transfer queues a finished copy took %.0f us, the write ahead of it %.0f us\n",
+                  name, m_ready_transfer_queue != nullptr ? 2 : 1, copy_us, write_us);
+      Require(name, "finished copy first", overtook || m_ready_transfer_queue == nullptr,
+              "a finished copy waited for a running write");
+    }
+
     // A page read every frame is copied ahead: from the third frame on it is open before the read.
     for (u32 frame = 0; frame < 6; ++frame) {
       on_gpu([&] {
@@ -8305,6 +8352,7 @@ public:
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (frame >= 2 && cache.IsRegionGpuModified(base + 0x70000, 4) &&
                std::chrono::steady_clock::now() < deadline) {
+          cache.CopyHotPages(); // The write may have finished only now.
           cache.PublishHotCopies();
         }
       });
@@ -8343,6 +8391,39 @@ public:
       Require(name, "copies made ahead", !back.load() &&
                   *reinterpret_cast<const volatile u32 *>(base + 0x70000) == 1599,
               "a copy made ahead replaced newer bytes");
+    }
+
+    {
+      // A copy ahead leaves out a page between hot ones whose newer write is still running.
+      for (u32 frame = 0; frame < 4; ++frame) {
+        on_gpu([&] {
+          write(0x72000, frame);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+        });
+        (void)*reinterpret_cast<const volatile u32 *>(base + 0x72000);
+        on_gpu([&] { cache.RunGarbageCollector(); });
+      }
+      on_gpu([&] {
+        for (u32 page = 0; page < 3; ++page) write(0x70000 + page * 0x1000, 2000 + page);
+        cache.StampGpuWrites();
+        scheduler.Finish();
+        auto &buffer = cache.GetBuffer(cache.FindBuffer(base, size));
+        for (u32 fill = 0; fill < 2000; ++fill)
+          buffer.Fill(buffer.Offset(base + 0x80000), 0x60000, fill);
+        write(0x71000, 2100);
+        cache.StampGpuWrites();
+        scheduler.Flush();
+        for (u32 poll = 0; poll < 256; ++poll) {
+          cache.CopyHotPages();
+          Require(name, "page between hot pages",
+                  cache.HasGpuDirtyBytes(base + 0x71000, 4) || read(0x71000) == 2100,
+                  "a copy ahead published a page before its latest write");
+        }
+        scheduler.Finish();
+        cache.ReadMemory(base + 0x71000, 4);
+        Require(name, "page between hot pages, read", read(0x71000) == 2100, "a write was lost");
+      });
     }
 
     // Another thread, through the fault route, for submitted and recorded writes.
@@ -26333,6 +26414,7 @@ private:
     m_runtime_context.queue = m_queue;
     m_runtime_context.transfer_queue_family = m_transfer_queue_family;
     m_runtime_context.transfer_queue = m_transfer_queue;
+    m_runtime_context.ready_transfer_queue = m_ready_transfer_queue;
     m_runtime_context.sparse_buffers_enabled = m_sparse_buffers;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
@@ -26588,15 +26670,17 @@ private:
           "will be skipped\n");
     }
 
-    float priority = 1.0f;
+    const std::array priorities{1.0f, 1.0f};
     std::array<vk::DeviceQueueCreateInfo, 2> queue_info{};
     m_transfer_queue_family = GraphicContext::FindTransferQueueFamily(m_physical_device);
     const std::array families{m_queue_family, m_transfer_queue_family};
     for (size_t index = 0; index < families.size(); ++index) {
       queue_info[index].queueFamilyIndex = families[index];
       queue_info[index].queueCount = 1;
-      queue_info[index].pQueuePriorities = &priority;
+      queue_info[index].pQueuePriorities = priorities.data();
     }
+    queue_info[1].queueCount =
+        GraphicContext::TransferQueueCount(m_physical_device, m_transfer_queue_family);
 
     vk::DeviceCreateInfo device_info{};
     device_info.sType = vk::StructureType::eDeviceCreateInfo;
@@ -26729,6 +26813,8 @@ private:
     m_device.getQueue(m_queue_family, 0, &m_queue);
     if (m_transfer_queue_family != UINT32_MAX) {
       m_device.getQueue(m_transfer_queue_family, 0, &m_transfer_queue);
+      if (queue_info[1].queueCount > 1)
+        m_device.getQueue(m_transfer_queue_family, 1, &m_ready_transfer_queue);
     }
 
     vk::CommandPoolCreateInfo pool_info{};
@@ -27047,6 +27133,7 @@ private:
   u32 m_queue_family = 0;
   u32 m_transfer_queue_family = UINT32_MAX;
   vk::Queue m_transfer_queue = nullptr;
+  vk::Queue m_ready_transfer_queue = nullptr;
   bool m_sparse_buffers = false;
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;

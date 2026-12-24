@@ -155,6 +155,18 @@ uint32_t GraphicContext::FindTransferQueueFamily(vk::PhysicalDevice device) {
 	return static_cast<uint32_t>(-1);
 }
 
+bool GraphicContext::FinishedCopiesFirst() {
+	static const bool enabled = !DisabledByEnvironment("KYTY_READY_TRANSFER_QUEUE");
+	return enabled;
+}
+
+uint32_t GraphicContext::TransferQueueCount(vk::PhysicalDevice device, uint32_t family) {
+	const auto families = device.getQueueFamilyProperties();
+	return family < families.size() && FinishedCopiesFirst()
+	           ? std::min(families[family].queueCount, 2u)
+	           : 1u;
+}
+
 bool GraphicContext::SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t family) {
 	const auto families = device.getQueueFamilyProperties();
 	const auto features = device.getFeatures();

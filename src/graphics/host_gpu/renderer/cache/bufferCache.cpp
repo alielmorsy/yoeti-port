@@ -266,10 +266,21 @@ uint64_t BufferCache::CurrentTick() const {
 	return m_scheduler.CurrentTick();
 }
 
-void BufferCache::StartHotCopies() {
+uint64_t BufferCache::HotCopyLimit(bool refresh) {
+	if (!GraphicContext::FinishedCopiesFirst()) {
+		return m_scheduler.CurrentTick();
+	}
+	auto& master = m_scheduler.GetMasterSemaphore();
+	if (refresh) {
+		master.Refresh();
+	}
+	return master.KnownGpuTick() + 1;
+}
+
+void BufferCache::StartHotCopies(uint64_t limit) {
 	constexpr size_t   MaxTransfers = 16; // The others stay free for threads that wait.
 	constexpr uint64_t MaxGap       = 32 * 1024;
-	m_hot_tick      = m_scheduler.CurrentTick();
+	m_hot_tick      = limit;
 	uint64_t begin  = 0;
 	uint64_t end    = 0;
 	uint64_t tick   = 0;
@@ -292,7 +303,9 @@ void BufferCache::StartHotCopies() {
 		if (owner == nullptr || IsBufferInvalid(*owner)) {
 			return true;
 		}
+		// A pending write to a page in the gap would be missing from the copy, unnoticed.
 		if (begin == end || page - end > MaxGap || page + TRACKER_PAGE_SIZE - begin > DownloadWindowSize ||
+		    (page != end && PendingWriteTick(end, page - end) != 0) ||
 		    !m_slot_buffers[*owner].IsInBounds(begin, TRACKER_PAGE_SIZE)) {
 			submit();
 			begin = end = 0;
@@ -310,29 +323,38 @@ void BufferCache::StartHotCopies() {
 }
 
 void BufferCache::PublishHotCopies() {
-	while (!m_hot_transfers.empty()) {
-		auto& transfer = *m_hot_transfers.front();
-		if (transfer.busy) {
-			const auto status = m_graphics.device.getFenceStatus(transfer.fence);
-			if (status == vk::Result::eNotReady) {
-				return;
-			}
-			RequireVulkanSuccess(status, "poll hot page copy");
+	const auto finish = [&](GuestTransfer& transfer) {
+		if (!transfer.busy) {
+			return true;
+		}
+		const auto status = m_graphics.device.getFenceStatus(transfer.fence);
+		if (status == vk::Result::eNotReady) {
+			return false;
+		}
+		RequireVulkanSuccess(status, "poll hot page copy");
+		{
 			// Publishing would wait for an unfinished image download over the window; try later.
 			std::scoped_lock lock {m_texture_cache.m_write_back_mutex};
 			if (std::ranges::any_of(m_texture_cache.m_image_downloads, [&](const auto& download) {
 				    return download.range.address < transfer.start + transfer.size &&
 				           transfer.start < download.range.End() && !m_scheduler.IsFree(download.tick);
 			    })) {
-				return;
+				return false;
 			}
 		}
-		if (transfer.busy) {
-			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::HotPageCopy);
-			FinishGuestTransfer(transfer);
+		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::HotPageCopy);
+		FinishGuestTransfer(transfer);
+		return true;
+	};
+	bool blocked = false;
+	std::erase_if(m_hot_transfers, [&](GuestTransfer* transfer) {
+		if (blocked) {
+			return false;
 		}
-		m_hot_transfers.pop_front();
-	}
+		const bool done = finish(*transfer);
+		blocked         = !done && !GraphicContext::FinishedCopiesFirst();
+		return done;
+	});
 }
 
 uint64_t BufferCache::PendingWriteTick(uint64_t vaddr, uint64_t size) {
@@ -373,7 +395,7 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 	                                   &barrier, 0, nullptr);
 	RequireVulkanSuccess(m_transfer_command.end(), "end readback commands");
 
-	SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick);
+	const bool finished = SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick);
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto start = std::chrono::steady_clock::now();
@@ -385,14 +407,24 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 		m_scheduler.Context().GetGpu().ProcessReadbacks();
 	}
 	RequireVulkanSuccess(result, "wait for readback");
-	PerfDiag::RecordWait(PerfDiag::CurrentWaitReason(),
-	                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                               std::chrono::steady_clock::now() - start)
-	                                               .count()));
+	const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                              std::chrono::steady_clock::now() - start)
+	                                              .count());
+	PerfDiag::RecordWait(PerfDiag::CurrentWaitReason(), waited);
+	if (finished) {
+		PerfDiag::RecordFinishedCopyWait(waited);
+	}
 }
 
-void BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence,
+bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence,
                                         uint64_t write_tick) {
+	const bool finished = m_scheduler.IsFree(write_tick);
+	auto       queue    = m_graphics.transfer_queue;
+	if (finished && m_graphics.ready_transfer_queue != nullptr) {
+		queue = m_graphics.ready_transfer_queue;
+	}
+	auto& stats = PerfDiag::GetStats();
+	(finished ? stats.finished_copies : stats.unfinished_copies).fetch_add(1, std::memory_order_relaxed);
 	// The semaphore wait also makes the finished graphics-queue writes visible to the copy.
 	const auto                            master = m_scheduler.GetMasterSemaphore().Handle();
 	const vk::PipelineStageFlags          stage  = vk::PipelineStageFlagBits::eTransfer;
@@ -405,7 +437,8 @@ void BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	                             .commandBufferCount = 1,
 	                             .pCommandBuffers    = &command};
 	RequireVulkanSuccess(m_graphics.device.resetFences(1, &fence), "reset readback fence");
-	RequireVulkanSuccess(m_graphics.transfer_queue.submit(1, &submit, fence), "submit readback");
+	RequireVulkanSuccess(queue.submit(1, &submit, fence), "submit readback");
+	return finished;
 }
 
 BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffer, uint64_t start,
@@ -466,8 +499,8 @@ BufferCache::GuestTransfer* BufferCache::SubmitGuestTransfer(const Buffer& buffe
 	                              vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
 	                              nullptr);
 	RequireVulkanSuccess(slot->command.end(), "end guest readback commands");
-	SubmitTransferCommand(slot->command, slot->fence, write_tick);
-	slot->busy = true;
+	slot->finished = SubmitTransferCommand(slot->command, slot->fence, write_tick);
+	slot->busy     = true;
 	return &*slot;
 }
 
@@ -593,6 +626,17 @@ void BufferCache::WaitGuestTransfers() {
 	}
 }
 
+bool BufferCache::IsHeldUp(const GuestTransfer& transfer) {
+	const bool held_up =
+	    m_graphics.ready_transfer_queue != nullptr && transfer.busy && !transfer.finished &&
+	    m_scheduler.IsFree(transfer.tick) &&
+	    m_graphics.device.getFenceStatus(transfer.fence) == vk::Result::eNotReady;
+	if (held_up) {
+		PerfDiag::GetStats().held_up_copies.fetch_add(1, std::memory_order_relaxed);
+	}
+	return held_up;
+}
+
 BufferCache::GuestTransfer* BufferCache::FindGuestTransfer(uint64_t page) {
 	for (auto& transfer: m_guest_transfers) {
 		if (!transfer.busy || page < transfer.start || page - transfer.start >= transfer.size ||
@@ -606,7 +650,7 @@ BufferCache::GuestTransfer* BufferCache::FindGuestTransfer(uint64_t page) {
 		     !rewritten && batch != m_write_log.rend() && batch->tick >= transfer.floor; ++batch) {
 			rewritten = batch->ranges.Intersects(page, TRACKER_PAGE_SIZE);
 		}
-		if (!rewritten) {
+		if (!rewritten && !IsHeldUp(transfer)) {
 			return &transfer;
 		}
 	}
@@ -864,12 +908,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			RequireVulkanSuccess(
 			    m_graphics.device.waitForFences(1, &wait.transfer->fence, VK_TRUE, UINT64_MAX),
 			    "wait for guest readback");
-			PerfDiag::RecordWait(
-			    wait.unwritten ? PerfDiag::WaitReason::GuestOffGpuThread
-			                   : PerfDiag::WaitReason::GuestCopyOffGpuThread,
+			const auto waited =
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			                              std::chrono::steady_clock::now() - start)
-			                              .count()));
+			                              .count());
+			PerfDiag::RecordWait(wait.unwritten ? PerfDiag::WaitReason::GuestOffGpuThread
+			                                    : PerfDiag::WaitReason::GuestCopyOffGpuThread,
+			                     waited);
+			if (!wait.unwritten) {
+				PerfDiag::RecordFinishedCopyWait(waited);
+			}
 		} else {
 			m_scheduler.GetMasterSemaphore().Wait(wait.tick);
 		}
@@ -998,7 +1046,8 @@ bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 		return true;
 	}
 	if (std::ranges::any_of(m_polled_readbacks, [&](const GuestTransfer* transfer) {
-		    return transfer->start <= vaddr && vaddr + size <= transfer->start + transfer->size;
+		    return transfer->start <= vaddr && vaddr + size <= transfer->start + transfer->size &&
+		           !IsHeldUp(*transfer);
 	    })) {
 		return false;
 	}

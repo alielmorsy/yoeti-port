@@ -60,6 +60,9 @@ struct GraphicContext {
 	// A copy-only family's queue for buffer readbacks, or null. Only the GPU thread submits to it.
 	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          transfer_queue        = nullptr;
+	// The family's second queue, or null. A queue runs its submissions in order, so copies of
+	// finished writes go here, past those that wait for the GPU. GPU thread only as well.
+	vk::Queue                          ready_transfer_queue  = nullptr;
 	// Partially resident buffers whose unbound ranges read zero, bound on `queue`.
 	bool                               sparse_buffers_enabled = false;
 
@@ -118,6 +121,9 @@ struct GraphicContext {
 	void               LogMemoryBudget() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
+	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
+	[[nodiscard]] static bool     FinishedCopiesFirst();
+	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
 	// Bytes of host-heap blocks the host cannot map. NVIDIA charges them to the device heap.
 	[[nodiscard]] uint64_t GetHiddenHostBlocks() const;
