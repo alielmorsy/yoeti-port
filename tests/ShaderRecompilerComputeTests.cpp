@@ -7628,10 +7628,10 @@ public:
         large.info.metadata.range.size = 2 * slice;
         Surface before{large, {}};
         bind(before);
-        auto small = surface_at(h, 1, false);
+        auto smaller = surface_at(h, 1, false);
         compute_fill(h, slice);
-        bind(small);
-        expect("C: small surface takes over a large one's HTile", small.id, Cleared);
+        bind(smaller);
+        expect("C: small surface takes over a large one's HTile", smaller.id, Cleared);
       }
       { // 1: layers cleared together.
         const auto h = htile(2);
