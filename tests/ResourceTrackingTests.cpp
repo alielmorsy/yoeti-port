@@ -7268,6 +7268,30 @@ void TestWorkgroupSelectedBufferRecords() {
     runtime.can_bind_unreached = can_bind;
     set_mask(UINT32_MAX);
     Check(reads_selectors(), "a table of any number of keys was offered");
+    // One shader selects a row of the table, so its descriptor tells how many keys there are.
+    plan.shader_hash = g_full_row_shader;
+    Check(materialize() && memory.watched_reads == 0u &&
+              std::ranges::none_of(snapshot.specialization_reads,
+                                   [&](const auto &read) { return read.first >= memory.base + selector; }),
+          "offered rows read the GPU's arguments or selectors");
+    for (uint32_t member = 0; member < 2u; ++member) {
+      const auto at = specialization.buffers[roots[member]].indirect_mapping_offset;
+      Check(snapshot.flattened_srt[at] == 6u, "a table did not offer each of its rows");
+      for (uint32_t key = 0; key < 2u; ++key) {
+        const auto value = offers(member, key);
+        Check(std::equal(entry(key, member), entry(key, member) + 4, value.dwords.begin()),
+              "an offered row differs from its table");
+      }
+    }
+    const auto refused = g_full_selector.refused.load();
+    user_data[2] = 33u;
+    Check(reads_selectors() && g_full_selector.refused == refused + 1u, "a table of too many rows was offered");
+    user_data[1] = 64u << 16u;
+    user_data[2] = 18u;
+    // The table is bound as well, so its stride is part of the specialization, which differs.
+    Check(materialize() && memory.watched_reads == 1u, "a table of rows of another size was offered");
+    user_data[1] = 192u << 16u;
+    user_data[2] = 6u;
     set_mask(7u);
     plan.shader_hash = hash;
     Check(reads_selectors(), "tables of another shader were offered");
@@ -9829,6 +9853,12 @@ void TestMalformedMemoryKindsRejected() {
 } // namespace
 
 int main() {
+  // Off by default, read once.
+#ifdef _WIN32
+  _putenv_s("KYTY_FULL_ROWS", "1");
+#else
+  setenv("KYTY_FULL_ROWS", "1", 1);
+#endif
   try {
     const auto Run = [](const char *name, auto test) {
       try {

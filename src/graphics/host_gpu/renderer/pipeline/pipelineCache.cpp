@@ -846,23 +846,35 @@ std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleI
 	options.back_code       = inputs.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
-	const auto source       = ShaderRecompiler::PrepareShaderSource(inputs.code, options);
-	if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
+	bool       compiled     = false;
+	// A record that does not fit its program fails one of the checks on the way.
+	const auto failed = Common::FailedCheck([&] {
+		const auto source = ShaderRecompiler::PrepareShaderSource(inputs.code, options);
+		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
+			return;
+		}
+		auto translated       = ShaderRecompiler::TranslateProgram(source.decoded, options);
+		rebuilt.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		if (BindsEitherDimension(inputs.specialization)) {
+			inputs.resource_counts[1] &= ~ListedEitherDimension;
+		}
+		// The specialization fits only the resources it was made for.
+		if (!rebuilt.resource_plan.resource_tracking_complete ||
+		    ResourceCounts(rebuilt.resource_plan) != inputs.resource_counts) {
+			PipelineCacheLog("Shader list: skipping shader 0x{:016x}, its resources changed", inputs.hash);
+			return;
+		}
+		rebuilt.compiled = CompileInputs(key, options, std::move(translated), inputs.specialization,
+		                                 inputs.push_data, {});
+		compiled         = true;
+	});
+	if (failed) {
+		PipelineCacheLog("Shader list: skipping shader 0x{:016x} module {:016x}, it does not fit ({}:{})",
+		                 inputs.hash, inputs.id, failed->file, failed->line);
+	}
+	if (!compiled) {
 		return {};
 	}
-	auto translated       = ShaderRecompiler::TranslateProgram(source.decoded, options);
-	rebuilt.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-	if (BindsEitherDimension(inputs.specialization)) {
-		inputs.resource_counts[1] &= ~ListedEitherDimension;
-	}
-	// The specialization fits only the resources it was made for.
-	if (!rebuilt.resource_plan.resource_tracking_complete ||
-	    ResourceCounts(rebuilt.resource_plan) != inputs.resource_counts) {
-		PipelineCacheLog("Shader list: skipping shader 0x{:016x}, its resources changed", inputs.hash);
-		return {};
-	}
-	rebuilt.compiled = CompileInputs(key, options, std::move(translated), inputs.specialization,
-	                                 inputs.push_data, {});
 	if (const auto& module = rebuilt.compiled.module; inputs.id != 0 && module.id != inputs.id) {
 		PipelineCacheLog("Shader list: skipping shader 0x{:016x}, module {:016x} became {:016x}",
 		                 inputs.hash, inputs.id, module.id);

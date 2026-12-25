@@ -912,6 +912,21 @@ struct PipelineCacheTestAccess {
     return cache.GetProgram(params, input, push_data);
   }
 
+  // Whether the cache rebuilds a listed compute shader whose record has `buffers` buffer variants.
+  static bool RebuildsListed(PipelineCache &cache, const std::vector<uint32_t> &code, size_t buffers) {
+    PipelineCache::ModuleInputs inputs;
+    inputs.stage = ShaderType::Compute;
+    inputs.user_data_count = 4;
+    inputs.code = code;
+    inputs.resource_counts = {1, 0, 0};
+    inputs.specialization.buffers.resize(buffers);
+    inputs.compute.threads_num[0] = inputs.compute.threads_num[1] = inputs.compute.threads_num[2] = 1;
+    inputs.compute.host_subgroup_size = cache.m_graphics.SupportsComputeWave64() ? 64 : 32;
+    const auto rebuilt = cache.RebuildModule(std::move(inputs));
+    if (rebuilt) cache.m_graphics.device.destroyShaderModule(rebuilt->compiled.module.module, nullptr);
+    return rebuilt.has_value();
+  }
+
   static void StoreLayout(PipelineCache &cache, uint64_t key,
                           const ShaderTessellationInputInfo &layout) {
     cache.StoreLayout(key, layout);
@@ -9662,6 +9677,27 @@ public:
       listed(stored, 7);
       Require(name, "store before a window", first_word(2) == 41 && first_word(7) == 42,
               "a CPU store was uploaded too early or missed");
+      // A command between dispatches of one window changes nothing about that.
+      auto &late = PerfDiag::GetStats().compute_bda_late;
+      const auto late_before = late.load();
+      auto &word = *reinterpret_cast<volatile u32 *>(base + stored * block);
+      word = 44;
+      flush();
+      listed(stored, 2);
+      cache.FillBuffer(0, sizeof(u32), 0, true);
+      word = 45;
+      const auto kept_before = reused.load();
+      listed(stored, 3);
+      const bool keeps = g_keep_bda_window == 1;
+      Require(name, "window after a command",
+              reused.load() == kept_before + (keeps ? 1 : 0) &&
+                  late.load() == late_before + (g_keep_bda_window == 2 ? 1 : 0),
+              "a command between dispatches of a window decided wrongly about looking for uploads");
+      Require(name, "store after a command", first_word(2) == 45 && first_word(3) == (keeps ? 45 : 46),
+              "a CPU store after a command reached the wrong dispatch");
+      flush();
+      listed(stored, 7);
+      Require(name, "store before the next window", first_word(7) == 46, "a CPU store was left out for good");
       // GDS counters stay exact when the dispatches that use them overlap.
       cache.FillBuffer(0, sizeof(u32), 0, true);
       flush();
@@ -9693,6 +9729,24 @@ public:
               "an upload did not end the group of dispatches");
       Require(name, "upload order", first_word(8) == 61 && first_word(14) == 71,
               "an upload overtook an earlier dispatch or missed the next one");
+      {
+        // The barrier before an upload is also that of the pending dispatches and of the next writer. No
+        // one has read these outputs back yet: writes to such pages would be submitted at once.
+        for (const u32 slot : {22u, 23u}) listed(20, slot); // Uploads what they hold.
+        flush();
+        listed(20, 22);
+        Require(name, "pending dispatch", context.GetCommandScheduler().Current().ComputePending(),
+                "a dispatch before an upload did not wait for a barrier");
+        const RecordedCommandCounter recorded;
+        *input = 75;
+        listed(20, 23);
+        Require(name, "one barrier", RecordedCommandCounter::copies == 1 &&
+                                         RecordedCommandCounter::barriers == (g_one_barrier ? 2u : 4u),
+                "an upload between dispatches recorded " + std::to_string(RecordedCommandCounter::barriers) +
+                    " barriers");
+      }
+      Require(name, "one barrier order", first_word(22) == 71 && first_word(23) == 76,
+              "an upload with one barrier overtook a dispatch or missed the next one");
       flush();
       use(gds_code);
       listed(1, 10);
@@ -17929,6 +17983,49 @@ public:
           Require(name, "indirect invocation coverage", actual[i] == expected,
                   "case " + std::to_string(index) + " word " + std::to_string(i) +
                       " expected " + Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      }
+      // Thread counts in a row, each written just before the dispatch or all of them before the first.
+      for (const bool ahead : {false, true}) {
+        constexpr auto block = base + 12u * case_size;
+        constexpr u32 rounds = 6;
+        cache.FillBuffer(block, 2u * case_size, sentinel, false);
+        const auto args = [&](u32 round) { return block + round * 0x40u; };
+        const auto output = [&](u32 round) { return block + case_size + round * 0x100u; };
+        const auto put = [&](u32 round) {
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(writer.data()),
+                               .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 64, .user_sgpr = 15});
+          for (u32 i = 0; i < 3; i++) {
+            set_buffer(i * 4u, args(round) + i * 4u, 4);
+            shaders.SetCsUserSgpr(12u + i, i == 0 ? round * 2u + 1u : 1u);
+          }
+          processor.DispatchDirect(1, 1, 1, 0x41u);
+        };
+        for (u32 round = 0; round < rounds && ahead; ++round) put(round);
+        for (u32 round = 0; round < rounds; ++round) {
+          if (!ahead) put(round);
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+                               .num_thread_x = 4, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+          set_buffer(0, output(round), 16u * sizeof(u32));
+          const RecordedCommandCounter counter;
+          processor.DispatchIndirect(args(round), 0x61u);
+          if (ahead && round > 1u && g_gpu_thread_counts)
+            Require(name, "thread count barriers",
+                    RecordedCommandCounter::barriers == (g_thread_count_slots ? 1u : 3u),
+                    "a dispatch of GPU-written thread counts recorded " +
+                        std::to_string(RecordedCommandCounter::barriers) + " barriers");
+        }
+        for (u32 round = 0; round < rounds; ++round) {
+          std::array<u32, 16> actual{};
+          cache.ReadMemory(output(round), sizeof(actual));
+          Require(name, "thread counts in a row",
+                  LibKernel::Memory::TryReadBacking(output(round), actual.data(), sizeof(actual)),
+                  "consumer output could not be read back");
+          for (u32 i = 0; i < actual.size(); i++)
+            Require(name, "thread counts in a row", actual[i] == (i < round * 2u + 1u ? i + 1u : sentinel),
+                    "round " + std::to_string(round) + " word " + std::to_string(i) + " is " + Hex(actual[i]));
         }
       }
       // The same GPU-written DWORD supplies indirect X and the output descriptor's
@@ -57228,6 +57325,15 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   Require(name, "torn list",
           std::filesystem::file_size(list) == list_size && run({}, list) == warm,
           "a cut shader list record was not dropped and listed again");
+  {
+    RenderContext context(vulkan.RuntimeContext());
+    auto &cache = context.GetPipelineCache();
+    Require(name, "unfit list record",
+            PipelineCacheTestAccess::RebuildsListed(cache, compute, 1) &&
+                !PipelineCacheTestAccess::RebuildsListed(cache, compute, 0) &&
+                PipelineCacheTestAccess::RebuildsListed(cache, compute, 1),
+            "a listed variant without the buffer of its shader was built, or a fitting one was not");
+  }
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
   const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -57298,8 +57404,9 @@ void CheckShaderStore(VulkanHarness &vulkan) {
 
 // A start of the emulator in the current folder, a copy of a game's with _PipelineCache/<title>.bin and
 // .shaders: builds the pipelines of the store. The line "Shader cache: loaded" has the time, which a
-// second start has to cut to seconds.
-void WarmStart(const char *title) {
+// second start has to cut to seconds. As with --native-rt and --shader-list on request, then of
+// <title>.rt.shaders and <title>.v1.shaderlist.
+void WarmStart(const char *title, bool native_rt, bool shader_list) {
   const auto param = std::filesystem::temp_directory_path() / "kyty_warm_start.json";
   std::ofstream(param) << fmt::format(R"({{"titleId":"{}"}})", title);
   Loader::SystemContentLoadParamSfo(param);
@@ -57321,7 +57428,11 @@ void WarmStart(const char *title) {
   graphics.max_subgroup_size = subgroups.maxSubgroupSize;
   graphics.compute_subgroup_size_control_enabled =
       subgroups.minSubgroupSize <= 64 && subgroups.maxSubgroupSize >= 64;
-  RenderContext context(graphics, fmt::format("_PipelineCache/{}.shaders", title));
+  graphics.ray_query_enabled = native_rt;
+  RenderContext context(graphics, fmt::format("_PipelineCache/{}{}.shaders", title, native_rt ? ".rt" : ""),
+                        true,
+                        shader_list ? fmt::format("_PipelineCache/{}.v{}.shaderlist", title, kShaderListVersion)
+                                    : std::string());
   context.GetPipelineCache().Save();
 }
 
@@ -65172,8 +65283,13 @@ int main(int argc, char **argv) {
     vulkan.ReplayDispatches(argv[2]);
     return 0;
   }
-  if (argc == 3 && std::strcmp(argv[1], "--warm-start") == 0) {
-    WarmStart(argv[2]);
+  if (argc >= 3 && std::strcmp(argv[1], "--warm-start") == 0) {
+    const std::span options(argv + 3, argv + argc);
+    const auto has = [&](std::string_view option) {
+      return std::ranges::find(options, option, [](const char *arg) { return std::string_view(arg); }) !=
+             options.end();
+    };
+    WarmStart(argv[2], has("--native-rt"), has("--shader-list"));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bvh-mirror-only") == 0) {

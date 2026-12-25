@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 
 // The driver cost of the render scheduler's Vulkan commands and submissions, moved off the GPU
 // thread. From Erlou93/KytyPS5-Yotei 68990911 (GPL-2.0).
@@ -46,6 +47,15 @@ void Route(vk::CommandBuffer buffer);
 
 // The worker calls `submit` with a copy of `data`, after everything appended before.
 void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t bytes);
+
+// Same, with an array of command buffers copied into the packet.
+void EnqueueSubmit(void (*submit)(const void* data, const vk::CommandBuffer* buffers,
+                                  uint32_t count),
+                   const void* data, size_t bytes, std::span<const vk::CommandBuffer> buffers);
+
+// Resets `pool` on the worker thread in ring order, without draining the ring.
+void ResetCommandPool(vk::Device device, vk::CommandPool pool,
+                      vk::CommandPoolResetFlags flags = {});
 
 // Waits until the worker made every submission appended so far. Queue calls that rely on them, by
 // order on the queue or by a semaphore they signal, call this BEFORE they take the queue mutex,

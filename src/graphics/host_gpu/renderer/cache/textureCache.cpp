@@ -2157,6 +2157,22 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	return true;
 }
 
+std::string TextureCache::DescribeImagesAt(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	std::string      text;
+	bool             begins = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const auto& info = image.info;
+		begins |= info.data.address == address;
+		text += fmt::format(" [0x{:x} size 0x{:x} {} {}x{}x{} layers {} levels {} samples {} tile {}{}{}]",
+		                    info.data.address, info.data.size, vk::to_string(info.pixel_format),
+		                    info.extent.width, info.extent.height, info.extent.depth, info.resources.layers,
+		                    info.resources.levels, info.samples, static_cast<uint32_t>(info.tile_mode),
+		                    info.HasMetadata() ? " meta" : "", image.depth_id ? " stencil" : "");
+	});
+	return begins ? text : std::string {};
+}
+
 void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
 	auto& image = m_slot_images[id];

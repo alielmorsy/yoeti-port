@@ -23,9 +23,17 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
+#include <mutex>
 #include <utility>
 
 namespace Libs::Graphics {
+
+struct SparseBindFence {
+	std::mutex mutex;
+	vk::Device device = nullptr;
+	vk::Fence  fence  = nullptr;
+};
+static SparseBindFence g_sparse_bind_fence;
 
 // Every VkDeviceMemory in a device-local type gets the highest priority. At the default 0.5, one
 // allocated while the card is full stays in system memory, although textures of the host heap that
@@ -120,6 +128,14 @@ bool GraphicContext::CreateAllocator() {
 }
 
 void GraphicContext::DestroyAllocator() {
+	{
+		std::lock_guard lock(g_sparse_bind_fence.mutex);
+		if (g_sparse_bind_fence.device == device && g_sparse_bind_fence.fence != nullptr) {
+			device.destroyFence(g_sparse_bind_fence.fence, nullptr);
+			g_sparse_bind_fence.fence  = nullptr;
+			g_sparse_bind_fence.device = nullptr;
+		}
+	}
 	if (allocator == nullptr) {
 		return;
 	}
@@ -433,20 +449,36 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	                                    .pImageOpaqueBinds    = &tail_binds,
 	                                    .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
 	                                    .pImageBinds          = &level_binds};
-	vk::Fence                 fence;
-	const vk::FenceCreateInfo fence_info {};
-	RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &fence), "create texture bind fence");
-	if (ready_transfer_queue != nullptr) {
-		// Its copies never wait for the GPU, so neither does this.
-		Common::LockGuard lock(transfer_queue_mutex);
-		RequireVulkanSuccess(ready_transfer_queue.bindSparse(1, &bind_info, fence), "bind texture memory");
-	} else {
-		CommandRecorder::SyncQueue();
-		Common::LockGuard lock(queue_mutex);
-		RequireVulkanSuccess(queue.bindSparse(1, &bind_info, fence), "bind texture memory");
+	{
+		std::lock_guard fence_lock(g_sparse_bind_fence.mutex);
+		if (g_sparse_bind_fence.device != device || g_sparse_bind_fence.fence == nullptr) {
+			if (g_sparse_bind_fence.fence != nullptr && g_sparse_bind_fence.device != nullptr) {
+				g_sparse_bind_fence.device.destroyFence(g_sparse_bind_fence.fence, nullptr);
+				g_sparse_bind_fence.fence = nullptr;
+			}
+			const vk::FenceCreateInfo fence_info {};
+			RequireVulkanSuccess(
+			    device.createFence(&fence_info, nullptr, &g_sparse_bind_fence.fence),
+			    "create texture bind fence");
+			g_sparse_bind_fence.device = device;
+		} else {
+			RequireVulkanSuccess(device.resetFences(1, &g_sparse_bind_fence.fence),
+			                     "reset texture bind fence");
+		}
+		const vk::Fence fence = g_sparse_bind_fence.fence;
+		if (ready_transfer_queue != nullptr) {
+			// Its copies never wait for the GPU, so neither does this.
+			Common::LockGuard lock(ready_transfer_queue_mutex);
+			RequireVulkanSuccess(ready_transfer_queue.bindSparse(1, &bind_info, fence),
+			                     "bind texture memory");
+		} else {
+			CommandRecorder::SyncQueue();
+			Common::LockGuard lock(queue_mutex);
+			RequireVulkanSuccess(queue.bindSparse(1, &bind_info, fence), "bind texture memory");
+		}
+		RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX),
+		                     "wait for texture memory");
 	}
-	RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for texture memory");
-	device.destroyFence(fence, nullptr);
 
 	image.image = native;
 	DescribeImage(info, allocated, true, image);

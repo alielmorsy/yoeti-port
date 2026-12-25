@@ -94,6 +94,10 @@ public:
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
+	// How often buffers entered or left the page table of shaders that read by address.
+	[[nodiscard]] uint64_t PageTableChanges() const noexcept { return m_page_table_changes; }
+	// Whether pages wait for SynchronizeBda.
+	[[nodiscard]] bool     HasQueuedBdaSync();
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Finds the buffer of memory that shaders read by address, and keeps it from the collector as
@@ -377,6 +381,7 @@ private:
 	uint64_t                                          m_upload_position = 0; // At the last GC.
 	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
 	std::vector<VmaAllocation>                        m_bda_backing;
+	vk::Fence                                         m_bda_bind_fence = nullptr;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	RangeSet                                          m_any_checked_color_metadata; // Of them all.
@@ -392,6 +397,7 @@ private:
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
 	uint64_t                                          m_draw_window = 0;
+	uint64_t                                          m_page_table_changes = 0;
 	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.
 	uint64_t                                          m_gpu_closes_tick = 0;
 	TextureCache&                                     m_texture_cache;

@@ -320,12 +320,17 @@ bool BufferWriteOverlaps(const BufferResource& resource, const DescriptorValue& 
 
 // KYTY_FULL_SELECTOR: 0 reads the GPU-written selectors of every table, 1 offers all entries where that is
 // known to be right, 2 reads the selectors as well and compares what they select.
-int FullSelectorMode() {
-	static const int mode = [] {
-		const auto* value = std::getenv("KYTY_FULL_SELECTOR");
-		return value == nullptr ? 1 : std::atoi(value);
+// KYTY_FULL_ROWS is the same for the shader that selects rows. Off by default: an image row past the table
+// would select row 0 instead of null.
+int FullSelectorMode(uint64_t shader) {
+	static const auto modes = [] {
+		const auto read = [](const char* name, int standard) {
+			const auto* value = std::getenv(name);
+			return value == nullptr ? standard : std::atoi(value);
+		};
+		return std::array {read("KYTY_FULL_SELECTOR", 1), read("KYTY_FULL_ROWS", 0)};
 	}();
-	return mode;
+	return modes[shader == g_full_row_shader ? 1 : 0];
 }
 
 // Two shaders of Ghost of Yotei light tiles of the picture. Bits 16 to 20 of a tile's entry select its
@@ -335,14 +340,27 @@ int FullSelectorMode() {
 // and 0xc30 and buffers at 0x1030, up to matrices at 0x1230; in 0x12c40decbd5c454c buffers at 0x30, up to
 // a constant at 0x230.
 bool HasFullSelectors(const ResourcePlan& program) {
-	return std::ranges::find(g_full_selector_shaders, program.shader_hash) != g_full_selector_shaders.end();
+	return std::ranges::find(g_full_selector_shaders, program.shader_hash) != g_full_selector_shaders.end() ||
+	       program.shader_hash == g_full_row_shader;
 }
 
-bool OffersAllKeys(const DescriptorSource::IndirectDescriptor& indirect) {
-	if (!t_offers_all_keys || !indirect.selector || indirect.workgroup_axis == UINT32_MAX) return false;
+// How many keys the entries of a table are offered for, from 0 on. None if the selectors have to tell.
+uint32_t OfferedKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect) {
+	constexpr uint32_t MaxKeys = 32;
+	if (!t_offers_all_keys || !indirect.selector || indirect.workgroup_axis == UINT32_MAX) return 0u;
 	const auto& selector = *indirect.selector;
-	return std::min(selector.bit_mask, selector.maximum) <= 31u && selector.byte_ranges.empty() && !selector.bitset && !selector.rows &&
-	       !selector.ranks && !indirect.pointer_table && indirect.sources.empty();
+	if (!selector.byte_ranges.empty() || selector.bitset || selector.rows || selector.ranks ||
+	    indirect.pointer_table || !indirect.sources.empty()) return 0u;
+	const auto highest = std::min(selector.bit_mask, selector.maximum);
+	if (highest < MaxKeys) return highest + 1u;
+	// The first word of a tile of 0x0423b08f1295468b is the row of a table of 196-byte records, whose
+	// descriptor tells how many there are. The shader that writes the tiles reads the same rows.
+	DescriptorValue      value;
+	ShaderBufferResource table;
+	if (program.shader_hash != g_full_row_shader || highest != UINT32_MAX || selector.bit_offset != 0u ||
+	    !WalkedDescriptor(program, indirect.table_source, value) || !DecodeBufferDescriptor(value, table) ||
+	    table.Stride() != indirect.table_stride || table.NumRecords() > MaxKeys) return 0u;
+	return table.NumRecords();
 }
 
 // Prepares an entry that no key may select: the game leaves old bytes in those it does not use, which can
@@ -463,7 +481,7 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 
 bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                          const DescriptorValue& material_value, const SrtRuntime& runtime,
-                         std::vector<uint32_t>& keys, bool offers_all = false) {
+                         std::vector<uint32_t>& keys, uint32_t offered = 0u) {
 	const auto* selector = &*indirect.selector;
 	keys.clear();
 	const auto read_selector = [&](uint64_t base, uint64_t size, uint64_t offset,
@@ -511,10 +529,9 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		}
 		return true;
 	};
-	if (offers_all) {
+	if (offered != 0u) {
 		// Those the selectors can hold, before they are limited below.
-		for (uint32_t field = 0; field <= std::min(selector->bit_mask, selector->maximum); ++field)
-			keys.push_back(field << selector->bit_offset);
+		for (uint32_t field = 0; field < offered; ++field) keys.push_back(field << selector->bit_offset);
 	} else if (selector->rows) {
 		const auto& rows = *selector->rows;
 		DescriptorValue count_value;
@@ -771,7 +788,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
-	const bool offers_all = OffersAllKeys(indirect);
+	const auto offered    = OfferedKeys(program, indirect);
+	const bool offers_all = offered != 0u;
 	auto* selector_keys = selector != nullptr
 	    ? &PlanScratch(program).selector_keys[program.selector_groups[source_index]] : nullptr;
 	auto& keys = selector_keys != nullptr ? selector_keys->values : PlanScratch(program).material_keys;
@@ -1026,9 +1044,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (!selector_keys->resolved) {
 				auto& selected = selector_keys->selected;
 				selected.clear();
-				if (offers_all && FullSelectorMode() == 2 &&
+				if (offers_all && FullSelectorMode(program.shader_hash) == 2 &&
 				    !ResolveSelectorKeys(program, indirect, material_value, runtime, selected)) return false;
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys, offers_all)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys, offered)) return false;
+				if (!selected.empty() && selected.back() >= offered) [[unlikely]] {
+					g_full_selector.wrong++;
+					std::fprintf(stderr, "KYTY_FULL_SELECTOR: shader 0x%016llx selects entry %u of %u\n",
+					             static_cast<unsigned long long>(program.shader_hash), selected.back(), offered);
+				}
 				selector_keys->resolved = true;
 			}
 		}
@@ -1925,7 +1948,8 @@ static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	// Without can_bind_unreached, as for the reads ahead, only the selected entries can be told apart.
-	if (HasFullSelectors(program) && runtime.can_bind_unreached != nullptr && FullSelectorMode() != 0)
+	if (HasFullSelectors(program) && runtime.can_bind_unreached != nullptr &&
+	    FullSelectorMode(program.shader_hash) != 0)
 	    [[unlikely]] {
 		t_offers_all_keys = true;
 		const bool good   = Materialize(program, runtime, snapshot, specialization);
@@ -1983,13 +2007,24 @@ static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
+	if (t_offers_all_keys && program.shader_hash == g_full_row_shader) [[unlikely]] {
+		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
+			const auto& descriptor = program.descriptor_sources[source];
+			if (!WalkedActive(program, source) || !uses_workgroup_count(descriptor) ||
+			    OfferedKeys(program, *descriptor.indirect_descriptor) != 0u) continue;
+			DescriptorValue table;
+			(void)WalkedDescriptor(program, descriptor.indirect_descriptor->table_source, table);
+			return SpecializationFail(fmt::format("the table {:08x},{:08x},{:08x},{:08x} has no or too many rows",
+			    table.dwords[0], table.dwords[1], table.dwords[2], table.dwords[3]));
+		}
+	}
 	std::array<uint32_t, 3> workgroup_counts {};
 	if (runtime.indirect_args_address != 0u) {
 		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
 			if (!WalkedActive(program, source) ||
 			    !uses_workgroup_count(program.descriptor_sources[source]) ||
-			    (FullSelectorMode() != 2 &&
-			     OffersAllKeys(*program.descriptor_sources[source].indirect_descriptor))) continue;
+			    (FullSelectorMode(program.shader_hash) != 2 &&
+			     OfferedKeys(program, *program.descriptor_sources[source].indirect_descriptor) != 0u)) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
@@ -3048,8 +3083,10 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::ReadConstBuffer) continue;
 			const auto& memory = memory_info[inst.Flags<MemoryFlags>().index];
-			if (memory.kind == ResourceKind::ScalarBuffer &&
-			    specialization.buffers[memory.resource].scalar_empty &&
+			// A planning-only read has no resource: it still names its scalar register.
+			if (memory.kind != ResourceKind::ScalarBuffer || memory.planning_only) continue;
+			EXIT_IF(memory.resource >= buffers.size());
+			if (specialization.buffers[memory.resource].scalar_empty &&
 			    buffers[memory.resource].indirect_root == BufferResource::NoIndirectBuffer)
 				inst.ReplaceUsesWith(Value(0u));
 		}

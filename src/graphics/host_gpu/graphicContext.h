@@ -61,13 +61,23 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// Dedicated async compute family/queue when available; falls back to `queue` otherwise.
+	uint32_t                           compute_queue_family        = static_cast<uint32_t>(-1);
+	vk::Queue                          compute_queue               = nullptr;
+	Common::Mutex                      compute_queue_mutex;
+	bool                               has_dedicated_compute_queue = false;
 	// A copy-only family's queue for buffer readbacks, or null.
 	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          transfer_queue        = nullptr;
 	// The family's second queue, or null. A queue runs its submissions in order, so copies of
 	// finished writes go here, past those that wait for the GPU.
 	vk::Queue                          ready_transfer_queue  = nullptr;
-	Common::Mutex                      transfer_queue_mutex; // Of both.
+	Common::Mutex                      transfer_queue_mutex;       // Protects transfer_queue.
+	Common::Mutex                      ready_transfer_queue_mutex; // Protects ready_transfer_queue.
+
+	[[nodiscard]] Common::Mutex& ComputeQueueMutex() noexcept {
+		return has_dedicated_compute_queue ? compute_queue_mutex : queue_mutex;
+	}
 	// Partially resident buffers whose unbound ranges read zero, bound on `queue`.
 	bool                               sparse_buffers_enabled = false;
 	// Finest levels of large compressed textures that get no memory. 0 without sparse images.

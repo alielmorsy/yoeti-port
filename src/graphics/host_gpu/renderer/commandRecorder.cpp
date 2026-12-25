@@ -608,6 +608,8 @@ struct RealFunctions {
 RealFunctions g_real;
 // The hook of vkCmdBindPipeline has its own copy.
 PFN_vkCmdBindPipeline g_real_bind_pipeline = nullptr;
+// Real vkResetCommandPool before DrainHook wraps it, for in-order ring packets.
+PFN_vkResetCommandPool g_real_reset_command_pool = nullptr;
 
 // --- Commands of one call shape.
 
@@ -1263,7 +1265,8 @@ void Install() {
 		KYTY_RECORD_CUSTOM_HOOKS(KYTY_INSTALL_CUSTOM_HOOK)
 #undef KYTY_INSTALL_CUSTOM_HOOK
 
-		g_real_bind_pipeline = d.vkCmdBindPipeline;
+		g_real_bind_pipeline      = d.vkCmdBindPipeline;
+		g_real_reset_command_pool = d.vkResetCommandPool;
 #define KYTY_INSTALL_POD_HOOK(name, ends_batch)                                                    \
 	if (d.name != nullptr) {                                                                       \
 		struct Tag {};                                                                             \
@@ -1329,6 +1332,39 @@ void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t by
 		g_recorder->NoteSubmitted();
 	});
 	g_recorder->PublishSubmit();
+}
+
+void EnqueueSubmit(void (*submit)(const void* data, const vk::CommandBuffer* buffers,
+                                  uint32_t count),
+                   const void* data, size_t bytes, std::span<const vk::CommandBuffer> buffers) {
+	const auto   size       = static_cast<uint32_t>(bytes);
+	const auto   count      = static_cast<uint32_t>(buffers.size());
+	const size_t array_size = ArrayBytes<uint8_t>(size) + ArrayBytes<vk::CommandBuffer>(count);
+	EXIT_IF(!Fits(array_size));
+	Packet      packet(array_size);
+	const auto* copy    = packet.Copy(static_cast<const uint8_t*>(data), size);
+	const auto* cb_copy = packet.Copy(buffers.data(), count);
+	packet.Commit([=] {
+		submit(copy, cb_copy, count);
+		g_recorder->NoteSubmitted();
+	});
+	g_recorder->PublishSubmit();
+}
+
+void ResetCommandPool(vk::Device device, vk::CommandPool pool, vk::CommandPoolResetFlags flags) {
+	if (!detail::g_active) {
+		const auto result = device.resetCommandPool(pool, flags);
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+		return;
+	}
+	Packet packet(0);
+	packet.Commit([native_device = static_cast<VkDevice>(device),
+	               native_pool   = static_cast<VkCommandPool>(pool),
+	               native_flags  = static_cast<VkCommandPoolResetFlags>(flags)] {
+		const VkResult result =
+		    g_real_reset_command_pool(native_device, native_pool, native_flags);
+		EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
+	});
 }
 
 void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,

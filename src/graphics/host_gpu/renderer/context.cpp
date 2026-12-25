@@ -2,6 +2,7 @@
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -92,6 +93,27 @@ template struct ComputeAccesses<RangeSet>;
 
 void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
+	EndComputeGroup(cause);
+}
+
+vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
+	EXIT_IF(m_rendering);
+	const vk::MemoryBarrier barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+	m_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                         vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags {}, 1,
+	                         &barrier, 0, nullptr, 0, nullptr);
+	if (m_compute_pending) {
+		EndComputeGroup(cause);
+		PerfDiag::GetStats().compute_joint_barriers.fetch_add(1, std::memory_order_relaxed);
+	}
+	m_synced       = true;
+	m_bda_followed = true;
+	return m_buffer;
+}
+
+void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
 	for (const auto* readers: {&m_compute_group.Earlier().address_readers,
 	                           &m_compute_group.Current().address_readers}) {
 		for (const auto shader: *readers) {
@@ -152,6 +174,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 	if (storage_writes && !m_synced) {
 		// Preserves read-before-write ordering against draws, copies and indirect arguments.
 		ShaderWriteHazardBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		count(stats.compute_write_barriers);
 		m_synced = true;
 	}
 }
@@ -170,13 +193,26 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
 }
 
 void CommandBuffer::PrepareComputeBda() const {
-	const auto window = m_context.GetBufferCache().DrawWindow();
-	if (m_bda_window == window) {
-		PerfDiag::GetStats().compute_bda_reused.fetch_add(1, std::memory_order_relaxed);
-		return;
+	auto&      cache  = m_context.GetBufferCache();
+	auto&      stats  = PerfDiag::GetStats();
+	const auto window = cache.DrawWindow();
+	const auto tick   = m_context.GetCommandScheduler().CurrentTick();
+	if (m_bda_window == window && m_bda_tick == tick && m_bda_table == cache.PageTableChanges()) [[likely]] {
+		if (!m_bda_followed || g_keep_bda_window == 1) [[likely]] {
+			stats.compute_bda_reused.fetch_add(1, std::memory_order_relaxed);
+			stats.compute_bda_kept.fetch_add(m_bda_followed ? 1 : 0, std::memory_order_relaxed);
+			return;
+		}
+		if (g_keep_bda_window == 2) [[unlikely]] {
+			stats.compute_bda_kept.fetch_add(1, std::memory_order_relaxed);
+			stats.compute_bda_late.fetch_add(cache.HasQueuedBdaSync() ? 1 : 0, std::memory_order_relaxed);
+		}
 	}
 	m_context.PrepareBda();
-	m_bda_window = window;
+	m_bda_window   = window;
+	m_bda_tick     = m_context.GetCommandScheduler().CurrentTick();
+	m_bda_table    = cache.PageTableChanges();
+	m_bda_followed = false;
 }
 
 void CommandBuffer::End() const {

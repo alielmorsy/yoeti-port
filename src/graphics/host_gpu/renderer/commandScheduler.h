@@ -146,7 +146,8 @@ public:
 private:
 	class CommandPool {
 	public:
-		CommandPool(GraphicContext& graphics, MasterSemaphore& master, bool use_slots);
+		CommandPool(GraphicContext& graphics, MasterSemaphore& master, bool use_slots,
+		            bool recorded);
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
@@ -154,10 +155,14 @@ private:
 		// Caller-thread only: acquires from active slot's per-thread eTransient pool.
 		vk::CommandBuffer AcquireThreadBuffer(uint32_t thread_index);
 		void              AdvanceFrameSlot(uint64_t submitted_tick);
+		void              MaybeAdvanceSlot(uint64_t submitted_tick);
 
 	private:
-		static constexpr size_t GrowStep     = 4;
-		static constexpr size_t InitialSlots = 4;
+		static constexpr size_t GrowStep           = 4;
+		static constexpr size_t InitialSlotBuffers = 64;
+		static constexpr size_t InitialSlots       = 4;
+		static constexpr size_t MaxSlots           = 8;
+		static constexpr size_t MaxBuffersPerSlot  = 1024;
 
 		struct ThreadPool {
 			vk::CommandPool                pool = nullptr;
@@ -181,6 +186,7 @@ private:
 		GraphicContext&                m_graphics;
 		MasterSemaphore&               m_master;
 		bool                           m_use_slots = false;
+		bool                           m_recorded  = false;
 		vk::CommandPool                m_pool      = nullptr;
 		std::vector<vk::CommandBuffer> m_buffers;
 		std::vector<uint64_t>          m_ticks;
@@ -196,40 +202,46 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	struct SubmitScratch {
+		std::vector<vk::CommandBufferSubmitInfo> cmd_infos;
+		std::vector<vk::SemaphoreSubmitInfo>     wait_infos;
+		std::vector<vk::SemaphoreSubmitInfo>     signal_infos;
+	};
+
 	void     BeginNext();
 	// The command buffer for BarrierFirst, or null without any.
 	[[nodiscard]] vk::CommandBuffer RecordFirst();
-	uint64_t SubmitBatched2(SubmitInfo submit);
+	static void QueueSubmit2(const void* data, const vk::CommandBuffer* buffers, uint32_t count);
 	void     PriorityOperationsThread(std::stop_token stop);
 	void     QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void     RunOperation(Common::UniqueFunction<void>&& operation);
 
-	MasterSemaphore                          m_master;
-	RenderContext&                           m_context;
-	GraphicContext&                          m_graphics;
-	bool                                     m_coalesce_submit = false;
-	bool                                     m_pool_reuse      = false;
-	bool                                     m_parallel_cp     = false;
-	bool                                     m_early_submit    = false;
-	bool                                     m_recorded        = false; // By the CommandRecorder.
-	std::vector<vk::ImageMemoryBarrier2>     m_first_barriers;
-	uint64_t                                 m_work_tick       = 0; // Tick m_work counts for.
-	uint32_t                                 m_work            = 0; // Draws and dispatches.
-	CommandPool                              m_command_pool;
-	CommandBuffer                            m_command;
-	GpuTimer                                 m_gpu_timer;
-	DynamicState                             m_dynamic_state;
-	std::vector<vk::CommandBuffer>           m_pending_buffers;
-	std::vector<vk::CommandBufferSubmitInfo> m_submit_cmd_infos;
-	std::vector<vk::SemaphoreSubmitInfo>     m_submit_wait_infos;
-	std::vector<vk::SemaphoreSubmitInfo>     m_submit_signal_infos;
-	std::queue<PendingOperation> m_pending_operations;
-	std::queue<PendingOperation> m_priority_operations;
-	std::mutex                   m_operation_mutex;
-	std::condition_variable      m_operation_available;
-	std::jthread                 m_priority_thread;
-	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
-	OperationState               m_operation_state      = OperationState::Open;
+	MasterSemaphore                      m_master;
+	RenderContext&                       m_context;
+	GraphicContext&                      m_graphics;
+	bool                                 m_coalesce_submit = false;
+	bool                                 m_pool_reuse      = false;
+	bool                                 m_parallel_cp     = false;
+	bool                                 m_early_submit    = false;
+	bool                                 m_recorded        = false; // By the CommandRecorder.
+	std::vector<vk::ImageMemoryBarrier2> m_first_barriers;
+	uint64_t                             m_work_tick       = 0; // Tick m_work counts for.
+	uint32_t                             m_work            = 0; // Draws and dispatches.
+	CommandPool                          m_command_pool;
+	CommandBuffer                        m_command;
+	GpuTimer                             m_gpu_timer;
+	DynamicState                         m_dynamic_state;
+	std::vector<vk::CommandBuffer>       m_pending_buffers;
+	SubmitScratch                        m_submit_scratch;
+	std::queue<PendingOperation>         m_pending_operations;
+	std::queue<PendingOperation>         m_priority_operations;
+	std::vector<PendingOperation>        m_retire_scratch;
+	std::mutex                           m_retire_mutex;
+	std::mutex                           m_operation_mutex;
+	std::condition_variable              m_operation_available;
+	std::jthread                         m_priority_thread;
+	uint64_t                             m_priority_active_tick = 0; // 0 while none runs
+	OperationState                       m_operation_state      = OperationState::Open;
 };
 
 } // namespace Libs::Graphics

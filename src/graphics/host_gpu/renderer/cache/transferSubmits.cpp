@@ -75,7 +75,11 @@ void TransferSubmits::Submit(GraphicContext& graphics, const TransferSubmit& sub
 	                           .commandBufferCount = 1,
 	                           .pCommandBuffers    = &submit.command};
 	RequireVulkanSuccess(graphics.device.resetFences(1, &submit.fence), "reset readback fence");
-	Common::LockGuard lock(graphics.transfer_queue_mutex);
+	auto& queue_mutex = graphics.ready_transfer_queue != nullptr &&
+	                            submit.queue == graphics.ready_transfer_queue
+	                        ? graphics.ready_transfer_queue_mutex
+	                        : graphics.transfer_queue_mutex;
+	Common::LockGuard lock(queue_mutex);
 	RequireVulkanSuccess(submit.queue.submit(1, &info, submit.fence), "submit readback");
 }
 

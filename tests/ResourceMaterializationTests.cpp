@@ -1401,10 +1401,23 @@ void TestEmptyScalarBufferSpecialization() {
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
             !specialization.buffers[0].scalar_empty,
         "vector-only resource acquired scalar-empty specialization");
+  const auto folded = empty;
   empty.buffers[0].indirect_root = 0u;
   empty.buffers.push_back(empty.buffers[0]);
   empty.buffers[1].scalar_empty = false;
   ApplyResourceSpecialization(fixture.program, empty);
+  // A planning-only read still names its scalar register, which is no resource index.
+  for (const uint32_t scalar_register : {0u, 17u}) {
+    auto planned = make_fixture();
+    for (uint32_t word = 0; word < 4u; ++word) {
+      planned.program.memory_info[word].resource = scalar_register;
+      planned.program.memory_info[word].planning_only = true;
+    }
+    ApplyResourceSpecialization(planned.program, folded);
+    Check(planned.nonnull->Arg(0).Resolve().Instruction()->Arg(0).Resolve().Instruction()->Arg(0)
+                  .Resolve().TryInstruction() != nullptr,
+          "a planning-only read was folded by the buffer that its register number names");
+  }
   for (const auto &[use, type] : fixture.uses)
     Check(use->Arg(0).GetType() == type && use->Arg(0).Resolve().TryInstruction() != nullptr &&
               BufferAccessOf(use->Arg(0).ResolveInstruction()->GetOpcode()) == BufferAccess::Read,

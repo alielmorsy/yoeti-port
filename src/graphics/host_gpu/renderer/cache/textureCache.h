@@ -21,6 +21,7 @@
 #include <mutex>
 #include <source_location>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -90,6 +91,8 @@ public:
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
+	// The images that overlap a range, as text, or nothing if none begins at its address.
+	[[nodiscard]] std::string DescribeImagesAt(uint64_t address, uint64_t size);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and

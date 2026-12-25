@@ -68,6 +68,8 @@ struct FullSelectorStats {
 inline FullSelectorStats g_full_selector;
 // Not constant for the tests, which name shaders of their own.
 inline std::array<uint64_t, 2> g_full_selector_shaders {0xb3d44f44c92a0005ull, 0x12c40decbd5c454cull};
+// Selects a row of a table instead of a key of few bits; KYTY_FULL_ROWS.
+inline uint64_t          g_full_row_shader = 0x0423b08f1295468bull;
 void                     PrintFullSelectors(std::FILE* out, uint64_t frames);
 
 // Equal for equal specializations, and for no others that ever meet.

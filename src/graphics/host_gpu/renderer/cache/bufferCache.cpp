@@ -26,12 +26,25 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace Libs::Graphics {
 
 namespace {
+
+void Pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+	_mm_pause();
+#else
+	std::this_thread::yield();
+#endif
+}
 
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
@@ -120,6 +133,7 @@ void BufferCache::Unregister(BufferId id) {
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
 	auto& buffer = m_slot_buffers[id];
+	m_page_table_changes++;
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
@@ -208,19 +222,17 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 		const vk::SparseBufferMemoryBindInfo buffer_bind {
 		    .buffer = table, .bindCount = 1, .pBinds = &bind};
 		const vk::BindSparseInfo info {.bufferBindCount = 1, .pBufferBinds = &buffer_bind};
-		vk::Fence                fence;
-		const vk::FenceCreateInfo fence_info {};
-		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &fence),
-		                     "create BDA page table fence");
+		RequireVulkanSuccess(m_graphics.device.resetFences(1, &m_bda_bind_fence),
+		                     "reset BDA page table fence");
 		CommandRecorder::SyncQueue();
 		{
 			Common::LockGuard lock(m_graphics.queue_mutex);
-			RequireVulkanSuccess(m_graphics.queue.bindSparse(1, &info, fence),
+			RequireVulkanSuccess(m_graphics.queue.bindSparse(1, &info, m_bda_bind_fence),
 			                     "bind BDA page table memory");
 		}
-		RequireVulkanSuccess(m_graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX),
-		                     "wait for BDA page table memory");
-		m_graphics.device.destroyFence(fence, nullptr);
+		RequireVulkanSuccess(
+		    m_graphics.device.waitForFences(1, &m_bda_bind_fence, VK_TRUE, UINT64_MAX),
+		    "wait for BDA page table memory");
 		m_bda_pagetable_buffer.Fill(chunk * BDA_BACKING_SIZE, BDA_BACKING_SIZE, 0);
 	}
 }
@@ -407,12 +419,33 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto start = std::chrono::steady_clock::now();
-	// Other threads' readbacks need not wait for this packet.
-	constexpr uint64_t PollNs = 1'000'000;
-	auto               result = vk::Result::eTimeout;
-	while ((result = m_graphics.device.waitForFences(1, &m_transfer_fence, VK_TRUE, PollNs)) ==
-	       vk::Result::eTimeout) {
-		m_scheduler.Context().GetGpu().ProcessReadbacks();
+	// Short non-blocking poll first so fast copies wake without a kernel wait, then progressively
+	// back off while draining other threads' readbacks so they need not wait for this packet.
+	constexpr auto     SpinBudget = std::chrono::microseconds(30);
+	constexpr uint64_t MinPollNs  = 50'000;
+	constexpr uint64_t MaxPollNs  = 500'000;
+	auto               result     = m_graphics.device.getFenceStatus(m_transfer_fence);
+	if (result == vk::Result::eNotReady) {
+		while (std::chrono::steady_clock::now() - start < SpinBudget) {
+			for (int i = 0; i < 16; ++i) {
+				Pause();
+			}
+			result = m_graphics.device.getFenceStatus(m_transfer_fence);
+			if (result != vk::Result::eNotReady) {
+				break;
+			}
+		}
+	}
+	if (result == vk::Result::eNotReady) {
+		uint64_t poll_ns = MinPollNs;
+		for (;;) {
+			m_scheduler.Context().GetGpu().ProcessReadbacks();
+			result = m_graphics.device.waitForFences(1, &m_transfer_fence, VK_TRUE, poll_ns);
+			if (result != vk::Result::eTimeout) {
+				break;
+			}
+			poll_ns = std::min(poll_ns * 2, MaxPollNs);
+		}
 	}
 	RequireVulkanSuccess(result, "wait for readback");
 	const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -872,6 +905,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	fault_buffer->Fill(0, fault_buffer->Size(), 0);
 	if (m_graphics.sparse_buffers_enabled) {
 		m_bda_backing.resize(BDA_PAGETABLE_SIZE / BDA_BACKING_SIZE);
+		const vk::FenceCreateInfo fence_info {};
+		RequireVulkanSuccess(
+		    m_graphics.device.createFence(&fence_info, nullptr, &m_bda_bind_fence),
+		    "create BDA page table fence");
 	} else {
 		m_bda_pagetable_buffer.Fill(0, m_bda_pagetable_buffer.Size(), 0);
 	}
@@ -926,6 +963,7 @@ BufferCache::~BufferCache() {
 			EXIT("BufferCache: destroyed with GPU-modified buffer\n");
 		}
 	}
+	m_graphics.device.destroyFence(m_bda_bind_fence, nullptr);
 	m_graphics.device.destroyFence(m_transfer_fence, nullptr);
 	for (const auto& transfer: m_guest_transfers) {
 		m_graphics.device.destroyFence(transfer.own_fence, nullptr);
@@ -1410,14 +1448,17 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    });
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle(PerfDiag::ComputeBarrier::Upload);
-	const vk::MemoryBarrier before {
-	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       1, &before, 0, nullptr, 0, nullptr);
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload)
+	                                  : command.Handle(PerfDiag::ComputeBarrier::Upload);
+	if (!g_one_barrier) [[unlikely]] {
+		const vk::MemoryBarrier before {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+		                     vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+		                       1, &before, 0, nullptr, 0, nullptr);
+	}
 	size_t first = 0;
 	for (const auto& upload: uploads) {
 		GpuTimer::Note(GpuTimer::BufferCopy);
@@ -1624,13 +1665,16 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 	}
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
-	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
-	                                .dstAccessMask = vk::AccessFlagBits::eTransferRead |
-	                                                 vk::AccessFlagBits::eTransferWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
-	                       nullptr);
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	                                  : command.Handle();
+	if (!g_one_barrier) [[unlikely]] {
+		const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		                                .dstAccessMask = vk::AccessFlagBits::eTransferRead |
+		                                                 vk::AccessFlagBits::eTransferWrite};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
+		                       nullptr);
+	}
 	const auto dst = m_stream_buffer.Handle();
 	if (copies.size() == 1 || !batch_copies) {
 		for (const auto& entry: copies) {
@@ -1681,7 +1725,8 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 		}
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead};
+	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                                                vk::AccessFlagBits::eMemoryWrite};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
 	                       nullptr);
@@ -1918,6 +1963,11 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
+}
+
+bool BufferCache::HasQueuedBdaSync() {
+	std::lock_guard lock(m_bda_sync_mutex);
+	return !m_bda_sync.Empty();
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {

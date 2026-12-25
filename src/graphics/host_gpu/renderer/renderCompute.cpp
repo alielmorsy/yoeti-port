@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -270,6 +271,35 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		     descriptor.Base48(), size, packed_clear);
 	}
 	return true;
+}
+
+// The clear shader of Ghost of Yotei ran as a dispatch although an image begins at its address, which is
+// then detiled and uploaded again at its next use. Tells once per address what kept it from a clear.
+static void ReportMissedImageClear(TextureCache& cache, const ShaderComputeInputInfo& input,
+                                   const uint32_t (&groups)[3], uint32_t mode) {
+	const auto& resources = *input.stage.resources;
+	static std::vector<uint64_t> reported; // GPU thread.
+	if (input.stage.module->info.shader_hash != 0x444dcb1ad39517daull || reported.size() >= 24u ||
+	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
+		return;
+	}
+	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
+	if (descriptor.Base48() == 0 || descriptor.GetSize() == 0 ||
+	    std::ranges::find(reported, descriptor.Base48()) != reported.end()) {
+		return;
+	}
+	const auto images = cache.DescribeImagesAt(descriptor.Base48(), descriptor.GetSize());
+	if (images.empty()) return;
+	reported.push_back(descriptor.Base48());
+	const auto& words = resources.buffers[0].dwords;
+	const auto& user  = resources.user_data;
+	std::fprintf(stderr,
+	             "IMAGE_CLEAR_MISSED: 0x%llx size 0x%llx V# %08x,%08x,%08x,%08x value %08x,%08x,%08x,%08x "
+	             "groups %ux%ux%u mode 0x%x uniform %d | images:%s\n",
+	             static_cast<unsigned long long>(descriptor.Base48()),
+	             static_cast<unsigned long long>(descriptor.GetSize()), words[0], words[1], words[2], words[3],
+	             user[4], user[5], user[6], user[7], groups[0], groups[1], groups[2], mode,
+	             static_cast<int>(resources.uniform_fill.kind), images.c_str());
 }
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
@@ -545,6 +575,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			ResetBindings();
 			return;
 		}
+		ReportMissedImageClear(m_context.GetTextureCache(), input_info,
+		                       {thread_group_x, thread_group_y, thread_group_z}, mode);
 		// Left to the GPU, such as over an image; noted below, as its own binding is a write too.
 		(void)ResolveComputeBufferFill(input_info, thread_group_x, thread_group_y, thread_group_z,
 		                               mode, fill, fill_value, fill_size);
@@ -707,6 +739,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 namespace {
 
+constexpr uint32_t ThreadCountsSize = 6 * sizeof(uint32_t); // Group counts, then thread counts.
+
 struct ThreadCountParams {
 	uint64_t args;
 	uint64_t counts;
@@ -730,23 +764,29 @@ void RenderExecutor::CreateThreadCounts() {
 	                          "create thread count pipeline");
 	m_thread_counts = std::make_unique<Buffer>(
 	    graphics, m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 6 * sizeof(uint32_t));
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 2 * ThreadCountsSize);
 }
 
 void RenderExecutor::ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddress args,
-                                         const ShaderComputeInputInfo& input) {
-	ThreadCountParams params {args, m_thread_counts->BufferDeviceAddress(), {}};
+                                         uint64_t args_addr, const ShaderComputeInputInfo& input) {
+	ThreadCountParams params {args, m_thread_counts->BufferDeviceAddress() + m_thread_counts_offset, {}};
 	for (uint32_t axis = 0; axis < 3u; ++axis) {
 		params.group_size[axis] = std::max<uint32_t>(input.threads_num[axis], 1u);
 	}
 	// Handle orders this after the dispatch that wrote the arguments and the last one that read the
-	// counts: the compute stage of its barrier includes the argument read before it.
-	const auto command = buffer.Handle();
+	// counts: the compute stage of its barrier includes the argument read before it. With two places the
+	// barrier at the end of the last conversion has done that for the reads of this one, two dispatches ago.
+	const bool joins   = g_thread_count_slots && !buffer.ComputeWrites(args_addr, 3 * sizeof(uint32_t));
+	const auto command = joins ? buffer.Native() : buffer.Handle();
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_thread_counts_pipeline);
 	command.pushConstants(m_thread_counts_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(params), &params);
 	command.dispatch(1, 1, 1);
-	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+	if (g_thread_count_slots) [[likely]] {
+		(void)buffer.SyncAll(PerfDiag::ComputeBarrier::Command);
+	} else {
+		ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+	}
 }
 
 // Whether DispatchDirect may do something with known counts that an indirect dispatch cannot.
@@ -826,16 +866,19 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (m_thread_counts == nullptr) [[unlikely]] {
 			CreateThreadCounts();
 		}
+		m_thread_counts_offset = g_thread_count_slots ? m_thread_counts_offset ^ ThreadCountsSize : 0u;
 		if (const auto dword = program.bindings.dispatch_thread_dword;
 		    dword != ShaderRecompiler::IR::PushData::NoStart) {
-			const auto threads = m_thread_counts->BufferDeviceAddress() + 3 * sizeof(uint32_t);
+			const auto threads =
+			    m_thread_counts->BufferDeviceAddress() + m_thread_counts_offset + 3 * sizeof(uint32_t);
 			bindings.shader_data[dword]     = static_cast<uint32_t>(threads);
 			bindings.shader_data[dword + 1] = static_cast<uint32_t>(threads >> 32u);
 		}
 	}
 	RebindBuffers(bindings);
 	if (counts_threads) {
-		ConvertThreadCounts(buffer, args_buffer->BufferDeviceAddress() + args_offset, input_info);
+		ConvertThreadCounts(buffer, args_buffer->BufferDeviceAddress() + args_offset, args_addr,
+		                    input_info);
 	}
 	auto* access = DescribeAccess(input_info, bindings, mode);
 	if (access) {
@@ -852,7 +895,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	vk_buffer.dispatchIndirect(counts_threads ? m_thread_counts->Handle() : args_buffer->Handle(),
-	                           counts_threads ? 0 : args_offset);
+	                           counts_threads ? m_thread_counts_offset : args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);

@@ -117,6 +117,48 @@ static bool CheckFormat(vk::PhysicalDevice device, vk::Format format,
 	return (device.getFormatProperties(format).optimalTilingFeatures & features) == features;
 }
 
+static uint32_t VulkanFindComputeQueueFamily(vk::PhysicalDevice device) {
+	EXIT_IF(device == nullptr);
+	const auto families = device.getQueueFamilyProperties();
+	for (uint32_t family = 0; family < families.size(); family++) {
+		const auto flags = families[family].queueFlags;
+		if (families[family].queueCount != 0 && (flags & vk::QueueFlagBits::eCompute) &&
+		    !(flags & vk::QueueFlagBits::eGraphics)) {
+			return family;
+		}
+	}
+	return static_cast<uint32_t>(-1);
+}
+
+static uint32_t VulkanFindTransferQueueFamily(vk::PhysicalDevice device) {
+	EXIT_IF(device == nullptr);
+	// Respect KYTY_TRANSFER_READBACK=0 via GraphicContext::FindTransferQueueFamily.
+	if (GraphicContext::FindTransferQueueFamily(device) == static_cast<uint32_t>(-1)) {
+		return static_cast<uint32_t>(-1);
+	}
+	// Deprioritize video/optical-flow families (fallback-only) so GPUs such as NVIDIA
+	// pick the dedicated copy engine instead of a media transfer queue.
+	constexpr vk::QueueFlags kMediaQueue = vk::QueueFlagBits::eVideoDecodeKHR |
+	                                       vk::QueueFlagBits::eVideoEncodeKHR |
+	                                       vk::QueueFlagBits::eOpticalFlowNV;
+	const auto families              = device.getQueueFamilyProperties();
+	uint32_t   media_transfer_family = static_cast<uint32_t>(-1);
+	for (uint32_t family = 0; family < families.size(); family++) {
+		const auto flags = families[family].queueFlags;
+		if (families[family].queueCount != 0 && (flags & vk::QueueFlagBits::eTransfer) &&
+		    !(flags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute))) {
+			if (flags & kMediaQueue) {
+				if (media_transfer_family == static_cast<uint32_t>(-1)) {
+					media_transfer_family = family;
+				}
+			} else {
+				return family;
+			}
+		}
+	}
+	return media_transfer_family;
+}
+
 static uint32_t VulkanFindQueueFamily(vk::PhysicalDevice device, vk::SurfaceKHR surface) {
 	EXIT_IF(device == nullptr);
 	EXIT_IF(surface == nullptr);
@@ -670,7 +712,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
-	graphics.transfer_queue_family = GraphicContext::FindTransferQueueFamily(physical_device);
+	graphics.transfer_queue_family = VulkanFindTransferQueueFamily(physical_device);
+	const uint32_t dedicated_compute_family = VulkanFindComputeQueueFamily(physical_device);
+	graphics.has_dedicated_compute_queue =
+	    dedicated_compute_family != static_cast<uint32_t>(-1);
+	graphics.compute_queue_family =
+	    graphics.has_dedicated_compute_queue ? dedicated_compute_family : queue_family;
 	graphics.sparse_buffers_enabled =
 	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
@@ -683,22 +730,37 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	const bool transfer_queue = graphics.transfer_queue_family != static_cast<uint32_t>(-1);
 	const auto transfer_queues =
 	    GraphicContext::TransferQueueCount(physical_device, graphics.transfer_queue_family);
+	LOGF("Vulkan queue families: graphics=%u compute=%u (%s) transfer=%d\n", queue_family,
+	     graphics.compute_queue_family,
+	     graphics.has_dedicated_compute_queue ? "dedicated" : "shared",
+	     transfer_queue ? static_cast<int>(graphics.transfer_queue_family) : -1);
 	std::fprintf(stderr, "Vulkan: transfer-queue readbacks %s (%u queues), sparse BDA page table %s\n",
 	             transfer_queue ? "on" : "off", transfer_queue ? transfer_queues : 0u,
 	             graphics.sparse_buffers_enabled ? "on" : "off");
 
-	const float                     queue_priorities[] {1.0f, 1.0f};
-	const vk::DeviceQueueCreateInfo queue_create_infos[] {
-	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = queue_priorities},
-	    {.queueFamilyIndex = graphics.transfer_queue_family,
-	     .queueCount       = transfer_queues,
-	     .pQueuePriorities = queue_priorities}};
+	const float                            queue_priorities[] {1.0f, 1.0f};
+	std::vector<vk::DeviceQueueCreateInfo> queue_create_infos;
+	queue_create_infos.reserve(3);
+	queue_create_infos.push_back(
+	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = queue_priorities});
+	if (graphics.has_dedicated_compute_queue && graphics.compute_queue_family != queue_family) {
+		queue_create_infos.push_back({.queueFamilyIndex = graphics.compute_queue_family,
+		                              .queueCount       = 1,
+		                              .pQueuePriorities = queue_priorities});
+	}
+	if (transfer_queue && graphics.transfer_queue_family != queue_family &&
+	    graphics.transfer_queue_family != graphics.compute_queue_family) {
+		queue_create_infos.push_back({.queueFamilyIndex = graphics.transfer_queue_family,
+		                              .queueCount       = transfer_queues,
+		                              .pQueuePriorities = queue_priorities});
+	}
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
-	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = transfer_queue ? 2u : 1u,
-	                                        .pQueueCreateInfos       = queue_create_infos,
-	                                        .enabledExtensionCount   = extension_count,
-	                                        .ppEnabledExtensionNames = device_extensions.data(),
-	                                        .pEnabledFeatures        = &device_features};
+	const vk::DeviceCreateInfo create_info {
+	    .queueCreateInfoCount    = static_cast<uint32_t>(queue_create_infos.size()),
+	    .pQueueCreateInfos       = queue_create_infos.data(),
+	    .enabledExtensionCount   = extension_count,
+	    .ppEnabledExtensionNames = device_extensions.data(),
+	    .pEnabledFeatures        = &device_features};
 	provoking_vertex.transformFeedbackPreservesProvokingVertex = VK_FALSE;
 	image_atomic_int64.sparseImageInt64Atomics                 = VK_FALSE;
 	// Robustness2 enables what the device has; selection requires nullDescriptor.
@@ -1090,6 +1152,13 @@ void WindowContext::CreateVulkan() {
 	CommandRecorder::Install();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.has_dedicated_compute_queue) {
+		graphic_ctx.device.getQueue(graphic_ctx.compute_queue_family, 0,
+		                            &graphic_ctx.compute_queue);
+		EXIT_IF(graphic_ctx.compute_queue == nullptr);
+	} else {
+		graphic_ctx.compute_queue = graphic_ctx.queue;
+	}
 	if (graphic_ctx.transfer_queue_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
 		                            &graphic_ctx.transfer_queue);
@@ -1185,8 +1254,11 @@ WindowContext::~WindowContext() {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);
-		graphic_ctx.device = nullptr;
-		graphic_ctx.queue  = nullptr;
+		graphic_ctx.device               = nullptr;
+		graphic_ctx.queue                = nullptr;
+		graphic_ctx.compute_queue        = nullptr;
+		graphic_ctx.transfer_queue       = nullptr;
+		graphic_ctx.ready_transfer_queue = nullptr;
 	}
 	if (surface != nullptr) {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);

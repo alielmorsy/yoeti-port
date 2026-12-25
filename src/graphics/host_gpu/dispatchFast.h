@@ -65,6 +65,30 @@ inline const bool g_close_for_readers = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// Uploads and copies of shader words put one full barrier before themselves that also orders the pending
+// dispatches. KYTY_ONE_BARRIER=0 records the dispatches' own barrier first, and another before the next
+// dispatch that writes. There is nothing to compare: the one barrier waits for all that the others do.
+inline const bool g_one_barrier = [] {
+	const char* value = std::getenv("KYTY_ONE_BARRIER");
+	return value == nullptr || value[0] != '0';
+}();
+
+// Dispatches that read by address look for uploads once per draw window, also if copies or draws come in
+// between, unless a buffer was made or freed since. KYTY_KEEP_BDA_WINDOW=0 looks again after every other
+// command, 2 does so too and counts how often pages waited that would have been left to the next window.
+inline const int g_keep_bda_window = [] {
+	const char* value = std::getenv("KYTY_KEEP_BDA_WINDOW");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// The group counts made on the GPU of thread counts (above) go to two places in turn, so making them only
+// waits for dispatches that write the thread counts. KYTY_THREAD_COUNT_SLOTS=0 uses one place and waits for
+// all dispatches before and after.
+inline const bool g_thread_count_slots = [] {
+	const char* value = std::getenv("KYTY_THREAD_COUNT_SLOTS");
+	return value == nullptr || value[0] != '0';
+}();
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_

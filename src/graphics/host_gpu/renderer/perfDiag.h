@@ -163,7 +163,11 @@ struct Stats {
 	std::atomic<uint64_t>                           compute_guest_overlaps {0}; // Only thanks to it.
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	std::atomic<uint64_t>                           compute_image_barriers {0};
+	std::atomic<uint64_t>                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
+	std::atomic<uint64_t>                           compute_write_barriers {0}; // Before a writer.
 	std::atomic<uint64_t>                           compute_bda_reused {0}; // Of the same window.
+	std::atomic<uint64_t>                           compute_bda_kept {0}; // After another command.
+	std::atomic<uint64_t>                           compute_bda_late {0}; // See KYTY_KEEP_BDA_WINDOW=2.
 	std::atomic<uint64_t>                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	std::atomic<uint64_t>                           dispatches_prepared {0};
 	std::atomic<uint64_t>                           dispatches_wrong {0};
@@ -799,10 +803,15 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
 		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
 	}
+	std::fprintf(out, " | of them one with that of a copy=%.1f, more before writers=%.1f",
+	             s.compute_joint_barriers.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
-	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f, and the "
-	             "barriers after them:",
-	             s.compute_bda_reused.exchange(0, std::memory_order_relaxed) / frames);
+	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f (after another "
+	             "command %.1f, pages waited then %.1f), and the barriers after them:",
+	             s.compute_bda_reused.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_bda_kept.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_bda_late.exchange(0, std::memory_order_relaxed) / frames);
 	for (const auto& [shader, reader]: history.address_readers) {
 		std::fprintf(out, " [%016llx x%.1f overlapped %.1f;", static_cast<unsigned long long>(shader),
 		             reader.count / frames, reader.overlapped / frames);

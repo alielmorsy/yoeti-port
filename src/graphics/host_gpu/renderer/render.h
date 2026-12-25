@@ -217,10 +217,14 @@ public:
 		if (m_compute_pending) {
 			FlushCompute(cause);
 		}
-		m_synced     = false;
-		m_bda_window = NoWindow;
+		m_synced       = false;
+		m_bda_followed = true;
 		return m_buffer;
 	}
+	// Handle for copies outside a pass, after one barrier that makes everything before it visible to
+	// everything after it, in place of that of the pending dispatches. The caller ends its copies with a
+	// barrier that makes them visible to everything too, so the next writer needs none.
+	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause) const;
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
 	[[nodiscard]] vk::CommandBuffer Native() const noexcept { return m_buffer; }
@@ -231,13 +235,19 @@ public:
 	void BeginCompute(const ComputeAccess* access, bool storage_writes, bool joins) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
+	// Whether a dispatch recorded since the last barrier writes any of the bytes by descriptor. Those that
+	// write by address do not stay pending.
+	[[nodiscard]] bool ComputeWrites(uint64_t address, uint64_t size) const {
+		return m_compute_pending && (m_compute_group.Earlier().writes.Intersects(address, size) ||
+		                             m_compute_group.Current().writes.Intersects(address, size));
+	}
 	// Whether BeginCompute will put no barrier between the pending dispatches and this one.
 	[[nodiscard]] bool JoinsCompute(const ComputeAccess* access, bool storage_writes) const {
 		return m_compute_pending && !ComputeBarrierCause(access, storage_writes);
 	}
 	// Uploads CPU-written memory for a dispatch that reads by address, once per draw window: the
-	// guest wrote what its dispatches read before the window began. Any other command, such as the
-	// page table update of a new buffer, makes the next dispatch look again.
+	// guest wrote what its dispatches read before the window began. A new buffer brings pages that were
+	// not uploaded, so a change of the page table makes the next dispatch look again.
 	void PrepareComputeBda() const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -256,6 +266,7 @@ private:
 	void Begin();
 	void End() const;
 	void FlushCompute(PerfDiag::ComputeBarrier cause) const;
+	void EndComputeGroup(PerfDiag::ComputeBarrier cause) const;
 	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier>
 	ComputeBarrierCause(const ComputeAccess* access, bool storage_writes) const;
 
@@ -273,8 +284,11 @@ private:
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;
-	// The draw window PrepareComputeBda last uploaded for, if nothing else was recorded since.
-	mutable uint64_t          m_bda_window  = NoWindow;
+	// The draw window, submission and state of the page table PrepareComputeBda last uploaded for.
+	mutable uint64_t          m_bda_window   = NoWindow;
+	mutable uint64_t          m_bda_tick     = 0;
+	mutable uint64_t          m_bda_table    = 0;
+	mutable bool              m_bda_followed = false; // By any other command.
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -430,8 +444,8 @@ private:
 	};
 
 	void CreateThreadCounts();
-	// Records the conversion of the thread counts at args into m_thread_counts.
-	void ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddress args,
+	// Records the conversion of the thread counts at args, guest address args_addr, into m_thread_counts.
+	void ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddress args, uint64_t args_addr,
 	                         const ShaderComputeInputInfo& input);
 
 	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
@@ -458,6 +472,7 @@ private:
 	vk::Pipeline                          m_thread_counts_pipeline = nullptr;
 	// Group and thread counts of the indirect dispatch being recorded (gpu_thread_counts.comp).
 	std::unique_ptr<Buffer>               m_thread_counts;
+	uint32_t                              m_thread_counts_offset = 0; // Of the last conversion.
 	// Shaders by address whose thread counts have to be read by the CPU.
 	std::unordered_set<uint64_t>          m_cpu_thread_counts;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
