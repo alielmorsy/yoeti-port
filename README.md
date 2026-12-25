@@ -15,7 +15,7 @@ Work in progress. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700X3D, 32 GB RAM
 - Calm scenes: about 27 FPS, up to 30
 - Heavy scenes (fire, many effects): about 10 FPS
 - The first start and new areas pause while shaders are built
-- Some shadows and effects can still be wrong
+- Visuals are soo clear at the moment
 
 ## What is different from KytyPS5
 
