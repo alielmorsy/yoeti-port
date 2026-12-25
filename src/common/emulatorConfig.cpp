@@ -149,6 +149,14 @@ bool Fsr3ToDlssEnabled() {
 	return g_config->fsr3_to_dlss;
 }
 
+bool FrameGenerationEnabled() {
+	return g_config->frame_generation;
+}
+
+uint32_t GetFrameGenerationMax() {
+	return g_config->frame_generation_max;
+}
+
 bool DlssEnabled() {
 	return g_config != nullptr &&
 	       (g_config->fsr3_to_dlss ||

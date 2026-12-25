@@ -361,6 +361,9 @@ private:
 	                                  Dlss::Inputs& inputs);
 	// Upscales with DLSS or FSR; PSSR falls back to linear scaling. False if nothing was written.
 	bool RecordUpscale(CommandBuffer& buffer, const Pssr::Request& request, bool pssr);
+	// Gives frame generation what the game's FSR3 is given for this frame.
+	void PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::Request& request,
+	                            const float (&device_to_view_depth)[4], float meters);
 	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
 	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
 

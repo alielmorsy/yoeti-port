@@ -27,6 +27,7 @@ struct WindowLoopState {
 	SDL_Event             event {};
 	bool                  need_exit = false;
 	std::atomic<uint64_t> presented_frames {0};
+	std::atomic<uint64_t> generated_frames {0}; // Of the presented ones.
 };
 
 struct WindowContext {
@@ -42,7 +43,7 @@ struct WindowContext {
 	void                                                    RecreateSurface();
 	void                                                    RefreshSurfaceCapabilities();
 	void                                                    UpdateIcon();
-	void UpdateTitle(uint64_t frame_num, double current_fps);
+	void UpdateTitle(uint64_t frame_num, double current_fps, double generated_fps);
 	void                                                    Resize(int width, int height);
 	void ProcessWindowEvent(const SDL_WindowEvent& event);
 	void ProcessDisplayEvent(const SDL_DisplayEvent& event);

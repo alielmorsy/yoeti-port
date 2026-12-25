@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
@@ -652,13 +653,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
 	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
-	if (fsr) {
+	if (fsr || FrameGeneration::Enabled()) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;
 		features12.shaderInt8                  = supported12.shaderInt8;
 		features12.separateDepthStencilLayouts = supported12.separateDepthStencilLayouts;
 		features13.shaderIntegerDotProduct     = supported13.shaderIntegerDotProduct;
 		features13.computeFullSubgroups        = supported13.computeFullSubgroups;
+	}
+	if (FrameGeneration::Enabled()) {
+		device_features.shaderStorageImageReadWithoutFormat =
+		    supported2.features.shaderStorageImageReadWithoutFormat;
 	}
 
 	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s buffer bounds=%s\n",
@@ -957,6 +962,7 @@ void WindowContext::CreateVulkan() {
 	Vr::OpenXrInit();
 	Dlss::Load();
 	Fsr::Load();
+	FrameGeneration::Load();
 
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
@@ -1095,6 +1101,8 @@ void WindowContext::CreateVulkan() {
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device,
+	                      VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
@@ -1167,6 +1175,10 @@ WindowContext::~WindowContext() {
 	CommandRecorder::Shutdown();
 	Dlss::Shutdown();
 	Fsr::Shutdown();
+	if (auto* generator = GetFrameGenerator(); generator != nullptr) {
+		generator->Release();
+	}
+	FrameGeneration::Shutdown();
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");

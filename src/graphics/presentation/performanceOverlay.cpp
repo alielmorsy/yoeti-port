@@ -70,6 +70,7 @@ struct FrameWindow {
 	size_t                           next         = 0;
 	size_t                           count        = 0;
 	uint32_t                         flips        = 0;
+	uint32_t                         generated    = 0; // Shown besides the flips.
 	float                            max_ms       = 0.0f;
 	uint32_t                         guest_width  = 0;
 	uint32_t                         guest_height = 0;
@@ -117,6 +118,7 @@ struct FrameWindow {
 // Shown values, recomputed once per refresh interval.
 struct Snapshot {
 	double                              fps          = 0.0;
+	double                              generated_fps = 0.0;
 	double                              frame_ms     = 0.0;
 	double                              max_frame_ms = 0.0;
 	double                              low_fps      = 0.0; // From the 99th percentile.
@@ -755,6 +757,13 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	g_frames.guest_height = guest_height;
 }
 
+void PerformanceOverlayRecordGenerated() noexcept {
+	if (Common::DebugCounters::Enabled()) {
+		std::scoped_lock lock(g_frame_mutex);
+		g_frames.generated++;
+	}
+}
+
 bool PerformanceOverlayEnabled() noexcept {
 	return Common::DebugCounters::Enabled();
 }
@@ -810,6 +819,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			}
 			const double seconds = std::chrono::duration<double>(now - frames.window_start).count();
 			shown.fps            = seconds > 0.0 ? frames.flips / seconds : 0.0;
+			shown.generated_fps  = seconds > 0.0 ? frames.generated / seconds : 0.0;
 			shown.frame_ms       = frames.flips > 0 ? seconds * 1000.0 / frames.flips : 0.0;
 			shown.max_frame_ms   = frames.max_ms;
 			shown.frame_count    = frames.flips;
@@ -821,6 +831,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			shown.guest_width = frames.guest_width;
 			shown.guest_height  = frames.guest_height;
 			frames.flips        = 0;
+			frames.generated    = 0;
 			frames.max_ms       = 0.0f;
 			frames.window_start = now;
 		}
@@ -853,7 +864,11 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 1.0f * scale});
 	if (ImGui::Begin("##kyty_performance_overlay", nullptr, FLAGS)) {
-		if (shown.fps > 0.0) {
+		if (shown.fps > 0.0 && Config::FrameGenerationEnabled()) {
+			ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)),
+			                   "%.1f FPS real, %.1f shown   %.1f ms", shown.fps,
+			                   shown.fps + shown.generated_fps, shown.frame_ms);
+		} else if (shown.fps > 0.0) {
 			ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)), "%.1f FPS   %.1f ms",
 			                   shown.fps, shown.frame_ms);
 		} else if (shown.stalled_s >= 1.0) {

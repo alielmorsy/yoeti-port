@@ -50483,14 +50483,17 @@ void CheckMixedBufferTable(VulkanHarness &vulkan) {
       auto &is_outside = add(ValueOpcode::IEqual32, {Value(&lane), Value(outside)});
       auto &index = add(ValueOpcode::SelectU32, {Value(&is_outside), Value(0x1000u), Value(&record)});
       auto &exec = add(ValueOpcode::INotEqual32, {Value(&lane), Value(inactive)});
-      program.memory_info.push_back({.kind = ResourceKind::Buffer, .idxen = true});
+      program.memory_info.push_back(
+          {.kind = ResourceKind::Buffer, .data_dwords = stores ? 1u : 2u, .idxen = true});
       if (stores) {
         auto &data = add(ValueOpcode::IAdd32, {Value(&position), Value(0x1000u)});
         add(ValueOpcode::StoreBufferU32, {Value(&handle), Value(&index), Value(0u), Value(0u),
                                           Value(&data), Value(&exec)});
       } else {
-        auto &load = add(ValueOpcode::LoadBufferU32, {Value(&handle), Value(&index), Value(0u),
-                                                      Value(0u), Value(&exec)});
+        // Resource tracking allows wide loads of a table only; one dword takes another way.
+        auto &pair = add(ValueOpcode::LoadBufferU32x2, {Value(&handle), Value(&index), Value(0u),
+                                                        Value(0u), Value(&exec)});
+        auto &load = add(ValueOpcode::CompositeExtractU32x2, {Value(&pair), Value(0u)});
         auto &output = add(ValueOpcode::GetBufferResource,
                            {Value(0u), Value(0u), Value(0u), Value(0u)});
         output.SetFlags<uint32_t>(1u);

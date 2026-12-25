@@ -811,8 +811,20 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
-		if (total_wait.count() > 0) {
-			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
+		const auto wake        = sleep_begin + total_wait;
+		// Frames that frame generation holds back until before the next vblank.
+		while (const auto due = m_presenter.NextDue()) {
+			const auto now = Clock::now();
+			if (*due > std::max(now, wake) || token.stop_requested()) {
+				break;
+			}
+			if (*due > now) {
+				Common::Thread::SleepNano(static_cast<uint64_t>((*due - now).count()));
+			}
+			m_presenter.PresentDue();
+		}
+		if (const auto wait = wake - Clock::now(); wait.count() > 0) {
+			Common::Thread::SleepNano(static_cast<uint64_t>(wait.count()));
 		}
 		if (token.stop_requested()) {
 			break;

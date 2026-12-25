@@ -888,6 +888,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			m_bound_images.reserve(m_bound_images.size() + image_count);
 			for (const auto& image: prepared.images) {
 				if (image.image_id) {
+					texture_cache.m_slot_images[image.image_id].tick_accessed_last =
+					    texture_cache.m_gc_tick;
 					BindImage(image.image_id,
 					          image.desc.type == TextureCache::BindingType::Storage);
 				}

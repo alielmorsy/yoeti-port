@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
@@ -9,6 +10,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr3Passes.h"
 #include "graphics/shader/shaderBindings.h"
@@ -332,11 +334,80 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 	return true;
 }
 
+void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::Request& request,
+                                            const float (&device_to_view_depth)[4], float meters) {
+	auto*      generator = GetFrameGenerator();
+	const auto camera    = FrameGeneration::ReadCamera(device_to_view_depth, meters);
+	if (generator == nullptr || !camera ||
+	    !generator->Begin({.width        = request.width,
+	                       .height       = request.height,
+	                       .jitter       = {request.jitter[0], request.jitter[1]},
+	                       .motion_scale = {request.motion_scale[0], request.motion_scale[1]},
+	                       .camera       = *camera,
+	                       .cut          = (request.flags & Pssr::kReset) != 0})) {
+		return;
+	}
+	auto&      cache   = m_context.GetTextureCache();
+	const auto resolve = [&](const uint32_t* words) {
+		ShaderRecompiler::IR::ImageResource resource {};
+		resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+		resource.numeric_class  = Prospero::TextureNumericClass::Float;
+		resource.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		resource.read           = true;
+		ShaderRecompiler::IR::DescriptorValue value {};
+		std::copy_n(words, 8, value.dwords.begin());
+		value.dword_count                  = 8;
+		auto binding                       = ResolveTexture(resource, value);
+		binding.desc.view_info.level_count = 1;
+		binding.desc.view_info.min_lod     = 0;
+		BindImage(binding.image_id, false);
+		return binding;
+	};
+	const std::array<const uint32_t*, 2> words {request.depth, request.motion};
+	std::array<TextureBinding, 2>        bindings {resolve(words[0]), resolve(words[1])};
+	std::array<Dlss::Resource, 2>        resources {};
+	bool                                 whole = true;
+	for (size_t i = 0; i < bindings.size(); ++i) {
+		auto& binding  = bindings[i];
+		auto& previous = cache.GetImage(binding.image_id);
+		if (!previous.registered || previous.binding.needs_rebind) {
+			previous.binding = {};
+			binding          = resolve(words[i]);
+		}
+		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
+	}
+	buffer.EndRendering();
+	for (size_t i = 0; i < bindings.size(); ++i) {
+		auto&       image  = cache.GetImage(bindings[i].image_id);
+		const auto& view   = bindings[i].desc.view_info;
+		const auto  extent = bindings[i].desc.info.MipExtent(view.base_level);
+		// AMD's library views images from their origin.
+		whole &= view.base_level == 0 && view.base_layer == 0 && image.backing.layers == 1 &&
+		         image.backing.mip_levels == 1 && image.backing.samples == 1 &&
+		         extent.width >= request.width && extent.height >= request.height;
+		image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+		              ImageSubresourceRange {view.base_level, 1, view.base_layer, 1},
+		              buffer.Handle());
+		const bool depth = image.info.IsDepth();
+		resources[i]     = {
+		        .image  = static_cast<VkImage>(image.backing.image),
+		        .format = static_cast<VkFormat>(depth ? image.backing.format : view.format),
+		        .width  = extent.width,
+		        .height = extent.height};
+	}
+	if (whole) {
+		generator->Prepare(m_context.GetCommandScheduler(), resources[0], resources[1]);
+	}
+	ResetBindings();
+}
+
 bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
-	if (Dlss::Capabilities() == nullptr || Fsr::Enabled()) {
+	const bool dlss =
+	    Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled();
+	const auto& info = input.stage.module->info;
+	if (!dlss && (info.shader_hash != Fsr3::PREPARE_INPUTS || !FrameGeneration::Enabled())) {
 		return false;
 	}
-	const auto& info      = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	const auto  image     = [&](size_t index) { return resources.images[index].dwords.data(); };
 	switch (info.shader_hash) {
@@ -357,6 +428,10 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 				std::copy_n(image(3), 8, request.input);
 				request.context = info.shader_hash;
 				m_fsr3_request  = request;
+				if (FrameGeneration::Enabled()) {
+					PrepareFrameGeneration(buffer, request, constants.device_to_view_depth,
+					                       constants.view_space_to_meters);
+				}
 			}
 			break;
 		}

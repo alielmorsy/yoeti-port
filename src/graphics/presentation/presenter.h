@@ -3,7 +3,9 @@
 
 #include "common/common.h"
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace Libs::Graphics {
@@ -37,6 +39,9 @@ public:
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
 	void                         Present(std::span<const Layer> layers);
+	// Frame generation shows frames later than they come: when the next one is due, and showing it.
+	[[nodiscard]] std::optional<std::chrono::steady_clock::time_point> NextDue();
+	void                         PresentDue();
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 

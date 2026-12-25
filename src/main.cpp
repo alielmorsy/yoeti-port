@@ -63,7 +63,14 @@ static void PrintUsage() {
 	         "                                       in games whose FSR3 shaders are known.\n");
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
-	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
+	::printf("  --frame-generation                   Show generated frames between real ones, in\n"
+	         "                                       games whose FSR3 shaders are known. Needs\n"
+	         "                                       AMD's FidelityFX DLLs and delays the image\n"
+	         "                                       by half a frame. Default: off.\n");
+	::printf("  --frame-generation-max <1-100>       At most this many generated frames per 100\n"
+	         "                                       real ones. Default: 20.\n");
+	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows). Default for\n"
+	         "                                       frame generation: fsr next to the program.\n");
 	::printf("  --skip-texture-levels <0-4>          Finest levels of large compressed textures\n"
 	         "                                       to leave out, to save video memory.\n"
 	         "                                       0 loads all. Default: 1.\n");
@@ -212,6 +219,7 @@ static constexpr Flag FLAGS[] = {
     {"--vr", &ConfigOptions::vr_enabled},
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--fsr3-to-dlss", &ConfigOptions::fsr3_to_dlss},
+    {"--frame-generation", &ConfigOptions::frame_generation},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
     {"--network-connected", &ConfigOptions::network_connected},
@@ -422,6 +430,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.config.skip_texture_levels = static_cast<uint32_t>(value[0] - '0');
+		} else if (arg == "--frame-generation-max") {
+			if (!ParseUint32(value, options.config.frame_generation_max) ||
+			    options.config.frame_generation_max < 1 ||
+			    options.config.frame_generation_max > 100) {
+				::printf("invalid frame generation limit: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--fsr-folder") {
 			options.config.fsr_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--gpu") {

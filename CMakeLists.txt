@@ -888,6 +888,15 @@ if (WIN32)
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
 	target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
 	target_include_directories(fsr_tests PRIVATE ${inc_headers})
+
+	add_executable(frame_generation_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/FrameGenerationTests.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
+	target_link_libraries(frame_generation_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
+	target_include_directories(frame_generation_tests PRIVATE ${inc_headers})
 endif()
 
 add_executable(psml_tests EXCLUDE_FROM_ALL

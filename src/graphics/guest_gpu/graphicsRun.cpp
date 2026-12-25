@@ -984,9 +984,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			execution.m_buffer_stack.pop_back();
 			continue;
 		}
-		if (++packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
+		if (packets_since_yield_check < YieldCheckInterval) {
+			++packets_since_yield_check;
+		}
+		if (packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
 		    execution.m_awaiting_since == std::chrono::steady_clock::time_point {} &&
-		    !IsAsyncComputeQueue() && g_gpu_state != nullptr) {
+		    !IsAsyncComputeQueue() && g_gpu_state != nullptr && !noted &&
+		    CurrentBuffer().OpenPass() == 0) {
 			packets_since_yield_check = 0;
 			bool compute_ready        = false;
 			{
@@ -1000,11 +1004,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				}
 			}
 			if (compute_ready) {
-				// Flush any pending draw run before handing the shared scheduler/caches to compute.
-				if (draw_runs != nullptr && !draw_runs->Empty()) {
-					RecordNotedDraws();
-					ProcessBetweenPackets();
-				}
 				g_yielded_to_compute = true;
 				return;
 			}

@@ -5,11 +5,14 @@
 
 struct ffxCreateContextDescUpscale;
 struct ffxDispatchDescUpscale;
+struct FfxApiResource;
 
 namespace Libs::Graphics::Fsr {
 
 struct Context;
 
+// An image in GENERAL; a null one is none.
+[[nodiscard]] FfxApiResource Describe(const Dlss::Resource* resource);
 [[nodiscard]] bool Reads(const Pssr::Request& request, const Dlss::Inputs& inputs);
 [[nodiscard]] std::optional<Dlss::Creation> Choose(const Pssr::Request& request,
                                                    const Dlss::Inputs&  inputs);

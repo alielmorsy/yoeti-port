@@ -78,6 +78,8 @@ struct ConfigOptions {
 	uint32_t               dlss_preset                 = 0; // 0 is the model default
 	std::filesystem::path  fsr_folder;
 	bool                   fsr3_to_dlss                = false;
+	bool                   frame_generation            = false;
+	uint32_t               frame_generation_max        = 20; // Percent of the real frames.
 	uint32_t               skip_texture_levels         = 1; // Of large compressed textures.
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
@@ -157,6 +159,8 @@ const std::filesystem::path& GetDlssFolder();
 uint32_t GetDlssPreset();
 const std::filesystem::path& GetFsrFolder();
 bool     Fsr3ToDlssEnabled();
+bool     FrameGenerationEnabled();
+uint32_t GetFrameGenerationMax();
 uint32_t GetSkippedTextureLevels();
 bool     DlssEnabled(); // for PSSR or FSR3; false before Initialize
 bool     AmdCpuEnabled();

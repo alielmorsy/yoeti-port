@@ -8,9 +8,12 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/framePacing.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -23,8 +26,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -40,6 +46,11 @@ struct Presenter::Frame {
 	bool          presented    = false; // Since its last use, so what draws it was submitted.
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
+	// Frame generation.
+	bool     paced         = false;   // Has motion vectors.
+	Frame*   generated     = nullptr; // The picture between the frame before and this one.
+	bool     storage       = false;   // Is such a picture, written by a shader.
+	uint64_t recorded_tick = 0;       // Of the render scheduler, when it was last written.
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -104,6 +115,7 @@ public:
 		m_free.pop_back();
 		frame->busy      = true;
 		frame->presented = false;
+		frame->paced     = false;
 		m_mutex.Unlock();
 
 		m_scheduler.Wait(frame->present_tick);
@@ -167,6 +179,9 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
 	               vk::ImageUsageFlagBits::eSampled;
+	if (storage) {
+		create.usage |= vk::ImageUsageFlagBits::eStorage;
+	}
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
@@ -295,10 +310,20 @@ private:
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
-	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
+	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler),
+	      generated_frames(owner, present_scheduler) {
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
+	~Impl() {
+		if (GetFrameGenerator() != nullptr) {
+			// Only the render scheduler uses a generated picture that is never presented.
+			CommandRecorder::SyncQueue();
+			Common::LockGuard queue_lock(window.graphic_ctx.queue_mutex);
+			RequireVulkanSuccess(window.graphic_ctx.queue.waitIdle(), "wait for generated frames");
+		}
+	}
+	KYTY_CLASS_NO_COPY(Impl);
 
 	void RecoverSwapchain(Swapchain::Status status) {
 		LOGF("Recovering Vulkan swapchain%s\n",
@@ -341,14 +366,29 @@ struct Presenter::Impl {
 		return image;
 	}
 	void Present();
+	// Records the picture between the last frame and this one, if it is one of those to show.
+	void Generate(FrameGenerator& generator, Frame& frame);
+	void Release(Frame* frame);
+	void Show(const Layer& layer);
+	void ShowDue(std::chrono::steady_clock::time_point now);
+	// What waits is late now that another frame has come.
+	void ShowWaiting();
+
+	struct Waiting {
+		Layer                                 layer;
+		std::chrono::steady_clock::time_point due;
+	};
 
 	RenderContext&        renderer;
 	WindowContext&        window;
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
+	FramePool             generated_frames;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
+	FrameSchedule         schedule;
+	std::deque<Waiting>   waiting; // At most a generated frame and then a real one.
 	std::atomic<uint64_t> presented_overlay_revision {0};
 };
 
@@ -1004,6 +1044,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
 		               vk::AccessFlagBits2::eTransferRead);
 		Vr::OpenXrQueueEyeSource(buffer, frame->image);
+	} else if (auto* generator = GetFrameGenerator(); generator != nullptr) {
+		m_impl->Generate(*generator, *frame);
 	}
 	return *frame;
 }
@@ -1065,15 +1107,140 @@ void Presenter::Present(Frame& frame) {
 
 void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
+	if (GetFrameGenerator() != nullptr) {
+		m_impl->ShowWaiting();
+		if (layers.size() == 1 && layers[0].bus == 0) {
+			auto&      real      = *layers[0].frame;
+			auto*      generated = std::exchange(real.generated, nullptr);
+			const auto now       = std::chrono::steady_clock::now();
+			const auto times     = m_impl->schedule.Arrive(now, real.paced, generated != nullptr);
+			if (times.generated) {
+				m_impl->waiting.push_back(
+				    {{generated, 0, layers[0].premultiplied_alpha}, *times.generated});
+			} else if (generated != nullptr) {
+				m_impl->Release(generated);
+			}
+			m_impl->waiting.push_back({layers[0], times.real});
+			m_impl->ShowDue(now);
+			return;
+		}
+	}
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
 		auto& previous = m_impl->layers[layer.bus];
 		if (previous.frame != nullptr) {
-			m_impl->frames.Release(previous.frame);
+			m_impl->Release(previous.frame);
 		}
 		previous = layer;
 	}
 	m_impl->Present();
+}
+
+std::optional<std::chrono::steady_clock::time_point> Presenter::NextDue() {
+	if (GetFrameGenerator() == nullptr) {
+		return std::nullopt;
+	}
+	Common::LockGuard lock(m_impl->present_mutex);
+	return m_impl->waiting.empty() ? std::nullopt : std::optional(m_impl->waiting.front().due);
+}
+
+void Presenter::PresentDue() {
+	Common::LockGuard lock(m_impl->present_mutex);
+	m_impl->ShowDue(std::chrono::steady_clock::now());
+}
+
+void Presenter::Impl::Release(Frame* frame) {
+	if (auto* generated = std::exchange(frame->generated, nullptr); generated != nullptr) {
+		generated_frames.Release(generated);
+	}
+	(frame->storage ? generated_frames : frames).Release(frame);
+}
+
+void Presenter::Impl::Show(const Layer& layer) {
+	auto& previous = layers[0];
+	if (previous.frame != nullptr) {
+		Release(previous.frame);
+	}
+	previous = layer;
+	Present();
+	if (layer.frame->storage) {
+		window.loop.generated_frames.fetch_add(1, std::memory_order_relaxed);
+		PerformanceOverlayRecordGenerated();
+	}
+}
+
+void Presenter::Impl::ShowDue(std::chrono::steady_clock::time_point now) {
+	while (!waiting.empty() && waiting.front().due <= now) {
+		const auto layer = waiting.front().layer;
+		waiting.pop_front();
+		if (layer.frame->storage && waiting.front().due <= now) {
+			Release(layer.frame); // The real frame after it is due too.
+			continue;
+		}
+		Show(layer);
+	}
+}
+
+void Presenter::Impl::ShowWaiting() {
+	while (!waiting.empty()) {
+		const auto layer = waiting.front().layer;
+		waiting.pop_front();
+		if (layer.frame->storage) {
+			Release(layer.frame);
+		} else {
+			Show(layer);
+		}
+	}
+}
+
+void Presenter::Impl::Generate(FrameGenerator& generator, Frame& frame) {
+	const vk::Extent2D extent {frame.image.extent.width, frame.image.extent.height};
+	const auto         format = frame.image.format;
+	// Linear sources have no transfer function that AMD's library knows for their format.
+	if ((frame.source_flags & 8u) != 0 ||
+	    !(window.graphic_ctx.GetFormatProperties(format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eStorageImage)) {
+		return;
+	}
+	const auto [step, paced] = generator.Flip({.width  = extent.width,
+	                                           .height = extent.height,
+	                                           .format = static_cast<VkFormat>(format),
+	                                           .pq     = (frame.source_flags & 4u) != 0});
+	frame.paced              = paced;
+	if (step == FrameGenerationLimit::Step::None) {
+		return;
+	}
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto* target    = generated_frames.Acquire(extent, format);
+	if (target->image.image != nullptr &&
+	    (target->image.extent.width != extent.width ||
+	     target->image.extent.height != extent.height || target->image.format != format)) {
+		scheduler.Wait(target->recorded_tick); // Configure destroys the image.
+	}
+	target->storage      = true;
+	target->source_flags = frame.source_flags;
+	target->blank        = false;
+	target->Configure(window.graphic_ctx, extent, format);
+	const auto command = scheduler.Current().Handle();
+	for (auto* image: {&frame, target}) {
+		image->Transit(command, vk::ImageLayout::eGeneral,
+		               vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	}
+	const auto describe = [](const Frame& source, bool write) {
+		return Dlss::Resource {.image      = static_cast<VkImage>(source.image.image),
+		                       .format     = static_cast<VkFormat>(source.image.format),
+		                       .width      = source.image.extent.width,
+		                       .height     = source.image.extent.height,
+		                       .read_write = write};
+	};
+	const bool generated =
+	    generator.Generate(scheduler, describe(frame, false), describe(*target, true));
+	target->recorded_tick = scheduler.CurrentTick();
+	if (generated) {
+		frame.generated = target;
+	} else {
+		generated_frames.Release(target);
+	}
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1081,9 +1248,13 @@ void Presenter::ClearLayer(int bus) {
 		return;
 	}
 	Common::LockGuard lock(m_impl->present_mutex);
+	if (bus == 0) {
+		// Presented, so that its image outlives the commands that draw it.
+		m_impl->ShowWaiting();
+	}
 	auto& layer = m_impl->layers[bus];
 	if (layer.frame != nullptr) {
-		m_impl->frames.Release(layer.frame);
+		m_impl->Release(layer.frame);
 		layer = {};
 	}
 }
@@ -1156,7 +1327,7 @@ void Presenter::Impl::Present() {
 }
 
 void Presenter::Discard(Frame& frame) {
-	m_impl->frames.Release(&frame);
+	m_impl->Release(&frame);
 }
 
 WindowContext::WindowContext() = default;

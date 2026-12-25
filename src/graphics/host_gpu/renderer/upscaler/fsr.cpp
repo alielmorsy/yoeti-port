@@ -48,6 +48,8 @@ bool Bind(Function& function, const char* name) {
 	return function != nullptr;
 }
 
+} // namespace
+
 // Images stay in GENERAL, FidelityFX's unordered access state.
 FfxApiResource Describe(const Dlss::Resource* resource) {
 	if (resource == nullptr) {
@@ -70,8 +72,6 @@ FfxApiResource Describe(const Dlss::Resource* resource) {
 	return ffxApiGetResourceVK(resource->image, description,
 	                           FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 }
-
-} // namespace
 
 // FidelityFX views images from their origin, in the formats it knows, sampled as floats.
 bool Reads(const Pssr::Request& request, const Inputs& inputs) {
