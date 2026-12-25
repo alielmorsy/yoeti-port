@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
+#include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -406,10 +407,12 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
 	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
 	Feature* feature = nullptr;
 	// NGX builds the DLSS shaders here; surface it on the live shader-compile HUD as an upscaler phase.
+	const auto compile = Common::GuestPause::BeginCompile(0, false, "DLSS ");
 	BeginLiveShaderCompile(0, true);
 	const auto create_start = std::chrono::steady_clock::now();
 	const auto result       = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
 	                                        SUPER_SAMPLING, g_parameters, &feature);
+	Common::GuestPause::EndCompile(compile);
 	EndLiveShaderCompile(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                         std::chrono::steady_clock::now() - create_start)
 	                         .count()),

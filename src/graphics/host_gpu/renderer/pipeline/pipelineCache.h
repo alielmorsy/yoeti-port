@@ -254,6 +254,12 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Of a live build, for PipelineCache::Await and to decide whether its draws may be left out.
+		bool                    awaited               = false;
+		bool                    left_out              = false;
+		uint64_t                left_out_since        = 0; // The frame of the first such draw.
+		uint64_t                compile               = 0; // GuestPause::BeginCompile
+		uint64_t                words                 = 0; // Of all stages; 0 if unknown.
 
 		// Null while it is built.
 		[[nodiscard]] vk::Pipeline Ready() const noexcept {
@@ -356,6 +362,9 @@ public:
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	// GPU thread, for a graphics pipeline that is not ready and whose draw is recorded all the same: its
+	// build goes before those of draws that are left out, and it can pause the game.
+	void Await(Pipeline& pipeline);
 	// A compute module has one pipeline, so it is not needed after that pipeline exists.
 	void ReleaseComputeModule(const ShaderModule& module);
 

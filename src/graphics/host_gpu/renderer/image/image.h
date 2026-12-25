@@ -6,6 +6,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/leaveOut.h"
 
 #include <algorithm>
 #include <atomic>
@@ -108,6 +109,9 @@ public:
 		m_cpu_dirty          = next.metadata.compression == VideoOutCompression::Uncompressed;
 		m_maybe_cpu_dirty    = false;
 		m_gpu_modified       = false;
+		drawn                = {};
+		cleared              = {};
+		depth_only           = {};
 		m_buffer_modified    = false;
 		m_filled             = false;
 	}
@@ -206,6 +210,10 @@ public:
 	bool block_alias = false;
 	// The only guest bytes a buffer-modified image must reload; empty for all.
 	GuestRange stale;
+	// As a render target: drawn to, and its depth cleared for a pass. Kept while draws may be left out.
+	LeaveOut::History drawn;
+	LeaveOut::History cleared;
+	LeaveOut::History depth_only; // Its depth written by a pass without color.
 
 private:
 	friend struct ImageTestAccess;

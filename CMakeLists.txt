@@ -580,7 +580,8 @@ add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp"
 target_link_libraries(common_tests common kyty_test_gtest)
 
 add_executable(guest_pause_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GuestPauseTests.cpp")
-target_link_libraries(guest_pause_tests common kyty_test_gtest)
+target_link_libraries(guest_pause_tests common Vulkan::Headers kyty_test_gtest)
+target_include_directories(guest_pause_tests PRIVATE ${inc_headers})
 
 add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"

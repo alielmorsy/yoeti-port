@@ -92,6 +92,7 @@ struct ConfigOptions {
 	bool                   shader_cache_enabled        = false;
 	bool                   shader_list_enabled         = false;
 	bool                   pause_on_compile_enabled    = false;
+	bool                   auto_pause_on_compile       = false;
 	LogDirection           shader_log_direction        = LogDirection::Silent;
 	std::filesystem::path  shader_log_folder           = "_Shaders";
 	bool                   command_buffer_dump_enabled = false;
@@ -175,6 +176,7 @@ bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
 bool                   ShaderListEnabled();
 bool                   PauseOnCompileEnabled();
+bool                   AutoPauseOnCompileEnabled(); // Before PauseOnCompileEnabled.
 LogDirection           GetShaderLogDirection();
 std::filesystem::path  GetShaderLogFolder();
 

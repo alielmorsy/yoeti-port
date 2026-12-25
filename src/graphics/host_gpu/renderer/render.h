@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/leaveOut.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -319,6 +320,9 @@ public:
 	[[nodiscard]] bool NeedsCpuThreadCounts(uint64_t shader) const {
 		return m_cpu_thread_counts.contains(shader);
 	}
+	// At the end of a guest frame.
+	void EndFrame() { m_frame++; }
+	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
@@ -388,6 +392,11 @@ private:
 	// give m_pass.rendering again; accesses the images as it does if so.
 	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer);
 	void                      ResetBindings();
+	// Whether to leave out the draw that is recorded but for its draw command, as its pipeline is not
+	// ready. If not, the pipeline is built before those of draws that are.
+	[[nodiscard]] bool        LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& draw,
+	                                    const DrawRenderState& state, const DrawEmitInfo& emit,
+	                                    PipelineCache::Pipeline& pipeline, bool writes_buffers);
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -452,6 +461,8 @@ private:
 	DrawTargets                           m_targets;
 	TargetRegisters                       m_target_registers;
 	TargetPass                            m_pass;
+	uint64_t                              m_frame      = 0;
+	LeaveOut::Stats                       m_leave_out_stats;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.

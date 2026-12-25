@@ -7,7 +7,9 @@
 
 // Sets a host file's write time to `unix_ns` nanoseconds since the Unix epoch.
 inline void SetUnixWriteTime(const std::filesystem::path& path, int64_t unix_ns) {
-	const std::chrono::sys_time<std::chrono::nanoseconds> time {std::chrono::nanoseconds(unix_ns)};
+	// In the unit of file times first: nanoseconds since 1601, the epoch on Windows, overflow.
+	const auto time = std::chrono::floor<std::filesystem::file_time_type::duration>(
+	    std::chrono::sys_time<std::chrono::nanoseconds> {std::chrono::nanoseconds(unix_ns)});
 #ifdef _MSVC_STL_VERSION // no file_clock::from_sys
 	const auto file_time = std::chrono::clock_cast<std::chrono::file_clock>(time);
 #else

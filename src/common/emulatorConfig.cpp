@@ -207,6 +207,10 @@ bool PauseOnCompileEnabled() {
 	return g_config->pause_on_compile_enabled;
 }
 
+bool AutoPauseOnCompileEnabled() {
+	return g_config->auto_pause_on_compile;
+}
+
 LogDirection GetShaderLogDirection() {
 	return g_config->shader_log_direction;
 }

@@ -23,6 +23,12 @@ inline size_t ParallelThreads() {
 	return default_threads;
 }
 
+// Threads that build pipelines while the game runs. The GPU thread and the recording thread go on
+// meanwhile, and the driver takes much memory for a large pipeline.
+inline size_t PipelineBuildThreads() {
+	return std::clamp<size_t>(ParallelThreads(), 3, 10) - 2;
+}
+
 // Calls job(i) for every i below count on up to ParallelThreads() threads, the caller included.
 template <typename Job>
 void ParallelFor(size_t count, const Job& job) {

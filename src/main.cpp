@@ -89,6 +89,9 @@ static void PrintUsage() {
 	::printf("  --shader-list                        List the shaders met, and on later boots rebuild\n"
 	         "                                       those missing from the cache before the game starts.\n");
 	::printf("  --pause-on-compile                   Hold the game while shaders compile, so no scene is missed.\n");
+	::printf("  --auto-pause-on-compile              Hold the game only for large shaders. Small ones\n"
+	         "                                       compile while it runs, and objects can show up\n"
+	         "                                       a few frames late. Wins over --pause-on-compile.\n");
 	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
 	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
@@ -230,6 +233,7 @@ static constexpr Flag FLAGS[] = {
     {"--shader-cache", &ConfigOptions::shader_cache_enabled},
     {"--shader-list", &ConfigOptions::shader_list_enabled},
     {"--pause-on-compile", &ConfigOptions::pause_on_compile_enabled},
+    {"--auto-pause-on-compile", &ConfigOptions::auto_pause_on_compile},
     {"--tessellation", &ConfigOptions::tessellation_enabled},
     {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},

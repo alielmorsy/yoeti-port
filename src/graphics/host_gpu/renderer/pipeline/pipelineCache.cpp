@@ -391,7 +391,8 @@ bool BindsEitherDimension(const ShaderRecompiler::IR::ResourceSpecialization& sp
 
 class ShaderCompilePool {
 public:
-	explicit ShaderCompilePool(uint32_t thread_count) {
+	explicit ShaderCompilePool(uint32_t thread_count)
+	    : m_max_optional(std::max(thread_count, 2u) - 1u) {
 		m_workers.reserve(thread_count);
 		for (uint32_t i = 0; i < thread_count; ++i) {
 			m_workers.emplace_back([this](std::stop_token stop) {
@@ -416,6 +417,7 @@ public:
 						{
 							std::scoped_lock lock(m_mutex);
 							m_limit.Finish(job.words);
+							m_optional -= job.optional != nullptr ? 1u : 0u;
 						}
 						m_cv.notify_all();
 					}
@@ -433,8 +435,11 @@ public:
 	}
 
 	// words: the SPIR-V words of a driver compile, for CompileLimit; 0 for any other job.
+	// optional: names a job that nobody waits for until Await is called with it. It goes behind the
+	// others.
 	template <typename Fn>
-	auto Submit(Fn&& fn, uint64_t words = 0) -> std::future<std::invoke_result_t<Fn>> {
+	auto Submit(Fn&& fn, uint64_t words = 0, const void* optional = nullptr)
+	    -> std::future<std::invoke_result_t<Fn>> {
 		using ReturnT = std::invoke_result_t<Fn>;
 		auto promise  = std::make_shared<std::promise<ReturnT>>();
 		auto future   = promise->get_future();
@@ -444,12 +449,20 @@ public:
 			job.run   = [promise = std::move(promise), fn = std::forward<Fn>(fn)]() mutable {
 				promise->set_value(fn());
 			};
-			job.words = words;
-			job.since = std::chrono::steady_clock::now();
+			job.words    = words;
+			job.optional = optional;
+			job.since    = std::chrono::steady_clock::now();
 		}
 		GetShaderProgress().queued.fetch_add(1, std::memory_order_relaxed);
 		m_cv.notify_one();
 		return future;
+	}
+
+	void Await(const void* optional) {
+		std::scoped_lock lock(m_mutex);
+		if (const auto job = std::ranges::find(m_jobs, optional, &Job::optional); job != m_jobs.end()) {
+			job->optional = nullptr;
+		}
 	}
 
 	[[nodiscard]] uint32_t ThreadCount() const noexcept {
@@ -459,18 +472,28 @@ public:
 private:
 	struct Job {
 		Common::UniqueFunction<void>          run;
-		uint64_t                              words = 0;
+		uint64_t                              words    = 0;
+		const void*                           optional = nullptr;
 		std::chrono::steady_clock::time_point since;
 	};
 
-	// Takes the oldest job that may start now. With m_mutex held.
+	// Takes the oldest job that may start now, of those that are waited for if there is one. With
+	// m_mutex held.
 	bool TakeJob(Job& job) {
-		const auto next = std::ranges::find_if(
-		    m_jobs, [this](const Job& waiting) { return m_limit.TryStart(waiting.words); });
+		const auto oldest = [this](bool optional) {
+			return std::ranges::find_if(m_jobs, [this, optional](const Job& waiting) {
+				return (waiting.optional != nullptr) == optional && m_limit.TryStart(waiting.words);
+			});
+		};
+		auto next = oldest(false);
+		if (next == m_jobs.end() && m_optional < m_max_optional) {
+			next = oldest(true);
+		}
 		if (next == m_jobs.end()) {
 			return false;
 		}
 		job = std::move(*next);
+		m_optional += job.optional != nullptr ? 1u : 0u;
 		m_jobs.erase(next);
 		constexpr uint64_t                  LargeWords = 300'000;
 		const std::chrono::duration<double> waited     = std::chrono::steady_clock::now() - job.since;
@@ -493,6 +516,9 @@ private:
 	std::mutex                  m_mutex;
 	std::condition_variable_any m_cv;
 	std::deque<Job>             m_jobs;
+	// Running jobs that nobody waited for, and how many may: a thread stays free for the others.
+	uint32_t                    m_optional = 0;
+	const uint32_t              m_max_optional;
 	Common::CompileLimit        m_limit {LimitsCompiles()};
 	std::vector<std::jthread>   m_workers;
 };
@@ -741,6 +767,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	};
 
 	CompiledModule compiled;
+	const auto     compile = Common::GuestPause::BeginCompile();
 	BeginLiveShaderCompile(key.hash);
 	if (m_compile_pool != nullptr) {
 		// SAFE mode: compile runs on the worker pool while the GPU thread waits for this module
@@ -759,6 +786,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    fmt::format("{} {:016x} variant {} translated", ShaderRecompiler::StageName(key.stage), key.hash,
 	                program.modules.size() + 1u),
 	    compiled.compile_ms);
+	Common::GuestPause::EndCompile(compile);
 	EndLiveShaderCompile(compiled.compile_ms, true);
 
 	auto& module = [&]() -> ShaderModule& {
@@ -2176,11 +2204,8 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
                                   const std::array<const ShaderModule*, 4>& stages) {
 	CreatePipelineLayouts(m_graphics, pipeline, stages);
 	if (m_build_pool == nullptr) {
-		// The GPU thread and the recording thread go on meanwhile, and the driver takes much memory
-		// for a large pipeline.
-		constexpr size_t MaxThreads = 8;
-		m_build_pool = std::make_unique<ShaderCompilePool>(static_cast<uint32_t>(
-		    std::clamp<size_t>(Common::ParallelThreads(), 3, MaxThreads + 2) - 2));
+		m_build_pool = std::make_unique<ShaderCompilePool>(
+		    static_cast<uint32_t>(Common::PipelineBuildThreads()));
 	}
 	// Modules move when their program gets another one.
 	std::array<std::optional<ShaderModule>, 4> copies;
@@ -2189,13 +2214,22 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
 	}
 	const bool track_live = !IsShaderWarmUpActive();
 	uint64_t   words      = 0; // Nothing limits the warm-up.
+	std::string stages_built;
 	if (track_live) {
-		BeginLiveShaderCompile();
 		for (const auto& stage: copies) {
-			words += stage ? stage->spirv_words : 0;
+			if (stage) {
+				words += stage->spirv_words;
+				stages_built += fmt::format("{} {:016x} ", ShaderRecompiler::StageName(stage->info.stage),
+				                            stage->info.shader_hash);
+			}
 		}
+		pipeline.words   = words;
+		pipeline.compile = Common::GuestPause::BeginCompile(words, key != nullptr, stages_built);
+		BeginLiveShaderCompile();
 	}
-	(void)m_build_pool->Submit([this, &pipeline, key, track_live, copies = std::move(copies)] {
+	const bool optional = words != 0 && key != nullptr && Common::GuestPause::LeavesOutDraws();
+	(void)m_build_pool->Submit([this, &pipeline, key, track_live, words, compile = pipeline.compile,
+	                            stages_built = std::move(stages_built), copies = std::move(copies)] {
 		const auto start = std::chrono::steady_clock::now();
 		{
 			Common::DebugCounters::ScopedTimer timer(
@@ -2221,18 +2255,23 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
 		    std::chrono::steady_clock::now() - start);
 		m_unsaved_compile_ms.fetch_add(static_cast<uint64_t>(ms.count()), std::memory_order_relaxed);
 		if (track_live) {
-			std::string stages_built;
-			for (const auto& stage: copies) {
-				if (stage) {
-					stages_built += fmt::format("{} {:016x} ", ShaderRecompiler::StageName(stage->info.stage),
-					                            stage->info.shader_hash);
-				}
-			}
-			Common::GuestPause::NoteCompile(stages_built + "driver", static_cast<uint32_t>(ms.count()));
+			const auto size = Common::GuestPause::Automatic() ? fmt::format("{} words ", words)
+			                                                  : std::string {};
+			Common::GuestPause::NoteCompile(stages_built + size + "driver",
+			                                static_cast<uint32_t>(ms.count()));
+			Common::GuestPause::EndCompile(compile);
 			EndLiveShaderCompile(static_cast<uint32_t>(ms.count()), true);
 		}
 		return ms;
-	}, words);
+	}, words, optional ? &pipeline : nullptr);
+}
+
+void PipelineCache::Await(Pipeline& pipeline) {
+	if (!pipeline.awaited) {
+		pipeline.awaited = true;
+		m_build_pool->Await(&pipeline);
+		Common::GuestPause::AwaitCompile(pipeline.compile);
+	}
 }
 
 void PipelineCache::StoreBuilt() {

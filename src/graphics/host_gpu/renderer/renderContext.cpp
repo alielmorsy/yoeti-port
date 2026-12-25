@@ -404,6 +404,7 @@ void RenderContext::PrepareBda() {
 
 void RenderContext::RunGarbageCollector() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
+	m_render_executor.EndFrame();
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
@@ -432,6 +433,9 @@ void RenderContext::RunGarbageCollector() {
 		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, diag_frames);
 		CommandRecorder::Print(stderr, diag_sec, diag_frames);
 		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);
+		if (Common::GuestPause::Automatic()) {
+			LeaveOut::Print(stderr, m_render_executor.GetLeaveOutStats());
+		}
 		ShaderRecompiler::IR::PrintFullSelectors(stderr, diag_frames);
 		if (DrawStats::Enabled()) [[unlikely]] {
 			DrawStats::Print(stderr, diag_sec, diag_frames);

@@ -962,6 +962,11 @@ struct PipelineCacheTestAccess {
 
   static auto &LastPixel(PipelineCache &cache) { return cache.m_last_pixel; }
 
+  // The pipeline of the last draw.
+  static PipelineCache::Pipeline &LastPipeline(PipelineCache &cache) {
+    return cache.m_last_pipeline->second;
+  }
+
   static std::array<size_t, 2> Pipelines(const PipelineCache &cache) {
     return {cache.m_graphics_pipelines.size(), cache.m_compute_pipelines.size()};
   }
@@ -57064,6 +57069,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 }
 
 #include "OptStateTests.inc"
+#include "LeaveOutGpuTests.inc"
 #include "DrawRunsTests.inc"
 
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
@@ -64290,6 +64296,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
     VulkanHarness vulkan;
     CheckDrawState(vulkan);
+    CheckLeftOutDraws(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
@@ -65758,6 +65765,7 @@ int main(int argc, char **argv) {
   CheckGraphicsPushDataModules(vulkan);
   CheckSharedGraphicsModules(vulkan);
   CheckDrawState(vulkan);
+  CheckLeftOutDraws(vulkan);
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);

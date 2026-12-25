@@ -749,14 +749,12 @@ ShaderWarmUpSnapshot GetShaderWarmUpSnapshot() noexcept {
 }
 
 void BeginLiveShaderCompile(uint64_t shader_id, bool upscaler) noexcept {
-	Common::GuestPause::BeginCompile();
 	g_shader_compile_hud.current_shader_id.store(shader_id, std::memory_order_relaxed);
 	g_shader_compile_hud.upscaler.store(upscaler, std::memory_order_relaxed);
 	g_shader_compile_hud.active_compiles.fetch_add(1, std::memory_order_relaxed);
 }
 
 void EndLiveShaderCompile(uint32_t duration_ms, bool count_as_compiled) noexcept {
-	Common::GuestPause::EndCompile();
 	const auto prev =
 	    g_shader_compile_hud.active_compiles.fetch_sub(1, std::memory_order_relaxed);
 	if (prev == 0) {

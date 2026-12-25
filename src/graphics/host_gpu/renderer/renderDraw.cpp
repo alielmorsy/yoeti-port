@@ -546,6 +546,21 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.stencil_clear =
 		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
 	}
+	if (Common::GuestPause::LeavesOutDraws()) [[unlikely]] {
+		for (uint32_t i = 0; i < color_count; i++) {
+			cache.GetImage(colors[i].image_id).drawn.Note(m_frame);
+		}
+		if (depth.image_id) {
+			auto& image = cache.GetImage(depth.image_id);
+			image.drawn.Note(m_frame);
+			if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
+				image.cleared.Note(m_frame);
+			}
+			if (color_count == 0 && depth.depth_write_enable) {
+				image.depth_only.Note(m_frame);
+			}
+		}
+	}
 	if (color_count == 0 && !depth.image_id) {
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
 		state.width        = limits.maxFramebufferWidth;
@@ -1363,6 +1378,84 @@ static void RecordDrawStatsCold(const CommandBuffer& buffer, RenderContext& cont
 	}
 }
 
+bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                               const DrawRenderState& state, const DrawEmitInfo& emit,
+                               PipelineCache::Pipeline& pipeline, bool writes_buffers) {
+	const auto writes_image = [](const ShaderStageRuntime& stage) {
+		return std::ranges::any_of(stage.module->info.info.images, &ShaderRecompiler::IR::ImageResource::written) ||
+		       stage.module->info.info.uses_gds;
+	};
+	const auto& hw       = buffer.GetRegisters();
+	const auto& depth    = m_targets.depth;
+	const auto& dynamic  = m_context.GetCommandScheduler().GetDynamicState();
+	const auto& viewport = dynamic.viewports[0];
+	const auto& scissor  = dynamic.scissors[0].extent;
+	const auto  colors   = std::span {m_targets.colors, m_targets.color_count};
+	auto&       cache    = m_context.GetTextureCache();
+	LeaveOut::Draw info {
+	    .words         = pipeline.words,
+	    .counted       = m_context.GetOcclusionQueries().Open(),
+	    .writes_memory = writes_buffers ||
+	                     std::ranges::any_of(state.VertexStages(), writes_image,
+	                                         &ShaderVertexInputInfo::stage) ||
+	                     (state.ps_active && writes_image(state.ps_input_info.stage)),
+	    .has_color       = state.ps_active && !colors.empty(),
+	    .depth_test      = depth.image_id && depth.depth_test_enable,
+	    .depth_write     = depth.depth_write_enable,
+	    .clears_depth    = depth.depth_clear_enable || depth.stencil_clear_enable,
+	    .compare         = depth.depth_compare_op,
+	    .blends          = std::ranges::all_of(colors, [&](const RenderColorInfo& color) {
+		    return hw.GetBlendControl(color.target_slot).enable &&
+		           !hw.GetRenderTarget(color.target_slot).info.blend_bypass;
+	    }),
+	    // The index count of an indirect draw is the size of its index buffer.
+	    .vertices        = emit.indirect.address != 0 || emit.instance_count_address != 0
+	                           ? 0
+	                           : draw.index_count,
+	    .reads_target    = !m_pass.plain,
+	    .target          = {m_pass.rendering.width, m_pass.rendering.height},
+	    .drawable        = {std::min(scissor.width, static_cast<uint32_t>(std::abs(viewport.width))),
+	                        std::min(scissor.height, static_cast<uint32_t>(std::abs(viewport.height)))},
+	};
+	if (Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
+		info.vertices = 0;
+	}
+	if (depth.image_id) {
+		const auto& image = cache.GetImage(depth.image_id);
+		info.redrawn      = image.cleared.In(m_frame) && image.cleared.Usual(m_frame);
+		info.after_depth_pass = image.depth_only.In(m_frame);
+	}
+	for (const auto& color: colors) {
+		const auto& image = cache.GetImage(color.image_id);
+		info.redrawn &= image.drawn.Usual(m_frame);
+		info.read_back |= !image.info.IsTiled();
+		info.layers = std::max(info.layers, image.info.TransferLayers());
+	}
+	auto wait = LeaveOut::WhyWait(info, Common::GuestPause::LeftOutDrawWords());
+	if (wait == LeaveOut::Wait::None && pipeline.left_out &&
+	    m_frame - pipeline.left_out_since >= LeaveOut::MaxFrames) {
+		wait = LeaveOut::Wait::TooLong;
+	}
+	if (wait != LeaveOut::Wait::None) {
+		if (!pipeline.awaited) {
+			m_leave_out_stats.pipelines[static_cast<size_t>(wait)]++;
+		}
+		m_context.GetPipelineCache().Await(pipeline);
+		return false;
+	}
+	// Once its pipeline is waited for, waiting costs nothing more.
+	if (pipeline.awaited) {
+		return false;
+	}
+	if (!pipeline.left_out) {
+		pipeline.left_out       = true;
+		pipeline.left_out_since = m_frame;
+		m_leave_out_stats.pipelines[0]++;
+	}
+	m_leave_out_stats.draws_left_out++;
+	return true;
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1578,6 +1671,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	m_pass.number = m_pass.plain ? buffer.OpenPass() : 0;
 	m_pass.epoch  = m_context.GetResolveCache().Epoch();
+	if (pipeline.Ready() == nullptr && Common::GuestPause::LeavesOutDraws()) [[unlikely]] {
+		// The pass, its clears, barriers and all state are recorded, and the next draw binds its own
+		// pipeline.
+		if (LeavesOut(buffer, draw, state, emit, pipeline, static_cast<bool>(shader_write_stages))) {
+			return;
+		}
+	}
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eGraphics);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
