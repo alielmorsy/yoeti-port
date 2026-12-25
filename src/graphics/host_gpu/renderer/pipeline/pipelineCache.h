@@ -297,6 +297,7 @@ public:
 			TableReadAhead::Origin                       read;
 			const ShaderModule*                          module = nullptr; // Null without the rest.
 			const ShaderRecompiler::IR::ResourcePlan*    plan   = nullptr;
+			DescriptorReader                             reader = DescriptorReader::Helper;
 		};
 		Stage    vertex, pixel;
 		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
@@ -328,6 +329,10 @@ public:
 	[[nodiscard]] std::shared_mutex& Readers() const { return m_readers; }
 	// GPU thread, while the finder is not in use.
 	void AddCounts(Finder& finder);
+	// GPU thread, for reports: what the tables of a stage hold now. False if that takes a wait for the
+	// GPU or an image heap.
+	[[nodiscard]] static bool ReadAgain(const ShaderStageRuntime&               stage,
+	                                    ShaderRecompiler::IR::ResourceSnapshot& resources);
 	// Null skips the dispatch.
 	// With missing, a program known to need GPU-written words may return null and list them there,
 	// having changed nothing. The caller tries again once the host can read them.

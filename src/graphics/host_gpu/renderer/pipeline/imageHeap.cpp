@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <fmt/format.h>
 #include <iterator>
 #include <xxhash.h>
@@ -156,6 +157,10 @@ void ImageHeap::DumpDiagStats(FILE* out) {
 	}
 	std::fprintf(out, "  IMAGE_HEAP: tables=%zu views=%zu elements=%zu (live=%zu stale=%zu buried=%zu retired=%zu)\n",
 	             m_memories.size(), views, m_elements.size(), live, stale, buried, m_retired.size());
+	std::fprintf(out, "    tables copied anew %llu, moved from an older one %llu, wrong slots %llu\n",
+	             static_cast<unsigned long long>(std::exchange(m_made, 0)),
+	             static_cast<unsigned long long>(std::exchange(m_moved, 0)),
+	             static_cast<unsigned long long>(m_wrong));
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
@@ -171,14 +176,12 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_draw)) {
 		if (!m_context.IsMapped(request.base, size)) return false;
 		if (memory == m_memories.end()) {
-			// The guest republishes tables at new bases; a copy that idled a frame moves there,
-			// unless it buried words, which a new table resolves.
-			memory = std::ranges::find_if(m_memories, [&](const auto& candidate) {
-				return candidate->size == size && candidate->idle != 0u &&
-				       candidate->draw <= m_suspend_draw && candidate->dead.empty();
-			});
+			// The guest republishes tables at new bases.
+			memory = std::ranges::find(m_memories, FindMovable(size), &std::unique_ptr<Memory>::get);
+			m_moved += memory != m_memories.end() ? 1u : 0u;
 		}
 		if (memory == m_memories.end()) {
+			m_made++;
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
 		}
@@ -201,6 +204,20 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		return candidate->step == request.step && candidate->first == first &&
 		       candidate->limit == limit && candidate->root == root;
 	});
+	if (view != views.end()) {
+		// Nothing after the first acquire in a draw, since the table refreshes once per draw.
+		for (const auto& [begin, end]: (*view)->changed) UpdateProbes(**view, begin, end);
+		(*view)->changed.clear();
+		if (std::exchange((*view)->moved, false)) [[unlikely]] {
+			if (!RenewKinds(**view)) {
+				DropView(**view);
+				views.erase(view);
+				view = views.end();
+			} else if (g_heap_moves == 2) {
+				CheckMoved(**view);
+			}
+		}
+	}
 	if (view == views.end()) {
 		const auto count   = std::min(limit, Probes(bytes, first, request.step));
 		auto       created = std::make_unique<View>(View {.memory  = **memory,
@@ -217,10 +234,6 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		created->dirty_begin = 0;
 		created->dirty_end   = created->slots.size();
 		view = views.insert(views.end(), std::move(created));
-	} else {
-		// Empty after the first acquire in a draw, since the table refreshes once per draw.
-		UpdateProbes(**view, (*view)->changed_begin, (*view)->changed_end);
-		(*view)->changed_begin = (*view)->changed_end = 0;
 	}
 	if (std::ranges::find(m_active, view->get()) == m_active.end()) m_active.push_back(view->get());
 	const auto& selected = **view;
@@ -290,13 +303,95 @@ bool ImageHeap::Refresh(Memory& memory) {
 		while (first < last && words[first] == m_scratch[first]) ++first;
 		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
 		if (first == last) continue;
-		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 		const auto offset = address - memory.base;
-		for (auto& view: memory.views) {
-			Widen(view->changed_begin, view->changed_end, offset + first * 4u, offset + last * 4u);
+		if (g_heap_moves == 0) {
+			NoteChanged(memory, offset + first * 4u, offset + last * 4u);
 		}
+		// What moved within a large table is mostly a few descriptors.
+		constexpr size_t Block = 32; // Words.
+		for (size_t begin = first; g_heap_moves != 0 && begin < last; begin += Block) {
+			const auto end = std::min(begin + Block, last);
+			if (std::memcmp(&words[begin], &m_scratch[begin], (end - begin) * 4u) != 0) {
+				NoteChanged(memory, offset + begin * 4u, offset + end * 4u);
+			}
+		}
+		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 	}
 	return true;
+}
+
+void ImageHeap::NoteChanged(Memory& memory, size_t begin, size_t end) {
+	constexpr size_t MaxRuns = 1024; // Of a view that nobody acquires.
+	for (auto& view: memory.views) {
+		auto& changed = view->changed;
+		if (!changed.empty() && (changed.back().second == begin || changed.size() == MaxRuns)) {
+			changed.back() = {std::min(changed.back().first, begin), std::max(changed.back().second, end)};
+		} else {
+			changed.emplace_back(begin, end);
+		}
+	}
+}
+
+ImageHeap::Memory* ImageHeap::FindMovable(uint64_t size) const {
+	Memory* best = nullptr;
+	for (const auto& memory: m_memories) {
+		// One that idled a frame, unless it buried words, which a new table resolves.
+		if (memory->idle == 0u || memory->draw > m_suspend_draw || !memory->dead.empty()) continue;
+		if (memory->size == size) return memory.get();
+		// Tables grow a little on most frames. The latest one is the most like the new one.
+		const auto larger = std::max(memory->size, size);
+		if (g_heap_moves != 0 && size >= MinTableBytes && larger - std::min(memory->size, size) <= larger / 8u &&
+		    (best == nullptr || memory->draw > best->draw)) {
+			best = memory.get();
+		}
+	}
+	return best;
+}
+
+bool ImageHeap::RenewKinds(View& view) const {
+	// Shaders are built for the kinds in the order a new view finds them, and for the first
+	// descriptor of each.
+	size_t found = 0;
+	for (uint64_t probe = 0; probe < view.count; ++probe) {
+		const auto entry = view.slots[(view.first + probe * view.step) / 4u];
+		const auto arm   = entry >> IR::ImageHeapKindShift;
+		if ((entry & ElementMask) == 0u || arm < found) [[likely]] continue;
+		if (arm != found) return false;
+		view.kinds[found++] = m_elements[entry & ElementMask].key.value;
+	}
+	return found == view.kinds.size();
+}
+
+void ImageHeap::CheckMoved(const View& view) {
+	uint64_t wrong = 0;
+	for (uint64_t probe = 0; probe < view.count; ++probe) {
+		const auto offset = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
+		const auto entry  = view.slots[offset];
+		const auto index  = entry & ElementMask;
+		Key        key;
+		auto       kind = ReadProbe(view, probe, key);
+		if (const auto dead = view.memory.dead.find(offset); dead != view.memory.dead.end()) kind = 0u;
+		wrong += (index != 0u) != (kind != 0u) ||
+		                 (index != 0u && (m_elements[index].key != key ||
+		                                  view.kind_keys[entry >> IR::ImageHeapKindShift] != kind))
+		             ? 1u
+		             : 0u;
+	}
+	if (wrong != 0u && std::exchange(m_wrong, m_wrong + wrong) == 0u) {
+		Log::WriteToConsoleAndLog(fmt::format("KYTY_HEAP_MOVES: {} slots of the table at 0x{:x} are wrong\n",
+		                                      wrong, view.memory.base));
+	}
+}
+
+void ImageHeap::DropView(View& view) {
+	auto& scheduler = m_context.GetCommandScheduler();
+	std::erase(m_active, &view);
+	for (uint64_t probe = 0; probe < view.count; ++probe) {
+		Assign(view, probe, 0u);
+	}
+	if (scheduler.Active()) {
+		scheduler.DeferOperation([buffer = std::move(view.buffer)] {});
+	}
 }
 
 void ImageHeap::MarkDirty(Memory& memory, size_t begin, size_t end) {
@@ -344,29 +439,44 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	}
 }
 
-void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
-	const auto& words   = view.memory.words;
-	const auto  offset  = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
-	Key         key {.value = {.dword_count = 8u}, .dimension = view.root.dimension, .r128 = view.root.r128};
-	std::copy_n(words.begin() + offset,
-	            std::min<size_t>(key.r128 ? 4u : 8u, words.size() - offset),
-	            key.value.dwords.begin());
-	// A buried word stays null in every view until its descriptor changes.
-	auto& dead = view.memory.dead;
-	if (const auto found = dead.find(offset); found != dead.end()) {
-		if (found->second == Hash(key.value)) {
-			Assign(view, probe, 0u);
-			return;
-		}
-		dead.erase(found);
-	}
+IR::DescriptorValue ImageHeap::ReadDescriptor(const View& view, uint32_t offset) {
+	const auto&         words = view.memory.words;
+	IR::DescriptorValue value {.dword_count = 8u};
+	std::copy_n(words.begin() + offset, std::min<size_t>(view.root.r128 ? 4u : 8u, words.size() - offset),
+	            value.dwords.begin());
+	return value;
+}
+
+uint32_t ImageHeap::ReadProbe(const View& view, uint64_t probe, Key& key) {
+	key = {.value     = ReadDescriptor(view, static_cast<uint32_t>((view.first + probe * view.step) / 4u)),
+	       .dimension = view.root.dimension,
+	       .r128      = view.root.r128};
 	const auto kind = IR::ImageHeapKind(view.root, key.value);
+	if (kind != 0u) {
+		const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
+		key.depth_view    = SampledDepthCompareFormat(format, view.root.depth_compare).has_value();
+	}
+	return kind;
+}
+
+void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
+	Key key;
+	// A buried word stays null in every view until its descriptor changes.
+	if (auto& dead = view.memory.dead; !dead.empty()) [[unlikely]] {
+		const auto offset = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
+		if (const auto found = dead.find(offset); found != dead.end()) {
+			if (found->second == Hash(ReadDescriptor(view, offset))) {
+				Assign(view, probe, 0u);
+				return;
+			}
+			dead.erase(found);
+		}
+	}
+	const auto kind = ReadProbe(view, probe, key);
 	if (kind == 0u) {
 		Assign(view, probe, 0u);
 		return;
 	}
-	const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
-	key.depth_view = SampledDepthCompareFormat(format, view.root.depth_compare).has_value();
 	Assign(view, probe, Intern(view, kind, key));
 }
 
@@ -552,6 +662,9 @@ uint32_t ImageHeap::Allocate() {
 }
 
 void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
+	if (g_heap_moves != 0 && memory.base != base) {
+		for (auto& view: memory.views) view->moved = true;
+	}
 	{
 		std::scoped_lock lock {m_mutex};
 		Unwatch(memory);
@@ -639,6 +752,9 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
 		auto binding = resolve(m_elements[index]);
+		if (const auto& refusal = executor.RefusedBy()) [[unlikely]] {
+			ReportBadTexture(m_elements[index], refusal->check, refusal->unsupported);
+		}
 		if (binding.image_id) {
 			auto& image   = textures.GetImage(binding.image_id);
 			auto& element = m_elements[index];
@@ -658,6 +774,25 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	}
 	m_pending.clear();
 	WriteDescriptors();
+}
+
+void ImageHeap::ReportBadTexture(const Element& element, const Common::CheckFailed& check,
+                                 bool unsupported) const {
+	const auto shader = PerfDiag::g_image_shader;
+	if (element.first.view == nullptr || !IR::FirstBadDescriptor(shader, UINT32_MAX, check.file, check.line)) {
+		return;
+	}
+	const auto& view   = *element.first.view;
+	const auto  offset = view.first + element.first.probe * view.step;
+	const auto  bytes  = element.key.r128 ? 16u : 32u;
+	auto        now    = element.key.value;
+	now.dwords.fill(0u);
+	const bool read = LibKernel::Memory::TryReadBacking(
+	    view.memory.base + offset, now.dwords.data(), std::min<uint64_t>(bytes, view.memory.size - offset));
+	Graphics::ReportBadTexture(
+	    shader, fmt::format("table=0x{:x} size=0x{:x} offset=0x{:x}", view.memory.base, view.memory.size, offset),
+	    "the GPU thread for the image heap", element.key.value, check, unsupported,
+	    read ? &now : nullptr);
 }
 
 void ImageHeap::WriteDescriptors() {
@@ -773,17 +908,8 @@ void ImageHeap::RunGarbageCollector() {
 }
 
 void ImageHeap::Drop(Memory& memory) {
-	auto& scheduler = m_context.GetCommandScheduler();
 	Unwatch(memory);
-	for (auto& view: memory.views) {
-		std::erase(m_active, view.get());
-		for (uint64_t probe = 0; probe < view->count; ++probe) {
-			Assign(*view, probe, 0u);
-		}
-		if (scheduler.Active()) {
-			scheduler.DeferOperation([buffer = std::move(view->buffer)] {});
-		}
-	}
+	for (auto& view: memory.views) DropView(*view);
 }
 
 } // namespace Libs::Graphics

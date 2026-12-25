@@ -43,6 +43,7 @@
 #include <mutex>
 #include <span>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -202,13 +203,41 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 // this size, to store a few of its words at constant offsets. Noted as written, the pointers beside
 // them, which only the CPU writes, had the GPU thread wait for the card some 27 times per frame.
 // From the guest's code: every store of the shader through such a descriptor is listed here.
-// KYTY_WRITTEN_PARTS=0 at start notes the whole header again.
-static bool WrittenPartsEnabled() {
-	static const bool enabled = [] {
+// KYTY_WRITTEN_PARTS=0 at start notes the whole header again. 2 does so as well, but compares the bytes
+// that should be left alone whenever they are read back (BufferCache::ExpectUnwritten).
+static int WrittenPartsMode() {
+	static const int mode = [] {
 		const char* value = std::getenv("KYTY_WRITTEN_PARTS");
-		return value == nullptr || value[0] != '0';
+		return value == nullptr ? 1 : std::atoi(value);
 	}();
+	return mode;
+}
+
+static bool WrittenPartsEnabled() {
+	return WrittenPartsMode() != 0;
+}
+
+// The rule below follows from the shader alone, so it is off until a game run with KYTY_WRITTEN_PARTS=2
+// has shown no wrong part; 1 turns it on as well.
+static bool StoredEndEnabled() {
+	static const bool enabled = WrittenPartsEnabled() && std::getenv("KYTY_WRITTEN_PARTS") != nullptr;
 	return enabled;
+}
+
+// This shader appends vertices of 52 bytes. It binds each attribute as an array of its own that begins
+// at the attribute, so the arrays reach past the vertices by the attribute's offset, into an image
+// table that follows. Its stores have no offset within a record, and a record past the last one is
+// dropped, so of the last record it only reaches as much as it stores.
+uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
+                   const ShaderBufferResource& descriptor, uint64_t size) {
+	constexpr uint32_t Vertex = 52;
+	if (shader != 0xd930a34f06ae16cfull || descriptor.Stride() != Vertex || size < Vertex ||
+	    size > UINT32_MAX || size != descriptor.GetSize() || resource.atomic) [[likely]] {
+		return 0;
+	}
+	const auto bytes = resource.formatted ? Prospero::NumBytesPerElement(descriptor.Format())
+	                                      : resource.max_byte_extent;
+	return bytes == 0 || bytes > Vertex ? 0u : static_cast<uint32_t>(size) - Vertex + bytes;
 }
 
 static std::span<const BufferCache::Part> WrittenParts(uint64_t shader, uint64_t size) {
@@ -615,35 +644,23 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 	return false;
 }
 
-TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
-                                              const ShaderRecompiler::IR::DescriptorValue& value,
-                                              bool stencil_clear) {
-	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
-		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
-	}
-	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
-	const bool storage = resource.written;
-	if (storage) {
-		ValidateStorageImageResource(resource);
-	}
+namespace {
 
-	auto& texture_cache = m_context.GetTextureCache();
-	if (descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
-		return {.layout = vk::ImageLayout::eGeneral};
-	}
-	// Image heap resolves do not follow the draws that sample them and storage access is not
-	// sampling: neither reports samples.
-	if (m_lod_stats && descriptor.MipStatsCntEn() && !resource.heap && !storage) {
-		auto&         counter = m_mip_stats[descriptor.MipStatsCntId()];
-		const uint8_t base    = descriptor.BaseLevel();
-		counter.finest_level  = std::min(counter.finest_level, base);
-		if (descriptor.MinLod() > base << 8u) {
-			counter.clamped = true;
-		} else {
-			counter.unclamped = true;
-		}
-	}
+struct TextureDescription {
+	TextureCache::ImageDesc desc;
+	Prospero::BufferFormat  format      = Prospero::BufferFormat::kInvalid;
+	vk::Format              view_format = vk::Format::eUndefined; // Of a storage image.
+};
 
+} // namespace
+
+// What a descriptor that is not null describes; false if nothing samples it. Changes nothing else, so
+// its checks may fail for a descriptor that describes no texture, see ResolveTexture.
+static bool DescribeTexture(const RenderContext&                       context,
+                            const ShaderRecompiler::IR::ImageResource& resource,
+                            const ShaderTextureResource& descriptor, bool stencil_clear,
+                            TextureDescription& texture) {
+	const bool storage         = resource.written;
 	const auto address         = descriptor.Base40();
 	const auto width           = static_cast<uint32_t>(descriptor.Width5()) + 1u;
 	const auto height          = static_cast<uint32_t>(descriptor.Height5()) + 1u;
@@ -707,18 +724,6 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (descriptor.Type() == Prospero::ImageType::kCube) {
 		image_layers = std::max(image_layers, 6u);
 	}
-	// A bindless entry can be read while the guest rewrites it. Fields that fit no texture bind null
-	// until the entry changes, as in Jetsku/KytyPS5 (GPL-2.0).
-	if (!storage && !volume &&
-	    (descriptor.BaseArray5() >= image_layers || descriptor.MinLod() > last_level * 256u)) {
-		static std::atomic<uint32_t> log_count {0};
-		if (log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
-			LOGF("texture descriptor fits no texture, bound as null: addr=0x%016" PRIx64
-			     " base_array=%u layers=%u min_lod=%u last_level=%u\n",
-			     address, descriptor.BaseArray5(), image_layers, descriptor.MinLod(), last_level);
-		}
-		return {.layout = vk::ImageLayout::eGeneral};
-	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
 	auto depth_compare_format = SampledDepthCompareFormat(format, resource.depth_compare);
 	// A depth-comparison sampler bound to a non-depth guest format (the game samples its
@@ -736,7 +741,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const auto view_format =
 	    storage ? StorageViewFormat(resource, format, pixel_format) : pixel_format;
 	const auto              block_bytes = Prospero::BlockCompressedBytesPerBlock(format);
-	TextureCache::ImageDesc desc {};
+	auto&                   desc        = texture.desc;
+	texture.format                      = format;
+	texture.view_format                 = view_format;
 	desc.info.data         = {address, 0};
 	desc.info.pixel_format = pixel_format;
 	desc.info.guest_format = format;
@@ -773,8 +780,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
 	// their layout.
-	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
-		return {.layout = vk::ImageLayout::eGeneral};
+	if (resource.heap && !context.IsMapped(address, desc.info.data.size)) {
+		return false;
 	}
 	const auto alignment = desc.info.DataAlignment();
 	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
@@ -798,33 +805,161 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	// Fetches and gathers take texels as they are; table textures are only sampled by known games.
 	desc.info.all_levels = !resource.heap && !resource.sample_access_only;
 	desc.stencil_clear = stencil_clear;
+	return true;
+}
+
+TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                              const ShaderRecompiler::IR::DescriptorValue& value,
+                                              bool stencil_clear) {
+	m_refused.reset();
+	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
+		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
+	}
+	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	const bool storage = resource.written;
+	if (storage) {
+		ValidateStorageImageResource(resource);
+	}
+
+	auto& texture_cache = m_context.GetTextureCache();
+	if (descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
+	// Image heap resolves do not follow the draws that sample them and storage access is not
+	// sampling: neither reports samples.
+	if (m_lod_stats && descriptor.MipStatsCntEn() && !resource.heap && !storage) {
+		auto&         counter = m_mip_stats[descriptor.MipStatsCntId()];
+		const uint8_t base    = descriptor.BaseLevel();
+		counter.finest_level  = std::min(counter.finest_level, base);
+		if (descriptor.MinLod() > base << 8u) {
+			counter.clamped = true;
+		} else {
+			counter.unclamped = true;
+		}
+	}
+
+	// Shaders load whole descriptors, also those they do not use, and the guest rewrites tables while
+	// they are read. What describes no texture binds null; the caller may report m_refused.
+	const auto refuse = [&](const Common::CheckFailed& check, bool unsupported) {
+		PerfDiag::GetStats().textures_refused.fetch_add(1, std::memory_order_relaxed);
+		m_refused = {check, unsupported};
+	};
+	const auto hash = [&] {
+		return XXH3_64bits_withSeed(value.dwords.data(), sizeof(value.dwords),
+		                            resource.first_use_pc ^ (uint64_t {resource.source} << 32u));
+	};
+	if (!m_known_refusals.empty()) [[unlikely]] {
+		if (const auto known = m_known_refusals.find(hash());
+		    known != m_known_refusals.end() && known->second.value == value &&
+		    known->second.resource == resource) {
+			refuse(known->second.check, false);
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
+	}
+	TextureDescription texture;
+	bool               used   = false;
+	const auto         failed = Common::FailedCheck([&] {
+		used = DescribeTexture(m_context, resource, descriptor, stencil_clear, texture);
+		if (used) {
+			texture_cache.ValidateImageDesc(texture.desc);
+		}
+	});
+	if (failed) [[unlikely]] {
+		constexpr size_t MaxKnown = 4096;
+		if (m_known_refusals.size() >= MaxKnown) m_known_refusals.clear();
+		m_known_refusals.insert_or_assign(hash(), KnownRefusal {resource, value, *failed});
+		refuse(*failed, false);
+	}
+	if (!used) {
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
+	auto& desc = texture.desc;
 
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {
+		if (!texture_cache.CanCreate(desc.info, false)) [[unlikely]] {
+			refuse({__FILE__, __LINE__}, true);
+		}
 		// Another extent at the address holds it; the heap retries once an image is created.
 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
 	}
-	auto*      image               = &texture_cache.GetImage(id);
-	const bool stencil_association = static_cast<bool>(image->depth_id);
-	if (stencil_association) {
-		id    = image->depth_id;
-		image = &texture_cache.GetImage(id);
-	} else if (image->info.IsDepth()) {
-		if (storage) {
-			EXIT("depth target cannot be bound as a storage image\n");
+	const auto* image = &texture_cache.GetImage(id);
+	if (image->depth_id) {
+		return {image->depth_id, nullptr, std::move(desc)};
+	}
+	const auto mismatch = Common::FailedCheck([&] {
+		const auto pixel_format = desc.info.pixel_format;
+		if (image->info.IsDepth()) {
+			if (storage) {
+				EXIT("depth target cannot be bound as a storage image\n");
+			}
+			ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
+			                            desc.info.data.size);
+		} else if (storage) {
+			ValidateStorageColorView(image->info.pixel_format, texture.view_format,
+			                         descriptor.DstSelXYZW());
+		} else {
+			// Set after FindImage, whose metadata clears need the attachment-capable format.
+			desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), texture.format,
+			                                          pixel_format, resource.skip_degamma);
+			(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
+			                             descriptor.DstSelXYZW());
 		}
-		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
-		                            desc.info.data.size);
-	} else if (storage) {
-		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
-	} else {
-		// Set after FindImage, whose metadata clears need the attachment-capable format.
-		desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), format, pixel_format,
-		                                          resource.skip_degamma);
-		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
-		                             descriptor.DstSelXYZW());
+	});
+	if (mismatch) [[unlikely]] {
+		refuse(*mismatch, true);
+		// Once another image is there it may be right. The stamp is that of the image found.
+		desc.stamp = {};
+		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
 	}
 	return {id, nullptr, std::move(desc)};
+}
+
+void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view reader,
+                      const ShaderRecompiler::IR::DescriptorValue& used, const Common::CheckFailed& check,
+                      bool unsupported, const ShaderRecompiler::IR::DescriptorValue* now) {
+	const std::string_view file {check.file};
+	std::string            state = "not known without a wait";
+	if (now != nullptr) {
+		state = now->dwords == used.dwords
+		            ? "the same words"
+		            : fmt::format("other words: {:08x}",
+		                          fmt::join(now->dwords, ","));
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "GPU: shader 0x{:016x} has a {}, bound as null: {} descriptor={:08x}, failed {}:{}, read by {}, "
+	    "guest memory now holds {}\n",
+	    shader, unsupported ? "texture that is not supported" : "descriptor of no texture", place,
+	    fmt::join(used.dwords, ","), file.substr(file.find_last_of("/\\") + 1u),
+	    check.line, reader, state));
+}
+
+static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
+                             const RenderExecutor::Refusal& refusal) {
+	const auto& program = stage.module->info;
+	const auto& check   = refusal.check;
+	if (!ShaderRecompiler::IR::FirstBadDescriptor(program.shader_hash, image, check.file, check.line)) {
+		return;
+	}
+	const auto& resource = program.info.images[image];
+	const auto& used     = stage.resources->images[image];
+	const auto  reader   = stage.reader == DescriptorReader::Helper       ? "the helper"
+	                       : stage.reader == DescriptorReader::DrawThread ? "a draw thread"
+	                                                                      : "the GPU thread";
+	ShaderRecompiler::IR::ResourceSnapshot again;
+	const ShaderRecompiler::IR::DescriptorValue* now = nullptr;
+	if (PipelineCache::ReadAgain(stage, again)) {
+		// The images may be in another order, as the module serves other tables too.
+		const auto same = std::ranges::find(again.images, used);
+		now = same != again.images.end()    ? &*same
+		      : image < again.images.size() ? &again.images[image]
+		                                    : nullptr;
+	}
+	ReportBadTexture(program.shader_hash,
+	                 fmt::format("stage={} image={} source={} first_use_pc=0x{:x} written={}",
+	                             static_cast<uint32_t>(program.stage), image, resource.source,
+	                             resource.first_use_pc, resource.written),
+	                 reader, used, check, refusal.unsupported, now);
 }
 
 static vk::Sampler NativeSampler(RenderContext&                       context,
@@ -996,6 +1131,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					} else {
 						resolved++;
 						auto binding = ResolveTexture(resource, snapshot.images[i]);
+						if (m_refused) [[unlikely]] {
+							ReportBadTexture(runtime, i, *m_refused);
+						}
 						binding.mip_views.swap(image.mip_views);
 						binding.mip_views.clear();
 						image = std::move(binding);
@@ -1171,6 +1309,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout   = program.bindings;
 
 	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Shader, program.shader_hash);
+	RangeSet               unwritten, written; // Only for the check mode of the written parts.
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
 	          prepared.shader_data.end(), 0);
@@ -1204,7 +1343,19 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			    [[unlikely]] {
 				nodes         = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
 				written_parts = {&nodes, 1};
+			} else if (const auto end = StoredEndEnabled() ? StoredEnd(program.shader_hash, resource,
+			                                                              descriptor, source.size)
+			                                                  : 0u;
+			           end != 0u) [[unlikely]] {
+				nodes         = {0u, end};
+				written_parts = {&nodes, 1};
 			}
+		}
+		if (WrittenPartsMode() == 2 && resource.written) [[unlikely]] {
+			const auto& [address, size, id] = prepared.buffer_sources[index];
+			if (size != 0) (written_parts.empty() ? written : unwritten).Add(address, size);
+			for (const auto& part: written_parts) written.Add(address + part.offset, part.size);
+			written_parts = {};
 		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset, written_parts);
@@ -1212,6 +1363,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+	}
+	if (!unwritten.Empty()) [[unlikely]] {
+		// Buffers of one shader overlap, so what one leaves alone another may write.
+		written.ForEach([&](uint64_t begin, uint64_t end) { unwritten.Subtract(begin, end - begin); });
+		unwritten.ForEach([&](uint64_t begin, uint64_t end) {
+			m_context.GetBufferCache().ExpectUnwritten(begin, end - begin);
+		});
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 ||
 	    layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrtUniform)] != 0) {
@@ -1250,6 +1408,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
+			if (!images[i].image_id) [[unlikely]] {
+				continue; // What is there now does not fit the descriptor.
+			}
 		}
 		auto& binding = images[i];
 		binding.mip_views.clear();
@@ -1406,7 +1567,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	const auto queue_image_barriers = [&](Image& image, vk::ImageLayout layout,
 	                                      vk::AccessFlags2                     access,
 	                                      std::optional<ImageSubresourceRange> range) {
-		const auto barriers = image.GetBarriers(layout, access, image_dst_stage, range);
+		const auto barriers = image.GetBarriers(
+		    layout, access, image_dst_stage, range,
+		    pipeline_bind_point == vk::PipelineBindPoint::eCompute);
 		if (barriers.empty()) {
 			return;
 		}

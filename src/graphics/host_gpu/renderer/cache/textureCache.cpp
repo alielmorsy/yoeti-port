@@ -1174,7 +1174,8 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
+		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info,
+		                                   source.Usage() == MemoryUsage::Upload);
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
@@ -1189,7 +1190,8 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	}
 	const auto layers          = info.resources.layers;
 	const auto full_slice_size = info.LinearLayout().slice_stride;
-	auto       linear          = m_tiler.Detile(source.Handle(), source_offset, info);
+	auto       linear          = m_tiler.Detile(source.Handle(), source_offset, info,
+	                                            source.Usage() == MemoryUsage::Upload);
 	auto       copies          = info.BufferCopies(linear.offset);
 	if (image.depth_id) {
 		for (auto& copy: copies) {
@@ -1252,7 +1254,8 @@ bool TextureCache::UploadStaleLayers(Image& image) {
 	if (source == nullptr) {
 		EXIT("TextureCache: failed to obtain image upload source\n");
 	}
-	const auto linear = m_tiler.Detile(source->Handle(), source_offset, part);
+	const auto linear = m_tiler.Detile(source->Handle(), source_offset, part,
+	                                   source->Usage() == MemoryUsage::Upload);
 	auto       copies = part.BufferCopies(linear.offset);
 	for (auto& copy: copies) {
 		copy.imageSubresource.baseArrayLayer += first;
@@ -1651,6 +1654,17 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	return association;
 }
 
+bool TextureCache::CanCreate(const ImageInfo& info, bool other) {
+	if (info.data.size > UINT32_MAX) [[unlikely]] {
+		return false;
+	}
+	// The other image may stand in for it, whatever the device or the memory says to a new one.
+	return other || (ImageOps::Supported(m_graphics, info) &&
+	                 (LibKernel::Memory::CanReadSparseBacking(info.data.address, info.data.size) ||
+	                  m_buffer_cache.IsRegionRegistered(info.data.address, info.data.size) ||
+	                  m_buffer_cache.IsRegionGpuModified(info.data.address, info.data.size)));
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	ValidateImageDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
@@ -1695,6 +1709,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		    desc.type != BindingType::Texture ||
 		    std::ranges::any_of(candidates, [&](ImageId id) { return m_slot_images[id].IsGpuModified(); });
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
+		// Before the search below replaces images that overlap it.
+		if (!result && (desc.type == BindingType::Texture || desc.type == BindingType::Storage)) {
+			const bool other = std::ranges::any_of(candidates, [&](ImageId id) {
+				const auto& image = m_slot_images[id];
+				return image.info.samples == desc.info.samples &&
+				       image.info.data.address <= desc.info.data.address &&
+				       desc.info.data.End() <= image.info.data.End() &&
+				       (image.info.IsDepth() || image.depth_id ||
+				        ImageViewOps::FormatsCompatible(image.info.pixel_format, desc.info.pixel_format));
+			});
+			if (!CanCreate(desc.info, other)) [[unlikely]] {
+				return {};
+			}
+		}
 		m_diag_lookup = &desc;
 
 		int32_t view_mip   = -1;

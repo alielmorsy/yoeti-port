@@ -3,6 +3,11 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <string_view>
+
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Canonical module-affecting resource state. Runtime addresses and descriptor payloads remain in
@@ -55,10 +60,25 @@ struct ResourceSpecialization {
 	bool operator==(const ResourceSpecialization&) const = default;
 };
 
+// Tables whose entries are all offered instead of reading which of them the GPU selected, see
+// KYTY_FULL_SELECTOR. Counts since the last print, except wrong.
+struct FullSelectorStats {
+	std::atomic<uint64_t> offered {0}, refused {0}, entries {0}, nulls {0}, compared {0}, wrong {0};
+};
+inline FullSelectorStats g_full_selector;
+// Not constant for the tests, which name shaders of their own.
+inline std::array<uint64_t, 2> g_full_selector_shaders {0xb3d44f44c92a0005ull, 0x12c40decbd5c454cull};
+void                     PrintFullSelectors(std::FILE* out, uint64_t frames);
+
 // Equal for equal specializations, and for no others that ever meet.
 uint64_t HashSpecialization(const ResourceSpecialization& specialization);
 
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor);
+
+// For reports of descriptors that cannot be bound: true once per shader, place and reason, and only for
+// the first few of a reason, so that what is known does not hide something new. The reason is a file and
+// line, or a text, and has to stay. Any thread.
+bool FirstBadDescriptor(uint64_t shader_hash, uint64_t place, std::string_view reason, int line = 0);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.

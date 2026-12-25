@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "libs/errno.h"
 
 #include <algorithm>
@@ -431,6 +432,7 @@ void RenderContext::RunGarbageCollector() {
 		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, diag_frames);
 		CommandRecorder::Print(stderr, diag_sec, diag_frames);
 		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);
+		ShaderRecompiler::IR::PrintFullSelectors(stderr, diag_frames);
 		if (DrawStats::Enabled()) [[unlikely]] {
 			DrawStats::Print(stderr, diag_sec, diag_frames);
 		}

@@ -127,7 +127,7 @@ void ValidateOptionalRange(GuestRange range, const char* name) {
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
-                                   std::optional<ImageSubresourceRange> range) {
+                                   std::optional<ImageSubresourceRange> range, bool by_dispatch) {
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
 	// A stencil plane associated with a combined depth/stencil image keeps its texels in that
@@ -166,7 +166,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 				                              vk::AccessFlagBits2::eShaderWrite |
 				                              vk::AccessFlagBits2::eMemoryWrite;
 				const bool     repeated_write =
-				    static_cast<bool>(subresource_state.access_mask & write_access);
+				    static_cast<bool>(subresource_state.access_mask & write_access) &&
+				    !(by_dispatch && subresource_state.by_dispatch);
 				if (subresource_state.layout != destination_layout ||
 				    subresource_state.access_mask != destination_access || repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
@@ -185,7 +186,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 					barrier.subresourceRange.baseArrayLayer = layer;
 					barrier.subresourceRange.layerCount     = 1;
 					barriers.push_back(barrier);
-					subresource_state = {destination_stage, destination_access, destination_layout};
+					subresource_state = {destination_stage, destination_access, destination_layout, by_dispatch};
 				}
 			}
 		}
@@ -197,7 +198,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		constexpr auto write_access   = vk::AccessFlagBits2::eTransferWrite |
 		                                vk::AccessFlagBits2::eShaderWrite |
 		                                vk::AccessFlagBits2::eMemoryWrite;
-		const bool     repeated_write = static_cast<bool>(state.access_mask & write_access);
+		const bool     repeated_write = static_cast<bool>(state.access_mask & write_access) &&
+		                            !(by_dispatch && state.by_dispatch);
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
 			return {};
@@ -228,7 +230,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    })) {
 		HeapChanged();
 	}
-	state = {destination_stage, destination_access, destination_layout};
+	state = {destination_stage, destination_access, destination_layout, by_dispatch};
 	return barriers;
 }
 
@@ -735,6 +737,24 @@ void Validate(const ImageInfo& info) {
 	}
 }
 
+static bool GetProperties(GraphicContext& graphics, const ImageInfo& info, vk::ImageUsageFlags usage,
+                          vk::ImageCreateFlags flags, vk::ImageFormatProperties& properties) {
+	return graphics.GetImageFormatProperties(info.pixel_format, HostImageType(info.type),
+	                                         vk::ImageTiling::eOptimal, usage, flags,
+	                                         &properties) == vk::Result::eSuccess &&
+	       static_cast<bool>(properties.sampleCounts & vulkan_sample_count(info.samples));
+}
+
+bool Supported(GraphicContext& graphics, const ImageInfo& info) {
+	const auto                usage = ImageUsageFlags(graphics, info);
+	vk::ImageFormatProperties limits {};
+	return GetProperties(graphics, info, usage, ImageCreateFlags(graphics, info, usage), limits) &&
+	       info.extent.width <= limits.maxExtent.width &&
+	       info.extent.height <= limits.maxExtent.height &&
+	       info.extent.depth <= limits.maxExtent.depth &&
+	       (info.IsVolume() || info.resources.layers <= limits.maxArrayLayers);
+}
+
 Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 	switch (bytes_per_element) {
 		case 1: return Prospero::BufferFormat::k8UNorm;
@@ -773,10 +793,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.samples       = vulkan_sample_count(info.samples);
 
 	vk::ImageFormatProperties properties {};
-	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
-	                                      create.usage, create.flags,
-	                                      &properties) != vk::Result::eSuccess ||
-	    !static_cast<bool>(properties.sampleCounts & create.samples)) {
+	if (!ImageOps::GetProperties(graphics, info, create.usage, create.flags, properties)) {
 		EXIT("image format does not support required usage: format=%d type=%d usage=0x%x "
 		     "flags=0x%x samples=%u\n",
 		     static_cast<int>(create.format), static_cast<int>(create.imageType),

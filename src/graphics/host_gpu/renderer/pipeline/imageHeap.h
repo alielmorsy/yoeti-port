@@ -109,8 +109,8 @@ private:
 		std::unique_ptr<Buffer>      buffer;
 		size_t                       dirty_begin   = 0; // Slots to upload.
 		size_t                       dirty_end     = 0;
-		size_t                       changed_begin = 0; // Table bytes changed since it was probed.
-		size_t                       changed_end   = 0;
+		std::vector<std::pair<size_t, size_t>> changed; // Table bytes changed since it was probed.
+		bool                         moved = false; // To another table since it was acquired.
 	};
 
 	struct Memory {
@@ -125,6 +125,16 @@ private:
 	};
 
 	[[nodiscard]] bool Refresh(Memory& memory);
+	void               ReportBadTexture(const Element& element, const Common::CheckFailed& check,
+	                                    bool unsupported) const;
+	// Notes that the views have to probe these bytes again.
+	static void        NoteChanged(Memory& memory, size_t begin, size_t end);
+	// The copy of another table that a new one of this size can take over, or null.
+	[[nodiscard]] Memory* FindMovable(uint64_t size) const;
+	// Gives a view that moved the kinds a new one would have. False if only a new one can.
+	[[nodiscard]] bool RenewKinds(View& view) const;
+	void               CheckMoved(const View& view);
+	void               DropView(View& view);
 	void               MarkDirty(Memory& memory, size_t begin, size_t end);
 	template <bool track>
 	void     Watch(const Memory& memory, size_t begin, size_t end);
@@ -132,6 +142,9 @@ private:
 	void     Drop(Memory& memory);
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
+	// What the probe reads, and its kind; 0 if it selects nothing.
+	static uint32_t ReadProbe(const View& view, uint64_t probe, Key& key);
+	static DescriptorValue ReadDescriptor(const View& view, uint32_t offset); // In words.
 	void     Assign(View& view, uint64_t probe, uint32_t entry);
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
@@ -174,6 +187,7 @@ private:
 	vk::DescriptorSetLayout                           m_layout = nullptr;
 	vk::DescriptorPool                                m_pool   = nullptr;
 	vk::DescriptorSet                                 m_set    = nullptr;
+	uint64_t m_made = 0, m_moved = 0, m_wrong = 0; // Statistics: tables, and slots.
 
 	friend struct ImageHeapTestAccess;
 };

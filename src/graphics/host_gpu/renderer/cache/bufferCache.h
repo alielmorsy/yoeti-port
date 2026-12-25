@@ -112,6 +112,10 @@ public:
 	                                                        bool     is_texel_buffer = false,
 	                                                        BufferId id              = {},
 	                                                        std::span<const Part> written_parts = {});
+	// Check mode of written_parts: the range was noted as written, but should keep its bytes. Downloads
+	// compare them until something else writes there.
+	void                                       ExpectUnwritten(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t                     WrongParts() const noexcept { return m_wrong_parts; }
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -351,6 +355,8 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                          m_expected_unwritten; // See ExpectUnwritten.
+	uint64_t                                          m_wrong_parts = 0;
 	RangeSet                                          m_unstamped_writes;
 	HostStores                                        m_host_stores;
 	GpuWriteTicks                                     m_write_ticks;

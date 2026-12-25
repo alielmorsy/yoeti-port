@@ -663,6 +663,14 @@ public:
 		return m_backing->EqualsBacking(vaddr, data, size);
 	}
 
+	[[nodiscard]] bool CanReadSparse(uint64_t vaddr, uint64_t size) const {
+		if (!Owns(vaddr, size)) {
+			return false;
+		}
+		std::shared_lock state(g_memory_state_mutex);
+		return !OverlapsPrivateUnlocked(vaddr, size);
+	}
+
 	template <bool copy_private>
 	bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
 		if (m_backing->TryReadBacking(vaddr, data, size)) {

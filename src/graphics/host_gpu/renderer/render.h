@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -317,9 +318,18 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+	// Why a descriptor was bound as null.
+	struct Refusal {
+		Common::CheckFailed check;
+		// It describes a texture, but not one that can be made or used here.
+		bool unsupported = false;
+	};
+	// A descriptor that cannot be bound binds null and leaves the reason in RefusedBy. The description
+	// stays in the result if another image at the address may change that.
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool stencil_clear = false);
+	[[nodiscard]] const std::optional<Refusal>& RefusedBy() const { return m_refused; }
 
 private:
 	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
@@ -431,6 +441,14 @@ private:
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
+	std::optional<Refusal>                m_refused;      // Of the last ResolveTexture.
+	// Descriptors that describe no texture, by their hash. The words alone decide that, so they stay so.
+	struct KnownRefusal {
+		ShaderRecompiler::IR::ImageResource   resource;
+		ShaderRecompiler::IR::DescriptorValue value;
+		Common::CheckFailed                   check;
+	};
+	std::unordered_map<uint64_t, KnownRefusal> m_known_refusals;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;

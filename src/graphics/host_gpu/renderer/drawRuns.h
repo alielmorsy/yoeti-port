@@ -112,7 +112,7 @@ private:
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
 	alignas(64) std::atomic<uint32_t> m_wake {0};
 	std::atomic<uint32_t>             m_sleeping {0};
-	std::atomic<uint64_t>             m_closed_window {UINT64_MAX}; // By CloseForReaders.
+	std::atomic<uint64_t>             m_closed_before {0}; // Windows from here on have to be closed for.
 	alignas(64) std::vector<std::jthread> m_threads;
 };
 

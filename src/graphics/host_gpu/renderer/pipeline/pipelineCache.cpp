@@ -954,10 +954,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			entry = &*found;
 		}
 	}
-	const auto bind = [&](const ShaderModule& module) {
+	auto       reader = DescriptorReader::GpuThread;
+	const auto bind   = [&](const ShaderModule& module) {
 		if (known != nullptr) *known = entry;
 		ReadHostSrtWords(module.info, entry->second.resources);
-		input_info.stage = {.module = &module, .resources = &entry->second.resources};
+		input_info.stage = {.module      = &module,
+		                    .resources   = &entry->second.resources,
+		                    .plan        = &entry->second.resource_plan,
+		                    .shader_base = params.Base(),
+		                    .reader      = reader};
 		// Programs with GPU-selected calls stay out of the list as they do of the store.
 		if (m_list != nullptr && !module.listed && entry->second.call_source == nullptr) {
 			ListModule(params, input_info, push_data, entry->second, module);
@@ -978,6 +983,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			bool     materialized = m_read_ahead != nullptr &&
 			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization,
 			                       &hash);
+			if (materialized) reader = DescriptorReader::Helper;
 			if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
 			if (!materialized && missing != nullptr && cached.needs_readbacks) {
 				materialized = ShaderRecompiler::IR::ProbeResources(
@@ -1492,6 +1498,51 @@ std::unique_ptr<PipelineCache::Finder> PipelineCache::NewFinder() const {
 	return std::make_unique<Finder>();
 }
 
+// Serves the loads of ReadAgain. The generated code that calls it cannot be unwound, and makes a load
+// itself that is not served.
+static thread_local bool t_unserved = false;
+
+static uint64_t KYTY_SYSV_ABI ServeAgain(uint64_t rip, uint64_t address) {
+	uint64_t value = ShaderRecompiler::IR::SrtLoadUnserved;
+	(void)Common::FailedCheck([&] { value = Libs::LibKernel::Memory::ServeSrtWalkerLoad(rip, address); });
+	if (value == ShaderRecompiler::IR::SrtLoadUnserved) {
+		t_unserved = true;
+		return 0;
+	}
+	return value;
+}
+
+bool PipelineCache::ReadAgain(const ShaderStageRuntime&               stage,
+                              ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	namespace IR = ShaderRecompiler::IR;
+	if (stage.plan == nullptr || stage.plan->info.uses_image_heap) {
+		return false;
+	}
+	const IR::SrtRuntime runtime {
+	    .user_data                  = stage.resources->user_data,
+	    .shader_base                = stage.shader_base,
+	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .can_bind_unreached         = Libs::LibKernel::Memory::CanBindUnreachedBuffer,
+	    .page_watchers              = IR::SrtServeAll,
+	    .serve_load                 = ServeAgain,
+	};
+	// The results of the walk that the stage is from stay as they are.
+	IR::ResourcePlan scratch;
+	scratch.srt_scratch.assign(stage.plan->srt_scratch.size(), 0u);
+	scratch.selector_keys.resize(stage.plan->selector_keys.size());
+	std::vector<std::pair<uint64_t, uint64_t>> missing;
+	IR::ResourceSpecialization                 specialization;
+	const auto last   = std::exchange(IR::t_scratch_plan, &scratch);
+	bool       good   = false;
+	t_unserved        = false;
+	const auto failed = Common::FailedCheck([&] {
+		good = IR::ProbeResources(*stage.plan, runtime, missing, resources, specialization);
+	});
+	IR::t_srt_readbacks.missing = nullptr; // Also after a failed check.
+	IR::t_scratch_plan          = last;
+	return good && !failed && !t_unserved;
+}
+
 void PipelineCache::AddCounts(Finder& finder) {
 	if (m_read_ahead != nullptr) {
 		m_read_ahead->AddCounts(finder.taker);
@@ -1543,7 +1594,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 					    CheckDraw(SameStage(module, tables->pixel.resources, again.stage), nullptr,
 					              &tables->pixel);
 				    }
-				    input_info.stage   = {.module = module, .resources = &tables->pixel.resources};
+				    input_info.stage   = {.module      = module,
+				                          .resources   = &tables->pixel.resources,
+				                          .plan        = tables->pixel.plan,
+				                          .shader_base = params.Base(),
+				                          .reader      = tables->pixel.reader};
 				    module->info.bindings.AdvancePushData(push_data, module->info.stage);
 				    return module;
 			    }
@@ -1639,6 +1694,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 		runtime.workgroup_counts = input_info.workgroup_counts;
 	}
 	uint64_t hash = 0;
+	tables.reader = DescriptorReader::Helper;
 	if (!m_read_ahead->TakeAhead(place, finder.taker, program.resource_plan, runtime,
 	                             tables.resources, tables.specialization, tables.read, &hash) &&
 	    (g_worker_reads == 0 ||
@@ -1646,6 +1702,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	                             tables.specialization, tables.read, &hash))) {
 		return nullptr;
 	}
+	if (tables.read.shader_base != 0) tables.reader = DescriptorReader::DrawThread;
 	auto& last = finder.last[(reinterpret_cast<uintptr_t>(&program) >> 6u) % finder.last.size()];
 	if (last.program != &program) {
 		last = {&program};
@@ -1657,7 +1714,11 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	}
 	if (known != nullptr) *known = entry;
 	tables.plan      = &program.resource_plan;
-	input_info.stage = {.module = module, .resources = &tables.resources};
+	input_info.stage = {.module      = module,
+	                    .resources   = &tables.resources,
+	                    .plan        = tables.plan,
+	                    .shader_base = runtime.shader_base,
+	                    .reader      = tables.reader};
 	module->info.bindings.AdvancePushData(push_data, module->info.stage);
 	return module;
 }

@@ -199,6 +199,9 @@ inline thread_local bool t_reads_backing_only = false;
 // address comes from the guest and may be anything, host memory included.
 [[nodiscard]] bool     CanGuestWrite(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
+// Whether TryReadSparseBacking can read the range: it lies in the guest's address space, and what is
+// mapped there is backed.
+[[nodiscard]] bool     CanReadSparseBacking(uint64_t vaddr, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range. 0 if vaddr
 // is not committed.
@@ -211,6 +214,8 @@ void                   InstallGpuResources(Graphics::RenderContext* renderer) no
 [[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 [[nodiscard]] bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept; // For EmitterCount.
+// The shader that wrote to the range last, or 0. Asks the GPU thread, so only for messages.
+[[nodiscard]] uint64_t LatestGpuWriter(uint64_t vaddr, uint64_t size);
 enum class LoopStore { None, Opened, InPlace };
 [[nodiscard]] LoopStore PrepareLoopStore(uint64_t vaddr, uint64_t& end) noexcept;
 

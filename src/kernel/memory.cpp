@@ -1080,6 +1080,17 @@ bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept {
 	       g_gpu_resources->GetBufferCache().IsRegionGpuModified(vaddr, size);
 }
 
+uint64_t LatestGpuWriter(uint64_t vaddr, uint64_t size) {
+	uint64_t shader = 0;
+	if (g_gpu_resources != nullptr) {
+		g_gpu_resources->GetGpu().SendReadbackSync([&](bool) {
+			shader = Graphics::PerfDiag::LatestGpuWrite(vaddr, size).hash;
+			return true;
+		});
+	}
+	return shader;
+}
+
 LoopStore PrepareLoopStore(uint64_t vaddr, uint64_t& end) noexcept {
 	return g_gpu_resources != nullptr ? g_gpu_resources->PrepareLoopStore(vaddr, end)
 	                                  : LoopStore::None;
@@ -1099,6 +1110,10 @@ static std::array<PrtAperture, PRT_APERTURE_MAX_INDEX + 1> g_prt_apertures {};
 
 bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size);
+}
+
+bool CanReadSparseBacking(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->CanReadSparse(vaddr, size);
 }
 
 bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {

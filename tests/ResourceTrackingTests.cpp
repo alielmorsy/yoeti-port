@@ -385,8 +385,9 @@ void TestInvariantIndirectImageMaterialization(bool nested) {
     subdword_runtime.userdata = &subdword_memory;
     ResourceSnapshot subdword_snapshot;
     ResourceSpecialization subdword_specialization;
-    Check(!MaterializeResources(subdword_plan, subdword_runtime, subdword_snapshot,
-                               subdword_specialization) &&
+    std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would replace it by null.
+    Check(!ProbeResources(subdword_plan, subdword_runtime, missing, subdword_snapshot,
+                          subdword_specialization) &&
               std::ranges::any_of(subdword_snapshot.images, [&](const auto &image) {
                 return image.dwords == unreachable;
               }),
@@ -640,7 +641,8 @@ void TestBoundedImageViewEligibility() {
   }
   plan.descriptor_sources[image_source].indirect_descriptor->sources = std::move(selected);
   CompileSrtWalker(plan);
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+  std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would replace it by null.
+  Check(!ProbeResources(plan, runtime, missing, snapshot, specialization),
         "explicitly selected incompatible descriptor was silently normalized to null");
 }
 
@@ -687,7 +689,8 @@ void TestExactUnfilteredImageCandidates() {
                              .read_specialization_memory = ReadLinearTestMemory};
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) == (unfiltered || sample),
+    std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would replace a misfit by null.
+    Check(ProbeResources(plan, runtime, missing, snapshot, specialization) == (unfiltered || sample),
           "mixed 1D/2D candidates violated the all-uses access guard");
     if (sample) {
       // The table's root and its slots of another type read null, as does a zero-swizzle 2D
@@ -737,17 +740,30 @@ void TestExactUnfilteredImageCandidates() {
               snapshot.images[1].dwords[0] == second[0],
           "mixed-dimension materialization reused a stale descriptor");
     plan.info.images[0].dimension = Decoder::ImageDimension::Dim1D;
-    Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+    Check(!ProbeResources(plan, runtime, missing, snapshot, specialization),
           "encoded 1D payload was treated as having a second coordinate");
     plan.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
     second[1] = uint32_t(F::k11_11_10UInt) << 20u;
     fill();
-    Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+    Check(!ProbeResources(plan, runtime, missing, snapshot, specialization),
           "mixed-dimension acceptance discarded conversion compatibility");
+    // The misfit alone reads null, also as the first entry.
+    for (const uint32_t row : {31u, 0u}) {
+      for (uint32_t at = 0; at < 32u; ++at) {
+        auto words = at == row ? second : first;
+        if (at > 16u && at != row) words[0] += 8u; // Two that fit each other outvote one.
+        std::copy(words.begin(), words.end(), memory.words.begin() + 0x1000u / 4u + at * 8u);
+      }
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.images.size() == 3u &&
+                std::ranges::count(snapshot.images, std::array<uint32_t, 8>{}, &DescriptorValue::dwords) == 1 &&
+                std::ranges::count(snapshot.images, first, &DescriptorValue::dwords) == 1,
+            "a table entry that does not fit the others was kept, or took one that does with it");
+    }
+    fill();
     if (access == ValueOpcode::ImageRead) {
       first[1] = second[1];
       fill();
-      Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+      Check(!ProbeResources(plan, runtime, missing, snapshot, specialization),
             "sampled converted candidates accepted different shader swizzles");
       first[1] = placeholder[1];
     }
@@ -4279,7 +4295,8 @@ void TestCompactScalarImageTable() {
     const bool shared = sharing == Sharing::SameBlock || sharing == Sharing::Dominating;
     if ((sharing != Sharing::None && !shared) ||
         (pairing != Pairing::SameKey && pairing != Pairing::MixedUses)) {
-      Check(!MaterializeResources(plan, runtime, snapshot, specialization) &&
+      std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would replace it by null.
+      Check(!ProbeResources(plan, runtime, missing, snapshot, specialization) &&
                 std::ranges::any_of(snapshot.images, [&](const auto &image) {
                   return std::equal(poison.begin(), poison.end(), image.dwords.begin());
                 }),
@@ -4995,7 +5012,8 @@ void TestCountedRowImageSelector() {
   check({});
   at(CountBase) = 1u;
   at(KeyBase) = PoisonKey;
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+  std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would replace it by null.
+  Check(!ProbeResources(plan, runtime, missing, snapshot, specialization),
         "an actively selected malformed material descriptor was suppressed");
   at(KeyBase) = 2u;
   check({2u});
@@ -5995,6 +6013,8 @@ void TestGatherLodSamplerValidation() {
           Libs::Graphics::Prospero::BufferFormat::k32Float) << 20u;
       user_data[3] = Libs::Graphics::DstSel(4, 5, 6, 7) |
           (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+      user_data[8] = 0x1092u;      // Clamps and a compare function.
+      user_data[11] = 0x40000000u; // A border.
       constexpr std::array sampler_controls{
           0u, 0x4001u, 1u << 26u, (1u << 26u) | 256u,
           (1u << 26u) | (1u << 14u), 2u << 26u, (2u << 26u) | 256u,
@@ -6009,9 +6029,31 @@ void TestGatherLodSamplerValidation() {
           const bool supported = !explicit_lod || filter == 0 ||
               (filter <= 2 && (control & 0xfffffu) == 0 &&
                (filter != 2 || perf_mip == 0));
-          Check(MaterializeResources(plan, {.user_data = user_data}, snapshot,
-                                     specialization) == supported,
+          // The GPU thread goes on without the words of such a sampler, a probe gives up.
+          std::vector<std::pair<uint64_t, uint64_t>> missing;
+          Check(ProbeResources(plan, {.user_data = user_data}, missing, snapshot, specialization) ==
+                    supported,
                 "explicit gather accepted an unsupported sampler or rejected a valid one");
+          auto words = std::array{user_data[8], user_data[9], user_data[10], user_data[11]};
+          if (!supported) {
+            words[1] &= ~(15u << 24u);
+            words[2] &= ~(3u << 26u | 0xfffffu);
+          }
+          Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+                    std::equal(words.begin(), words.end(), snapshot.samplers[0].dwords.begin()),
+                "a gather sampler lost more than what selects and biases its level, or kept that");
+          // The same for a texture format that no instruction can use, for FMASK, which cannot be
+          // sampled, and for packed UNorm without the filter it needs.
+          using F = Libs::Graphics::Prospero::BufferFormat;
+          for (const auto format : {F{0x95}, F::kFmask8_S4_F4, F::k11_11_10UNorm}) {
+            if (control != 0u) continue;
+            auto unusable = user_data;
+            unusable[1] = static_cast<uint32_t>(format) << 20u;
+            Check(!ProbeResources(plan, {.user_data = unusable}, missing, snapshot, specialization) &&
+                      MaterializeResources(plan, {.user_data = unusable}, snapshot, specialization) &&
+                      snapshot.images[0].dwords == std::array<uint32_t, 8>{},
+                  "a texture of an unusable format was kept, or a probe accepted it");
+          }
         }
       }
     }
@@ -7142,6 +7184,98 @@ void TestWorkgroupSelectedBufferRecords() {
               probed.flattened_srt == snapshot.flattened_srt &&
               probed.specialization_reads == snapshot.specialization_reads,
           "materializing after the probes gave another result");
+  }
+  {
+    // Two shaders of Yotei offer every entry a key can select, and read neither the arguments nor the
+    // selectors. The game leaves old bytes in the entries it does not use.
+    struct Memory {
+      uint64_t mapped = 0, end = 0, texture = 0;
+    };
+    static Memory places;
+    const auto hash = std::exchange(plan.shader_hash, 0x12c40decbd5c454cull);
+    const auto words = memory.words;
+    const auto set_mask = [&](uint32_t mask) {
+      for (const auto root : roots)
+        plan.descriptor_sources[plan.info.buffers[root].source].indirect_descriptor->selector->bit_mask = mask;
+    };
+    const auto entry = [&](uint32_t row, uint32_t member) {
+      return memory.words.begin() + (table + row * 192u + 160u + member * 16u) / 4u;
+    };
+    const auto offers = [&](uint32_t root, uint32_t key) {
+      const auto &shape = specialization.buffers[roots[root]];
+      const auto at = shape.indirect_mapping_offset;
+      Check(shape.indirect_root == roots[root] && key < snapshot.flattened_srt[at] &&
+                snapshot.flattened_srt[at + 1u + key * 2u] == key,
+            "an offered table lost a key");
+      const auto ordinal = snapshot.flattened_srt[at + 2u + key * 2u];
+      if (ordinal == 0u) return snapshot.buffers[roots[root]];
+      uint32_t count = 0;
+      for (size_t child = plan.info.buffers.size(); child < specialization.buffers.size(); ++child)
+        if (specialization.buffers[child].indirect_root == roots[root] && ++count == ordinal)
+          return snapshot.buffers[child];
+      throw std::runtime_error("an offered key has no entry");
+    };
+    runtime.can_bind_unreached = +[](uint64_t address, uint64_t size, bool written) {
+      return address >= places.mapped && address + size <= places.end &&
+             (!written || places.texture < address || places.texture >= address + size);
+    };
+    places = {.mapped = 0x100000u, .end = 0x200000u};
+    set_mask(7u);
+    user_data[2] = 6u; // Shorter than the 8 keys, which read zeros behind it.
+    memory.words[0] = 2u;
+    memory.words[selector / 4u] = 1u;
+    std::ranges::copy(std::array{0x0bu, 0xc0027600u, 0x240u, 0x13553d40u}, entry(2, 0)); // A packet.
+    std::ranges::copy(std::array{0x0bu, 0xc0027600u, 0x240u, 0x13553d40u}, entry(2, 1));
+    std::copy_n(entry(1, 0), 4u, entry(3, 0)); // Like a buffer, but unmapped.
+    std::copy_n(entry(1, 1), 4u, entry(3, 1));
+    *entry(3, 0) = *entry(3, 1) = 0x300000u;
+    std::copy_n(entry(0, 1), 4u, entry(4, 1)); // One that could be written.
+    *entry(4, 1) = 0x123000u;
+    Check(materialize() && memory.watched_reads == 0u, "offered tables read the GPU's arguments");
+    Check(std::ranges::none_of(snapshot.specialization_reads,
+                               [&](const auto &read) { return read.first >= memory.base + selector; }),
+          "offered tables read the GPU's selectors");
+    for (uint32_t member = 0; member < 2u; ++member) {
+      for (uint32_t key = 0; key < 8u; ++key) {
+        const auto value = offers(member, key);
+        const bool filled = key < 2u || (key == 4u && member == 1u);
+        Check(filled ? std::equal(entry(key, member), entry(key, member) + 4, value.dwords.begin())
+                     : std::ranges::all_of(value.dwords, [](uint32_t word) { return word == 0u; }),
+              "an offered entry differs from its table, or one that cannot be bound was kept");
+      }
+    }
+    // Probes have nothing to wait for either.
+    std::vector<std::pair<uint64_t, uint64_t>> missing;
+    ResourceSnapshot probed;
+    ResourceSpecialization probed_as;
+    Check(ProbeResources(plan, runtime, missing, probed, probed_as) && missing.empty() &&
+              probed_as == specialization && probed.buffers == snapshot.buffers,
+          "a probe of offered tables differs");
+    // Where an entry for writing lies on a texture or reaches past mapped memory, the selectors tell.
+    const auto reads_selectors = [&] {
+      const bool good = materialize();
+      return good && memory.watched_reads == 1u && specialization == valid;
+    };
+    places.texture = 0x123000u;
+    Check(reads_selectors(), "an entry for writing on a texture was offered");
+    places.texture = 0u;
+    places.end = 0x123008u;
+    Check(reads_selectors(), "an entry past the end of mapped memory was offered");
+    // Without a way to tell, for keys that are not few, and for other shaders as before.
+    places.end = 0x200000u;
+    const auto can_bind = std::exchange(runtime.can_bind_unreached, nullptr);
+    Check(reads_selectors(), "tables were offered without knowing what may be bound");
+    runtime.can_bind_unreached = can_bind;
+    set_mask(UINT32_MAX);
+    Check(reads_selectors(), "a table of any number of keys was offered");
+    set_mask(7u);
+    plan.shader_hash = hash;
+    Check(reads_selectors(), "tables of another shader were offered");
+    set_mask(UINT32_MAX);
+    memory.words = words;
+    user_data[2] = 2u;
+    runtime.can_bind_unreached = nullptr;
+    Check(materialize() && specialization == valid, "offered tables left something behind");
   }
   memory.words[selector / 4u] = 0x40000001u; // key*192 wraps to the valid second row.
   Check(materialize() && specialization == valid,

@@ -631,6 +631,37 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 
 static CpuOnlyLoads g_cpu_only_loads;
 
+// Returns false if the fault has to be handled as any other.
+static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, size_t place) {
+	const auto vaddr = info.access_violation_vaddr;
+	auto&      stats = Libs::Graphics::PerfDiag::GetStats();
+	uint32_t   value = 0;
+	if (!Libs::LibKernel::Memory::TryReadBacking(vaddr, &value, sizeof(value))) [[unlikely]] {
+		return false;
+	}
+	if (!g_cpu_only_loads.Checks()) [[likely]] {
+		stats.cpu_only_loads.fetch_add(1, std::memory_order_relaxed);
+		Loader::X64InstructionEmulator::CompleteLoad(info.native_context, CpuOnlyLoads::LoadLength,
+		                                             value, CpuOnlyLoads::Register(place));
+		return true;
+	}
+	uint32_t finished = 0;
+	if (!Libs::LibKernel::Memory::HandleGpuFault(Libs::Graphics::PageFaultAccess::Read, vaddr) ||
+	    !Libs::LibKernel::Memory::TryReadBacking(vaddr, &finished, sizeof(finished))) {
+		return false;
+	}
+	stats.cpu_only_checks[place].fetch_add(1, std::memory_order_relaxed);
+	if (value != finished &&
+	    stats.cpu_only_wrong[place].fetch_add(1, std::memory_order_relaxed) < 20) [[unlikely]] {
+		std::fprintf(stderr,
+		             "[EMITTER_LOADS] load at 0x%" PRIx64 " of 0x%" PRIx64 ": %" PRIu32
+		             " without a wait, %" PRIu32 " after it, last written by 0x%016" PRIx64 "\n",
+		             CpuOnlyLoads::Offsets[place], vaddr, value, finished,
+		             Libs::LibKernel::Memory::LatestGpuWriter(vaddr, sizeof(value)));
+	}
+	return true; // The load runs again.
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -696,16 +727,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			                                             static_cast<uint32_t>(value));
 			return true;
 		}
-		if (access == GpuAccess::Read && g_cpu_only_loads.Contains(info->exception_address))
-		    [[unlikely]] {
-			uint32_t value = 0;
-			if (Libs::LibKernel::Memory::TryReadBacking(info->access_violation_vaddr, &value,
-			                                            sizeof(value))) [[likely]] {
-				Libs::Graphics::PerfDiag::GetStats().cpu_only_loads.fetch_add(
-				    1, std::memory_order_relaxed);
-				constexpr uint8_t edx = 2;
-				Loader::X64InstructionEmulator::CompleteLoad(
-				    info->native_context, CpuOnlyLoads::LoadLength, value, edx);
+		if (access == GpuAccess::Read) {
+			if (const auto place = g_cpu_only_loads.Place(info->exception_address);
+			    place != CpuOnlyLoads::Count && ServeCpuOnlyLoad(*info, place)) [[unlikely]] {
 				return true;
 			}
 		}
@@ -1396,17 +1420,22 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 	}
 #endif
-	// Off until a run has compared every value with the one a copy brings: KYTY_EMITTER_LOADS=1.
-	const char* emitter_loads = std::getenv("KYTY_EMITTER_LOADS");
+	// KYTY_EMITTER_LOADS: 0 off, 1 the proven places (default), 2 wait and compare at all, 3 all.
+	const auto emitter_loads = CpuOnlyLoads::ParseMode(std::getenv("KYTY_EMITTER_LOADS"));
 	if (std::string title_id, version;
-	    emitter_loads != nullptr && std::strcmp(emitter_loads, "0") != 0 && !m_programs.empty() &&
+	    !m_programs.empty() &&
 	    SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
 	    SystemContentParamSfoGetString("APP_VER", &version)) {
 		const auto* game = m_programs.front();
 		if (g_cpu_only_loads.Find(title_id, version,
 		                          reinterpret_cast<const uint8_t*>(game->base_vaddr),
-		                          game->mapped_size)) {
-			Log::WriteToConsoleAndLog("Game: reads its emitter table sizes without a wait.\n");
+		                          game->mapped_size, emitter_loads)) {
+			Log::WriteToConsoleAndLog(
+			    emitter_loads == CpuOnlyLoads::Mode::Check
+			        ? "Game: compares its emitter words before and after the wait.\n"
+			    : emitter_loads == CpuOnlyLoads::Mode::All
+			        ? "Game: reads its emitter table sizes and first slots without a wait.\n"
+			        : "Game: reads its emitter table sizes without a wait.\n");
 		}
 	}
 	CreateThreadTls();

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -314,8 +315,19 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                        &barriers[1], 0, nullptr);
 }
 
+// The shader's scattered reads fetch system memory up to twice over PCIe, one copy in order does not.
+// Measured on an RTX 3070 Ti: 32 KB take 10 to 20 % longer with the copy, 128 KB 7 to 30 % less and
+// 1 MB 30 to 50 % less. Larger inputs than the limit would keep too much memory.
+static bool CopiesToCardFirst(uint64_t size) {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_TILER_STAGE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled && size >= 128ull * 1024 && size <= 32ull * 1024 * 1024;
+}
+
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
-                                        const ImageInfo& info) {
+                                        const ImageInfo& info, bool upload_memory) {
 	if (!info.IsTiled()) {
 		const Result source {tiled, tiled_offset, info.data.size};
 		return info.GetColorTransform() == ColorTransform::None
@@ -323,7 +335,25 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
+	const bool copies          = upload_memory && CopiesToCardFirst(info.data.size);
+	const auto tiling          = Prepare(false, info.data.size, linear_capacity, info, 0,
+	                                     copies ? 0 : tiled_offset, 0);
+	if (copies) {
+		const auto staged = GetScratchBuffer(info.data.size);
+		m_scheduler.EndRendering();
+		const auto command = m_scheduler.Current().Handle();
+		// Earlier uses of the scratch end first. Record's barrier makes the copy visible.
+		const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		                                 .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+		                        nullptr);
+		const vk::BufferCopy copy {tiled_offset, 0, info.data.size};
+		GpuTimer::Note(GpuTimer::ImageUpload);
+		command.copyBuffer(tiled, staged.buffer, 1, &copy);
+		tiled        = staged.buffer;
+		tiled_offset = 0;
+	}
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};

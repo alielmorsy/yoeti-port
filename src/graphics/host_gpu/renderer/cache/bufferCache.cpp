@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -674,8 +675,22 @@ void BufferCache::CopyHostStores() {
 	});
 }
 
+void BufferCache::ExpectUnwritten(uint64_t vaddr, uint64_t size) {
+	m_expected_unwritten.Add(vaddr, size);
+}
+
 void BufferCache::PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size) {
 	m_host_stores.Publish(vaddr, size, [&](uint64_t begin, uint64_t end) {
+		if (!m_expected_unwritten.Empty()) [[unlikely]] {
+			m_expected_unwritten.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
+				std::vector<uint8_t> now(last - first);
+				if (LibKernel::Memory::TryReadBacking(first, now.data(), now.size()) &&
+				    std::memcmp(now.data(), data + (first - vaddr), now.size()) != 0 && m_wrong_parts++ < 8) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "KYTY_WRITTEN_PARTS: a shader wrote to 0x{:x}-0x{:x}, which it should not\n", first, last));
+				}
+			});
+		}
 		LibKernel::Memory::WriteBacking(begin, data + (begin - vaddr), end - begin);
 	});
 }
@@ -1479,6 +1494,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		m_gpu_modified_ranges.Add(address, bytes);
 		NoteGpuWrite(address, bytes);
 		ForgetColorMetadataChecks(address, bytes);
+		if (!m_expected_unwritten.Empty()) [[unlikely]] {
+			m_expected_unwritten.Subtract(address, bytes);
+		}
 	};
 	if (is_written && written_parts.empty()) {
 		note(vaddr, size);
@@ -1580,16 +1598,29 @@ bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t siz
 
 void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words,
                                     uint64_t offset) {
-	if (words.empty()) {
+	if (words.empty()) [[unlikely]] {
 		return;
 	}
-	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
+	static const bool batch_copies = [] {
+		const auto* value = std::getenv("KYTY_BATCH_COPY_WORDS");
+		return value == nullptr || value[0] != '0';
+	}();
+	struct WordCopy {
+		vk::Buffer     source;
+		vk::BufferCopy copy;
+		size_t         order;
+	};
+	thread_local std::vector<WordCopy>       copies;
+	thread_local std::vector<vk::BufferCopy> regions;
+	copies.clear();
 	copies.reserve(words.size());
-	for (const auto& [index, address]: words) {
+	for (size_t i = 0; i < words.size(); ++i) {
+		const auto [index, address]        = words[i];
 		const auto [source, source_offset] = ObtainBuffer(address, sizeof(uint32_t), false);
-		copies.emplace_back(source->Handle(),
-		                    vk::BufferCopy {source_offset, offset + index * sizeof(uint32_t),
-		                                    sizeof(uint32_t)});
+		copies.push_back({source->Handle(),
+		                  vk::BufferCopy {source_offset, offset + index * sizeof(uint32_t),
+		                                  sizeof(uint32_t)},
+		                  i});
 	}
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
@@ -1600,9 +1631,54 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
 	                       nullptr);
-	for (const auto& [source, copy]: copies) {
-		GpuTimer::Note(GpuTimer::BufferCopy);
-		native.copyBuffer(source, m_stream_buffer.Handle(), 1, &copy);
+	const auto dst = m_stream_buffer.Handle();
+	if (copies.size() == 1 || !batch_copies) {
+		for (const auto& entry: copies) {
+			GpuTimer::Note(GpuTimer::BufferCopy);
+			native.copyBuffer(entry.source, dst, 1, &entry.copy);
+		}
+	} else {
+		// The regions of one call must not overlap, so of two words for one place the last counts.
+		std::sort(copies.begin(), copies.end(), [](const WordCopy& a, const WordCopy& b) {
+			if (a.copy.dstOffset != b.copy.dstOffset) {
+				return a.copy.dstOffset < b.copy.dstOffset;
+			}
+			return a.order < b.order;
+		});
+		size_t unique_count = 0;
+		for (size_t i = 0; i < copies.size(); ++i) {
+			if (i + 1 < copies.size() &&
+			    copies[i].copy.dstOffset == copies[i + 1].copy.dstOffset) [[unlikely]] {
+				continue;
+			}
+			copies[unique_count++] = copies[i];
+		}
+		copies.resize(unique_count);
+		// Group by source buffer, then coalesce adjacent (srcOffset, dstOffset) runs.
+		std::sort(copies.begin(), copies.end(), [](const WordCopy& a, const WordCopy& b) {
+			return a.source != b.source ? a.source < b.source
+			                            : a.copy.dstOffset < b.copy.dstOffset;
+		});
+		size_t start = 0;
+		while (start < copies.size()) {
+			const auto source = copies[start].source;
+			regions.clear();
+			regions.push_back(copies[start].copy);
+			size_t end = start + 1;
+			for (; end < copies.size() && copies[end].source == source; ++end) {
+				auto&       prev = regions.back();
+				const auto& cur  = copies[end].copy;
+				if (prev.srcOffset + prev.size == cur.srcOffset &&
+				    prev.dstOffset + prev.size == cur.dstOffset) {
+					prev.size += cur.size;
+				} else {
+					regions.push_back(cur);
+				}
+			}
+			GpuTimer::Note(GpuTimer::BufferCopy);
+			native.copyBuffer(source, dst, static_cast<uint32_t>(regions.size()), regions.data());
+			start = end;
+		}
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead};
@@ -1845,6 +1921,7 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	const auto start  = std::chrono::steady_clock::now();
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
@@ -1893,6 +1970,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	});
 	if (end != 0) synchronize(begin, end);
 	UploadCopies(uploads, copies, total_size);
+	PerfDiag::RecordBdaSync(!queued.Empty(), std::chrono::steady_clock::now() - start);
 }
 
 } // namespace Libs::Graphics

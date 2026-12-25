@@ -6146,22 +6146,24 @@ Loader::CpuOnlyLoads g_loads;
 
 LONG CALLBACK LoadHandler(EXCEPTION_POINTERS* exception) {
 	const auto& record = *exception->ExceptionRecord;
-	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-	    !g_loads.Contains(exception->ContextRecord->Rip)) {
+	const auto  place  = g_loads.Place(exception->ContextRecord->Rip);
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || place == Loader::CpuOnlyLoads::Count) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 	// As the exception handler of the linker does, with the address in place of the value.
 	Loader::X64InstructionEmulator::CompleteLoad(
 	    exception->ContextRecord, Loader::CpuOnlyLoads::LoadLength,
-	    static_cast<uint32_t>(record.ExceptionInformation[1]), 2);
+	    static_cast<uint32_t>(record.ExceptionInformation[1]), Loader::CpuOnlyLoads::Register(place));
 	return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-// Only the known code of the known version is found, and its load ends with the value in edx.
+// Only the known code of the known version is found, only the proven places by default, and each load
+// ends with the value in its register.
 void TestCpuOnlyLoads() {
 	const char*        test = "CpuOnlyLoads";
 	using Loads             = Loader::CpuOnlyLoads;
-	constexpr uint64_t size = 0x11de000, load = 0x11ddb62;
+	using Mode              = Loads::Mode;
+	constexpr uint64_t size = 0x11f1000, load = 0x11ddb62;
 	auto*              code = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 	auto* closed = static_cast<uint8_t*>(
@@ -6170,26 +6172,44 @@ void TestCpuOnlyLoads() {
 	std::ranges::copy(Loads::Store, code + 0x11dc04a);
 	std::ranges::copy(Loads::Load0, code + 0x11ddb3c);
 	std::ranges::copy(Loads::Load1, code + 0x11ddeef);
+	std::ranges::copy(Loads::StoreFirst, code + 0x11dc03e);
+	std::ranges::copy(Loads::Load2, code + 0x11f00aa);
+	Check(test,
+	      Loads::ParseMode(nullptr) == Mode::Proven && Loads::ParseMode("1") == Mode::Proven &&
+	          Loads::ParseMode("0") == Mode::Off && Loads::ParseMode("2") == Mode::Check &&
+	          Loads::ParseMode("3") == Mode::All,
+	      "the switch");
 	const auto base  = reinterpret_cast<uint64_t>(code);
-	const auto finds = [&](const char* title, const char* version, uint64_t bytes) {
+	const auto finds = [&](const char* title, const char* version, uint64_t bytes,
+	                       Mode mode = Mode::Proven) {
 		Loads loads;
-		const bool found = loads.Find(title, version, code, bytes);
-		Check(test, found == loads.Contains(base + load), "the result");
-		Check(test, loads.Contains(base + load) == loads.Contains(base + 0x11ddf07), "both or none");
-		Check(test, !loads.Contains(base + load + 3) && !loads.Contains(base), "another address");
-		return loads.Contains(base + load);
+		const bool found = loads.Find(title, version, code, bytes, mode);
+		const bool third = found && (mode == Mode::Check || mode == Mode::All);
+		Check(test, loads.Place(base + load) == (found ? 0 : Loads::Count), "the first place");
+		Check(test, loads.Place(base + 0x11ddf07) == (found ? 1 : Loads::Count), "the second place");
+		Check(test, loads.Place(base + 0x11f00b1) == (third ? 2 : Loads::Count), "the third place");
+		Check(test, loads.Checks() == (found && mode == Mode::Check), "whether it compares");
+		Check(test,
+		      loads.Place(base + load + 3) == Loads::Count && loads.Place(base) == Loads::Count,
+		      "another address");
+		return found;
 	};
+	for (const auto mode: {Mode::Check, Mode::All}) {
+		Check(test, finds("PPSA26344", "01.512.000", size, mode), "the other modes");
+	}
+	Check(test, !finds("PPSA26344", "01.512.000", size, Mode::Off), "switched off");
 	Check(test, finds("PPSA26344", "01.512.000", size), "the known version");
 	Check(test, !finds("PPSA26344", "01.511.000", size), "another version");
 	Check(test, !finds("PPSA00001", "01.512.000", size), "another game");
-	Check(test, !finds("PPSA26344", "01.512.000", 0x11ddf09), "a program that ends too early");
-	for (const uint64_t changed: {0x11dc04d, 0x11ddb3c, 0x11ddb64, 0x11ddeef, 0x11ddf09}) {
+	Check(test, !finds("PPSA26344", "01.512.000", 0x11f00b6), "a program that ends too early");
+	for (const uint64_t changed: {0x11dc040, 0x11dc04d, 0x11ddb3c, 0x11ddb64, 0x11ddeef, 0x11ddf09,
+	                              0x11f00aa, 0x11f00b3}) {
 		code[changed] ^= 1;
 		Check(test, !finds("PPSA26344", "01.512.000", size), "changed code");
 		code[changed] ^= 1;
 	}
 
-	Check(test, g_loads.Find("PPSA26344", "01.512.000", code, size), "found again");
+	Check(test, g_loads.Find("PPSA26344", "01.512.000", code, size, Mode::All), "found again");
 	auto* handler = AddVectoredExceptionHandler(1, LoadHandler);
 	Check(test, handler != nullptr, "failed to install the load handler");
 	// uint64_t(record) in the host's calling convention around the load at its real address.
@@ -6200,8 +6220,15 @@ void TestCpuOnlyLoads() {
 	const auto run  = reinterpret_cast<uint64_t (*)(const uint8_t*)>(code + load - before.size());
 	const auto edx  = run(closed + 0x40);
 	const auto want = static_cast<uint32_t>(reinterpret_cast<uint64_t>(closed) + 0x70);
+	// The third load, with its value in eax: mov rax, rcx before, ret after.
+	constexpr uint64_t third = 0x11f00b1;
+	std::ranges::copy(std::array<uint8_t, 3> {0x48, 0x89, 0xc8}, code + third - 3);
+	code[third + Loads::LoadLength] = 0xc3;
+	const auto rax = reinterpret_cast<uint64_t (*)(const uint8_t*)>(code + third - 3)(closed + 0x40);
 	RemoveVectoredExceptionHandler(handler);
 	Check(test, edx == want, "the load's value, zero-extended");
+	Check(test, rax == static_cast<uint32_t>(reinterpret_cast<uint64_t>(closed) + 0x48),
+	      "the third load's value, zero-extended");
 	VirtualFree(code, 0, MEM_RELEASE);
 	VirtualFree(closed, 0, MEM_RELEASE);
 	std::printf("[host]    %-48s ok\n", test);

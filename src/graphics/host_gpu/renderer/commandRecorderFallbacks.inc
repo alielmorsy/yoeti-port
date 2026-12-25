@@ -70,8 +70,6 @@
 	X(vkCmdBeginRenderPass2KHR) \
 	X(vkCmdNextSubpass2KHR) \
 	X(vkCmdEndRenderPass2KHR) \
-	X(vkCmdBeginDebugUtilsLabelEXT) \
-	X(vkCmdEndDebugUtilsLabelEXT) \
 	X(vkCmdInsertDebugUtilsLabelEXT) \
 	X(vkCmdSetSampleLocationsEXT) \
 	X(vkCmdBuildAccelerationStructuresKHR) \

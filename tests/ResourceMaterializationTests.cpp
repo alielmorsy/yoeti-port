@@ -1565,20 +1565,21 @@ void TestSignedStorageSpecialization() {
     Check(binding && ImageBindingResourceClass(*binding) == ImageResourceClass::Storage,
           "signed storage conversion did not reuse the unsigned storage binding");
   }
+  std::vector<std::pair<uint64_t, uint64_t>> missing; // The GPU thread would bind null instead.
   for (const auto format : {F::k8SInt, F::k16SInt, F::k32SInt}) {
     data[0] = uint32_t(format) << 20u;
     auto &image = plan.info.images[0];
     image.read = true;
     Check(RawSignedStorageFormat(image, format) == F::kInvalid &&
-              !MaterializeResources(plan, runtime, snapshot, specialization),
+              !ProbeResources(plan, runtime, missing, snapshot, specialization),
           "signed raw storage view accepted a non-atomic read/write image");
     image.atomic = true;
     Check(RawSignedStorageFormat(image, format) == F::kInvalid &&
-              MaterializeResources(plan, runtime, snapshot, specialization) == (format == F::k32SInt),
+              ProbeResources(plan, runtime, missing, snapshot, specialization) == (format == F::k32SInt),
           "signed storage conversion changed atomic format eligibility");
     image.atomic64 = true;
     Check(RawSignedStorageFormat(image, format) == F::kInvalid &&
-              !MaterializeResources(plan, runtime, snapshot, specialization),
+              !ProbeResources(plan, runtime, missing, snapshot, specialization),
           "signed 16/32-bit image acquired a 64-bit atomic raw view");
     image.resource_class = ImageResourceClass::Sampled;
     image.written = image.atomic = image.atomic64 = false;
@@ -1600,7 +1601,7 @@ void TestSignedStorageSpecialization() {
     image.unread_or_only = unread_or;
     for (const auto format : {F::k8UInt, F::k16UInt, F::k8SInt}) {
       data[0] = uint32_t(format) << 20u;
-      Check(MaterializeResources(plan, runtime, snapshot, specialization) ==
+      Check(ProbeResources(plan, runtime, missing, snapshot, specialization) ==
                 (unread_or && format == F::k8UInt),
             "a 32-bit image atomic accepted a format it cannot update, or rejected an unread OR");
     }
@@ -1659,7 +1660,10 @@ void TestUnreachedImageIgnoresSharedDescriptor(bool atomic64) {
             snapshot.images[1] == DescriptorValue{.dword_count = 8u},
         "unreached atomic image kept the shared descriptor or an unlisted image lost it");
   data[1] = 1u;
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+  std::vector<std::pair<uint64_t, uint64_t>> missing;
+  Check(!ProbeResources(plan, runtime, missing, snapshot, specialization) &&
+            MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.images[1] == DescriptorValue{.dword_count = 8u},
         "reached atomic image accepted a format its width rejects");
 }
 
@@ -2545,7 +2549,20 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 
 } // namespace Libs::LibKernel::Memory
 
+// A flood of one fault must hide neither another fault of the same slots nor a repeat of itself.
+void TestBadDescriptorReports() {
+  using Libs::Graphics::ShaderRecompiler::IR::FirstBadDescriptor;
+  uint32_t reported = 0;
+  for (uint64_t slot = 0; slot < 1000; ++slot) reported += FirstBadDescriptor(1, slot, "flood", 1) ? 1u : 0u;
+  Check(reported > 1u && reported < 100u, "the reports of one reason are not limited");
+  Check(!FirstBadDescriptor(1, 0, "flood", 1) && FirstBadDescriptor(1, 0, "flood", 2) &&
+            FirstBadDescriptor(1, 0, "other", 1) && !FirstBadDescriptor(1, 0, "other", 1) &&
+            FirstBadDescriptor(2, 0, "other", 1) && FirstBadDescriptor(1, 1, "other", 1),
+        "a new fault was hidden, or a known one was reported again");
+}
+
 int main() {
+  TestBadDescriptorReports();
   TestWalkerLoadsBypassSpecializationReader();
   TestNativeNestedSrtRefresh();
   TestIntegerRuntimeValueFollowsSrtReads();

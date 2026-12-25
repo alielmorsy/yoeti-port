@@ -15,6 +15,10 @@
 
 namespace Libs::Graphics {
 
+namespace ShaderRecompiler::IR {
+struct ResourcePlan;
+} // namespace ShaderRecompiler::IR
+
 namespace HW {
 struct VertexShaderInfo;
 struct PixelShaderInfo;
@@ -46,11 +50,18 @@ struct ShaderBufferRange {
 	bool operator==(const ShaderBufferRange&) const = default;
 };
 
+// Which thread read the descriptors of a stage from guest memory.
+enum class DescriptorReader : uint8_t { GpuThread, Helper, DrawThread };
+
 struct ShaderStageRuntime {
 	const ShaderModule*                           module    = nullptr;
 	const ShaderRecompiler::IR::ResourceSnapshot* resources = nullptr;
 	// What DescribeBuffers gives, if another thread has called it already.
 	const std::vector<ShaderBufferRange>*         buffer_ranges = nullptr;
+	// Where the resources are from, for reports.
+	const ShaderRecompiler::IR::ResourcePlan*     plan        = nullptr;
+	uint64_t                                      shader_base = 0;
+	DescriptorReader                              reader      = DescriptorReader::GpuThread;
 
 	[[nodiscard]] explicit operator bool() const {
 		return module != nullptr && resources != nullptr;

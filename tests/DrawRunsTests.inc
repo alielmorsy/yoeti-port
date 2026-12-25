@@ -39,6 +39,26 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
           ranges == std::vector<ShaderBufferRange>{{}, {}, {}, {base + 0x2000, 0x1000},
                                                    {base + size - 0x1000, 0x1000}, {}, {base + 0x100, 0x80}},
           "a buffer range is wrong");
+  // Vertices of 52 bytes whose attribute of 8 bytes begins at byte 44: the array of the attribute ends 44
+  // bytes past them, but the shader reaches only to their end.
+  {
+    constexpr uint64_t appends = 0xd930a34f06ae16cfull;
+    const ShaderBufferResource vertices{{static_cast<u32>(base) + 44u, 52u << 16u, 100u,
+                                         static_cast<u32>(Prospero::BufferFormat::k16_16_16_16Float) << 12u}};
+    BufferResource attribute;
+    attribute.written = attribute.formatted = true;
+    attribute.max_byte_extent = 16;
+    auto position = attribute;
+    position.formatted = false;
+    position.max_byte_extent = 12;
+    auto counter = attribute;
+    counter.atomic = true;
+    Require(name, "stored end",
+            StoredEnd(appends, attribute, vertices, 5200) == 5156u && StoredEnd(appends, position, vertices, 5200) == 5160u &&
+                StoredEnd(appends, counter, vertices, 5200) == 0u && StoredEnd(appends, attribute, vertices, 5148) == 0u &&
+                StoredEnd(appends + 1u, attribute, vertices, 5200) == 0u,
+            "the bytes a shader leaves alone at the end of a buffer are wrong");
+  }
   DescribeBuffers(graphics, stages, reader, ranges);
   Require(name, "no buffers", ranges.empty(), "a stage without buffers got ranges");
 
@@ -308,7 +328,8 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
         };
         constexpr uint64_t window = uint64_t{1} << 40u;
         Require(name, "closed for a reader",
-                !open_after(window) && open_after(window) && !open_after(window + 1),
+                !open_after(window) && open_after(window) && !open_after(window + 1) &&
+                    open_after(window),
                 "the pages were not closed exactly once per draw window");
         context.closes_pages_ahead = closes;
       }
@@ -350,6 +371,23 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       const bool strip = draw_indices(0x42000, {0x00070007, 0x00070007}, {0x00010000, 0x00020002},
                                       Prospero::IndexType::kIndex16, 21);
       pages.HoldLateCloses(false);
+
+      // The check of buffers that a shader writes in part: a download finds bytes that changed though they
+      // should not have.
+      {
+        const auto address = base + 0x44000;
+        const auto wrong = cache.WrongParts();
+        (void)cache.ObtainBuffer(address, 0x100, true);
+        cache.ExpectUnwritten(address + 0x80, 0x80);
+        cache.ReadMemory(address, 0x100);
+        const auto unchanged = cache.WrongParts() - wrong;
+        (void)cache.ObtainBuffer(address, 0x100, true); // So that the GPU makes the fills.
+        for (u32 i = 0; i < 2; ++i) cache.FillBuffer(address + 0x80 * i, 4, 5, false);
+        cache.ExpectUnwritten(address + 0x80, 0x80);
+        cache.ReadMemory(address, 0x100);
+        Require(name, "written parts check", unchanged == 0 && cache.WrongParts() - wrong == 1,
+                "a write where none was expected went unnoticed, or bytes that kept their value did not");
+      }
       const char *setting = std::getenv("KYTY_LATE_CLOSES");
       Require(name, "late index pages", (bytes && strip) || (setting != nullptr && setting[0] == '0'),
               "the pages of the indices did not wait, so nothing was tested");
@@ -384,11 +422,16 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
 // Dispatches that other threads prepare, more than one run holds. Each stores its own word through a
 // descriptor of its own. In the last round one dispatch stores to the descriptor of a later one of the
 // same run, which was prepared before that store was recorded and has to follow the new address.
+// Each also adds a texel. Every fourth names a tile mode that does not exist and gets zero for it, no
+// matter which thread read its descriptor.
 void CheckDispatchRuns(VulkanHarness &vulkan) {
   constexpr const char *name = "DispatchRuns";
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
   constexpr uint64_t lists = base + 0x10000, tables = base + 0x80000, output = base + 0x100000;
-  constexpr u32 count = 150, rounds = 12, writer = 20, redirected = 100, spare = count;
+  constexpr uint64_t texture = base + 0x180000;
+  constexpr u32 count = 150, rounds = 12, writer = 20, redirected = 100, spare = count, texel = 0x10000;
+  const auto describes_nothing = [](u32 i) { return i % 4 == 0; };
+  static_assert(writer % 4 == 0 && redirected % 4 == 0);
 #if defined(_WIN32)
   _putenv_s("KYTY_READ_AHEAD", "1");
 #else
@@ -406,10 +449,13 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   std::memset(mapped, 0, size);
   LibKernel::Memory::InstallGpuResources(&context);
 
-  // s_load_dwordx4 s[4:7], s[0:1]; stores s2 there.
+  // s_load_dwordx4 s[4:7], s[0:1]; s_load_dwordx8 s[8:15], s[0:1], 0x20; stores s2 plus a texel.
   static const auto code = [] {
-    std::vector<u32> words{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeVop1(0x01, 1, 2),
-                           EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+    std::vector<u32> words{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeSmem0(0x03, 8, 0),
+                           EncodeSmem1(0x20, 125), EncodeVop1(0x01, 0, InlineU32(0)),
+                           EncodeVop1(0x01, 1, InlineU32(0)), EncodeMimg0(0x00, 1), EncodeMimg1(2, 0, 2),
+                           EncodeVop2(0x25, 1, 2, 2), EncodeMubuf0(0x1cu, 0, false, false),
+                           EncodeMubuf1(1, 1, 0)};
     AppendEnd(&words);
     return words;
   }();
@@ -421,8 +467,10 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   auto *runs = context.GetDrawRuns();
   Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
   const auto target = [](u32 i) { return output + i * step; };
+  std::fill_n(reinterpret_cast<u32 *>(texture), 0x400, texel);
   auto &prepared = PerfDiag::GetStats().dispatches_prepared;
-  prepared = 0;
+  auto &refused = PerfDiag::GetStats().textures_refused;
+  prepared = refused = 0;
   for (u32 round = 0; round < rounds; ++round) {
     const bool last = round + 1 == rounds;
     const auto value = [&](u32 i) {
@@ -439,6 +487,11 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
       words[1] = static_cast<u32>(at >> 32u);
       words[2] = 4;
       words[3] = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      words[8] = static_cast<u32>(texture >> 8u);
+      words[9] = static_cast<u32>(texture >> 40u) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u);
+      words[10] = 3u | 3u << 14u;
+      words[11] = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u) |
+                  (describes_nothing(i) ? 2u << 20u : 0u);
       const auto table = tables + i * step;
       list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
                                static_cast<u32>(table), static_cast<u32>(table >> 32u), value(i),
@@ -476,7 +529,8 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
         // What the writer and the redirected dispatch stored in the round before is still there.
         const bool elsewhere = last && (i == writer || i == redirected);
         const u32 expected = i == spare ? (last ? value(redirected) : 0u)
-                             : elsewhere ? (round - 1u) * 1000u + i + 1u : value(i);
+                             : elsewhere ? (round - 1u) * 1000u + i + 1u
+                                         : value(i) + (describes_nothing(i) ? 0u : texel);
         const auto got = actual[i * step / sizeof(u32)];
         Require(name, "stored words", got == expected,
                 "round " + std::to_string(round) + " dispatch " + std::to_string(i) + " expected " +
@@ -489,6 +543,7 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
               static_cast<unsigned long long>(by_threads), rounds * count);
   Require(name, "use", g_dispatch_runs == 0 ? by_threads == 0 : by_threads > rounds * count / 4,
           "other threads prepared hardly any dispatch, or did with the runs off");
+  Require(name, "refused textures", refused != 0, "no texture was refused, so nothing was tested");
   Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
           "a prepared dispatch differs from one prepared in order");
 

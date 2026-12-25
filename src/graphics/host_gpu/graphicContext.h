@@ -193,6 +193,8 @@ struct VulkanImageState {
 	vk::PipelineStageFlags2 pl_stage    = vk::PipelineStageFlagBits2::eAllCommands;
 	vk::AccessFlags2        access_mask = vk::AccessFlagBits2::eNone;
 	vk::ImageLayout         layout      = vk::ImageLayout::eUndefined;
+	// Last used by a guest dispatch; those are ordered by CommandBuffer::BeginCompute.
+	bool by_dispatch = false;
 };
 
 struct VulkanImage {

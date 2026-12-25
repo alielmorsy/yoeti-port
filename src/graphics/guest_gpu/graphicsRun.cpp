@@ -482,6 +482,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Wait);
 	// Only the label's own bytes can make this wait: other bytes on its page may stay on the GPU.
 	T value {};
 	LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(addr), &value, sizeof(value));
@@ -497,6 +498,9 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
                                                      uint32_t);
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
+	if (!signal) {
+		PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Semaphore);
+	}
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
@@ -855,6 +859,7 @@ bool GuestGpu::Process(Submission& submission) {
 
 	cp.BufferInit();
 	cp.ClearNeedsFlush();
+	PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Submission);
 	// The guest stored before it submitted.
 	m_renderer.GetBufferCache().EndDrawWindow();
 	m_renderer.GetBufferCache().ApplyHostStores();
@@ -1151,6 +1156,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		FinishCloses(packet, opcode);
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
+			PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
 		}
 		PerfDiag::g_cp_opcode = opcode;
 		if (read_ahead != nullptr) {

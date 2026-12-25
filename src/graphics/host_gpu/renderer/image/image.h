@@ -54,10 +54,13 @@ public:
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
+	// by_dispatch: for a guest dispatch. Two of them that write the image alike get no barrier here:
+	// where the guest orders them, the barrier between the dispatches covers images too.
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
-	                                   std::optional<ImageSubresourceRange> range);
+	                                   std::optional<ImageSubresourceRange> range,
+	                                   bool by_dispatch = false);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -225,6 +228,8 @@ private:
 namespace ImageOps {
 
 void                                 Validate(const ImageInfo& info);
+// Whether the device has images of this kind and size, with the usage that Image asks for.
+[[nodiscard]] bool                   Supported(GraphicContext& graphics, const ImageInfo& info);
 [[nodiscard]] Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element);
 
 } // namespace ImageOps

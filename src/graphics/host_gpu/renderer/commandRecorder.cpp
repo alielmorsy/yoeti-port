@@ -527,7 +527,8 @@ template <typename T>
 	X(vkCmdSetScissorWithCount)                                                                    \
 	X(vkCmdSetBlendConstants)                                                                      \
 	X(vkCmdSetColorWriteEnableEXT)                                                                 \
-	X(vkCmdBeginConditionalRenderingEXT)
+	X(vkCmdBeginConditionalRenderingEXT)                                                           \
+	X(vkCmdBeginDebugUtilsLabelEXT)
 
 // Serialized by value only (the second argument: whether the command ends a batch). The checkpoint
 // marker of vkCmdSetCheckpointNV is a value the driver never dereferences.
@@ -569,7 +570,8 @@ template <typename T>
 	X(vkCmdSetStencilWriteMask, false)                                                             \
 	X(vkCmdSetStencilReference, false)                                                             \
 	X(vkCmdSetAttachmentFeedbackLoopEnableEXT, false)                                              \
-	X(vkCmdSetCheckpointNV, false)
+	X(vkCmdSetCheckpointNV, false)                                                                 \
+	X(vkCmdEndDebugUtilsLabelEXT, false)
 
 // Pool calls: the worker may be recording into a buffer of the pool.
 #define KYTY_RECORD_POOL_HOOKS(X)                                                                  \
@@ -1202,6 +1204,25 @@ void VKAPI_PTR Hook_vkCmdSetColorWriteEnableEXT(VkCommandBuffer buffer, uint32_t
 		Unsupported();
 	}
 	g_real.vkCmdSetColorWriteEnableEXT(buffer, count, enables);
+}
+
+// --- Labels (KYTY_GPU_LABELS): one pair for each draw and dispatch.
+
+void VKAPI_PTR Hook_vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer             buffer,
+                                                 const VkDebugUtilsLabelEXT* label) {
+	if (IsRouted(buffer)) {
+		const auto   length = static_cast<uint32_t>(std::strlen(label->pLabelName) + 1u);
+		const size_t bytes  = ArrayBytes<VkDebugUtilsLabelEXT>(1) + ArrayBytes<char>(length);
+		if (label->pNext == nullptr && Fits(bytes)) {
+			Packet packet(bytes);
+			auto*  copy      = packet.Copy(label, 1);
+			copy->pLabelName = packet.Copy(label->pLabelName, length);
+			packet.Commit([=] { g_real.vkCmdBeginDebugUtilsLabelEXT(buffer, copy); });
+			return;
+		}
+		Unsupported();
+	}
+	g_real.vkCmdBeginDebugUtilsLabelEXT(buffer, label);
 }
 
 // ---- Install.

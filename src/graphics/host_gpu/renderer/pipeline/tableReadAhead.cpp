@@ -149,18 +149,21 @@ struct TableReadAhead::Shader {
 	std::atomic<const ResourcePlan*> plan {nullptr};
 	std::atomic<uint32_t>            user_data_count {0};
 	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
-	std::atomic<uint32_t>            misses {0}; // Up to MaxMisses.
+	std::atomic<uint32_t>            misses {0}; // Of the helper's results, up to MaxMisses.
+	std::atomic<uint32_t>            own_misses {0}; // Of what other threads read themselves.
 	uint32_t                         skips = 0; // Helper only.
 
 	// Either thread. A count lost between the two does no harm.
-	void Missed() {
+	static void Missed(std::atomic<uint32_t>& misses) {
 		const auto now = misses.load(std::memory_order_relaxed);
 		misses.store(std::min(now + 1u, MaxMisses), std::memory_order_relaxed);
 	}
-	void Hit() {
+	static void Hit(std::atomic<uint32_t>& misses) {
 		const auto now = misses.load(std::memory_order_relaxed);
 		misses.store(now - std::min(now, MissesPerHit), std::memory_order_relaxed);
 	}
+	void Missed() { Missed(misses); }
+	void Hit() { Hit(misses); }
 };
 
 struct TableReadAhead::Result {
@@ -524,6 +527,7 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 bool TableReadAhead::TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
                                const SrtRuntime& runtime, Snapshot& resources,
                                Specialization& specialization, Origin& read, uint64_t* hash) {
+	taker.rejected = nullptr;
 	return !m_check &&
 	       TakeResult<false>(place, taker, plan, runtime, resources, specialization, &read, hash);
 }
@@ -540,7 +544,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 	    runtime.user_data.size() > std::size(Result {}.user_data)) [[unlikely]] {
 		return false;
 	}
-	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++taker.skips % RetryInterval != 0)
+	if (shader->own_misses.load(std::memory_order_relaxed) >= MaxMisses && ++taker.skips % RetryInterval != 0)
 	    [[unlikely]] {
 		return false;
 	}
@@ -562,8 +566,12 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 	IR::t_srt_readbacks.missing = last_missing;
 	IR::t_scratch_plan          = last_plan;
 	if (!good || !result.heaps.empty()) [[unlikely]] {
-		shader->Missed();
+		Shader::Missed(shader->own_misses);
 		return false;
+	}
+	// The GPU thread will not come to the helper's result any more.
+	if (auto* rejected = std::exchange(taker.rejected, nullptr); rejected != nullptr) {
+		rejected->Missed();
 	}
 
 	read.Clear();
@@ -610,7 +618,7 @@ void TableReadAhead::NoteUse(Origin& read, bool used) {
 		return; // The helper's, which TakeResult counted.
 	}
 	if (auto* shader = FindShader(base, false); shader != nullptr) [[likely]] {
-		used ? shader->Hit() : shader->Missed();
+		used ? Shader::Hit(shader->own_misses) : Shader::Missed(shader->own_misses);
 	}
 }
 
@@ -720,7 +728,8 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	}
 	if constexpr (!GpuThread) {
 		if (!taken) [[unlikely]] {
-			// The GPU thread comes to the same end, and counts it.
+			// The GPU thread comes to the same end, and counts it, unless ReadHere finds another result.
+			taker.rejected = result->shader;
 			m_keys[slot].store(key, std::memory_order_release);
 			return false;
 		}

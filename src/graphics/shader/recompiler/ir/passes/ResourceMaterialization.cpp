@@ -9,12 +9,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <numeric>
+#include <ranges>
+#include <set>
+#include <string>
 #include <unordered_set>
 #include <vector>
 #define XXH_INLINE_ALL
@@ -30,11 +38,28 @@ uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferRes
 	return size;
 }
 
+bool FirstBadDescriptor(uint64_t shader_hash, uint64_t place, std::string_view reason, int line) {
+	static std::mutex mutex;
+	static std::map<std::pair<std::string_view, int>, std::set<std::pair<uint64_t, uint64_t>>> seen;
+	constexpr size_t       MaxReports = 16;
+	const std::scoped_lock lock {mutex};
+	auto&                  places = seen[{reason, line}];
+	return places.size() < MaxReports && places.emplace(shader_hash, place).second;
+}
+
 namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+// Set while every key of a table is offered; where that fails, the selectors are read.
+thread_local bool        t_offers_all_keys = false;
+thread_local std::string t_offer_failure; // Why it failed last.
+
 bool SpecializationFail(std::string_view message) {
+	if (t_offers_all_keys) {
+		t_offer_failure = message;
+		return false;
+	}
 	if (t_srt_readbacks.missing != nullptr) return false; // A probe's zeros may make no sense.
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
@@ -126,6 +151,51 @@ bool ValidImageDescriptor(const DescriptorValue& descriptor, bool r128 = false) 
 	return base_level <= last_level;
 }
 
+// Whether no instruction of the image can use the format, which BuildResourceSpecialization would
+// reject. Some formats can be used, but not from a table.
+bool UnusableImageFormat(const ImageResource& image, const DescriptorValue& descriptor, bool table) {
+	const auto format =
+	    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+	const auto numeric_class =
+	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
+	if (Prospero::IsFmaskTextureFormat(format)) return table;
+	if (image.atomic) {
+		return !IsSupportedAtomicImageFormat(format, image.atomic64) &&
+		       !DropsAtomicUpdates(image, format);
+	}
+	if (image.resource_class == ImageResourceClass::Storage) {
+		return RawSignedStorageFormat(image, format) == Prospero::BufferFormat::kInvalid &&
+		       (numeric_class == Prospero::TextureNumericClass::Sint ||
+		        numeric_class == Prospero::TextureNumericClass::Unsupported);
+	}
+	return numeric_class == Prospero::TextureNumericClass::Unsupported ||
+	       (table && format == Prospero::BufferFormat::k11_11_10UNorm) ||
+	       (image.depth_compare && numeric_class != Prospero::TextureNumericClass::Float);
+}
+
+// What a shader loads but does not use may be anything, so its words are not worth ending the game.
+// A probe, as on other threads, keeps them and fails later, which leaves the stage to the GPU thread.
+bool CanReplace(const ResourcePlan& program, std::string_view kind, uint32_t index,
+                const DescriptorValue& descriptor, std::string_view reason) {
+	if (t_srt_readbacks.missing != nullptr) return false;
+	if (FirstBadDescriptor(program.shader_hash, index, reason)) {
+		const auto message = fmt::format(
+		    "GPU: shader 0x{:016x} (stage {}) has a {} that is not supported, {}: {}={} descriptor={:08x}, "
+		    "read directly\n",
+		    program.shader_hash, static_cast<uint32_t>(program.stage), kind, reason, kind, index,
+		    fmt::join(descriptor.dwords, ","));
+		std::fputs(message.c_str(), stderr);
+	}
+	return true;
+}
+
+void ReplaceBadTexture(const ResourcePlan& program, uint32_t index, DescriptorValue& descriptor,
+                       std::string_view reason) {
+	if (CanReplace(program, "texture", index, descriptor, reason)) descriptor.dwords.fill(0u);
+}
+
+constexpr std::string_view UnusableFormat = "bound as null for its format";
+
 uint32_t DescriptorImageSwizzle(const DescriptorValue& descriptor) {
 	return descriptor.dwords[3] & 0xfffu;
 }
@@ -145,21 +215,22 @@ Prospero::BufferFormat ImageConversionFormat(Prospero::BufferFormat format) {
 	                                                      : Prospero::BufferFormat::kInvalid;
 }
 
-bool ValidatePackedUnormSampling(const ResourcePlan& program, const ResourceSnapshot& snapshot,
-                                 uint32_t image_index) {
+// Whether bilinear filtering of the packed texels, which the shader does, gives what the guest samples.
+bool CanSamplePackedUnorm(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                          uint32_t image_index) {
 	ShaderTextureResource texture;
 	std::copy_n(snapshot.images[image_index].dwords.begin(), std::size(texture.fields),
 	            texture.fields);
 	if (texture.Type() != Prospero::ImageType::kColor2D ||
 	    texture.BaseLevel() != texture.LastLevel() || texture.MinLod() != 0u ||
 	    texture.CornerSample()) {
-		return SpecializationFail("packed UNorm sampling requires a centered, single-mip 2D image");
+		return false;
 	}
 	for (const auto& pair: program.info.sampled_pairs) {
 		if (pair.image != image_index) continue;
 		if (pair.sampler >= snapshot.samplers.size() ||
 		    program.descriptor_sources[program.info.samplers[pair.sampler].source].indirect_descriptor) {
-			return SpecializationFail("packed UNorm sampling requires a direct sampler");
+			return false;
 		}
 		ShaderSamplerResource sampler;
 		std::copy_n(snapshot.samplers[pair.sampler].dwords.begin(), std::size(sampler.fields),
@@ -171,9 +242,7 @@ bool ValidatePackedUnormSampling(const ResourcePlan& program, const ResourceSnap
 		    sampler.ForceUnormCoords() || sampler.MaxAnisoRatio() != 0u ||
 		    sampler.FilterMode() != 0u || sampler.MinLod() != 0u || sampler.ForceSrgb() ||
 		    sampler.TruncCoord() || (sampler.fields[0] & (1u << 19u)) != 0u) { // MC_COORD_TRUNC
-			return SpecializationFail(fmt::format(
-			    "packed UNorm image {} requires normalized bilinear clamp sampling (sampler {})",
-			    image_index, pair.sampler));
+			return false;
 		}
 	}
 	return true;
@@ -247,6 +316,58 @@ bool BufferWriteOverlaps(const BufferResource& resource, const DescriptorValue& 
 	return begin != 0u && size != 0u && std::ranges::any_of(reads, [&](const auto& read) {
 		return read.second != 0u && read.first < begin + size && begin < read.first + read.second;
 	});
+}
+
+// KYTY_FULL_SELECTOR: 0 reads the GPU-written selectors of every table, 1 offers all entries where that is
+// known to be right, 2 reads the selectors as well and compares what they select.
+int FullSelectorMode() {
+	static const int mode = [] {
+		const auto* value = std::getenv("KYTY_FULL_SELECTOR");
+		return value == nullptr ? 1 : std::atoi(value);
+	}();
+	return mode;
+}
+
+// Two shaders of Ghost of Yotei light tiles of the picture. Bits 16 to 20 of a tile's entry select its
+// material's descriptors, and other shaders have only just written the entries and their number, so
+// reading them back stops the queues for the GPU's work of most of a frame. The tables lie in the shaders'
+// own constants and have room for exactly the 32 keys: in 0xb3d44f44c92a0005 images at 0x10, 0x410, 0x830
+// and 0xc30 and buffers at 0x1030, up to matrices at 0x1230; in 0x12c40decbd5c454c buffers at 0x30, up to
+// a constant at 0x230.
+bool HasFullSelectors(const ResourcePlan& program) {
+	return std::ranges::find(g_full_selector_shaders, program.shader_hash) != g_full_selector_shaders.end();
+}
+
+bool OffersAllKeys(const DescriptorSource::IndirectDescriptor& indirect) {
+	if (!t_offers_all_keys || !indirect.selector || indirect.workgroup_axis == UINT32_MAX) return false;
+	const auto& selector = *indirect.selector;
+	return std::min(selector.bit_mask, selector.maximum) <= 31u && selector.byte_ranges.empty() && !selector.bitset && !selector.rows &&
+	       !selector.ranks && !indirect.pointer_table && indirect.sources.empty();
+}
+
+// Prepares an entry that no key may select: the game leaves old bytes in those it does not use, which can
+// still look like a buffer. Unmapped ones bind null. One for writing where a texture lies might replace
+// that with the bytes of the memory, so then the selectors have to tell.
+bool OfferBuffer(DescriptorValue& value, const BufferResource& resource, const SrtRuntime& runtime) {
+	ShaderBufferResource descriptor;
+	if (!DecodeBufferDescriptor(value, descriptor)) return false;
+	const auto address = descriptor.Base48();
+	const auto size    = BufferBindingSize(resource, descriptor);
+	if (address == 0u || size == 0u) return true;
+	if (!runtime.can_bind_unreached(address, size, false)) {
+		if (runtime.can_bind_unreached(address, 1u, false)) {
+			return SpecializationFail("an entry reaches past mapped memory");
+		}
+		value.dwords.fill(0u);
+		return true;
+	}
+	return !(resource.written || resource.atomic) || runtime.can_bind_unreached(address, size, true) ||
+	       SpecializationFail("an entry for writing lies on a texture");
+}
+
+void OfferImage(DescriptorValue& value, const SrtRuntime& runtime) {
+	const auto address = (uint64_t {value.dwords[1] & 0xffu} << 40u) | (uint64_t {value.dwords[0]} << 8u);
+	if (address != 0u && !runtime.can_bind_unreached(address, 1u, false)) value.dwords.fill(0u);
 }
 
 bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource) {
@@ -342,7 +463,7 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 
 bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                          const DescriptorValue& material_value, const SrtRuntime& runtime,
-                         std::vector<uint32_t>& keys) {
+                         std::vector<uint32_t>& keys, bool offers_all = false) {
 	const auto* selector = &*indirect.selector;
 	keys.clear();
 	const auto read_selector = [&](uint64_t base, uint64_t size, uint64_t offset,
@@ -390,7 +511,11 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		}
 		return true;
 	};
-	if (selector->rows) {
+	if (offers_all) {
+		// Those the selectors can hold, before they are limited below.
+		for (uint32_t field = 0; field <= std::min(selector->bit_mask, selector->maximum); ++field)
+			keys.push_back(field << selector->bit_offset);
+	} else if (selector->rows) {
 		const auto& rows = *selector->rows;
 		DescriptorValue count_value;
 		ShaderBufferResource counts, material;
@@ -646,6 +771,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
+	const bool offers_all = OffersAllKeys(indirect);
 	auto* selector_keys = selector != nullptr
 	    ? &PlanScratch(program).selector_keys[program.selector_groups[source_index]] : nullptr;
 	auto& keys = selector_keys != nullptr ? selector_keys->values : PlanScratch(program).material_keys;
@@ -898,7 +1024,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else {
 			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) return false;
+				auto& selected = selector_keys->selected;
+				selected.clear();
+				if (offers_all && FullSelectorMode() == 2 &&
+				    !ResolveSelectorKeys(program, indirect, material_value, runtime, selected)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys, offers_all)) return false;
 				selector_keys->resolved = true;
 			}
 		}
@@ -940,8 +1070,34 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return false;
 		}
-		if (!normalize(candidate))
-			return normalization_failed(table_offset, key, indirect.table_stride, "key");
+		const auto read = candidate;
+		if (!normalize(candidate)) {
+			if (!offers_all) return normalization_failed(table_offset, key, indirect.table_stride, "key");
+			candidate.dwords.fill(0u); // A selected one would fail without the offer too.
+		}
+		if (offers_all) [[unlikely]] {
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+				if (!OfferBuffer(candidate, program.info.buffers[resource_index], runtime)) return false;
+			} else if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+				OfferImage(candidate, runtime);
+			}
+			auto& stats = g_full_selector;
+			stats.entries++;
+			stats.nulls += candidate.dwords[0] == 0u && (candidate.dwords[1] & 0xffffu) == 0u ? 1u : 0u;
+			if (std::ranges::binary_search(selector_keys->selected, key)) {
+				// What the shader gets when only the selected entries are read.
+				auto wanted = read;
+				stats.compared++;
+				if (!normalize(wanted) || wanted != candidate) {
+					stats.wrong++;
+					std::fprintf(stderr, "KYTY_FULL_SELECTOR: wrong entry %u of resource %u, shader 0x%016llx: "
+					             "%08x,%08x,%08x,%08x instead of %08x,%08x,%08x,%08x\n", key, resource_index,
+					             static_cast<unsigned long long>(program.shader_hash), candidate.dwords[0],
+					             candidate.dwords[1], candidate.dwords[2], candidate.dwords[3], read.dwords[0],
+					             read.dwords[1], read.dwords[2], read.dwords[3]);
+				}
+			}
+		}
 		uint32_t ordinal = 0;
 		if (entry == 0 && !byte_keys) {
 			descriptors[resource_index] = candidate;
@@ -1039,6 +1195,24 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		    (base.atomic && base.resource_class != ImageResourceClass::Storage)) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
 		}
+		const auto is_sampled = [&] {
+			return std::ranges::any_of(program.info.sampled_pairs,
+			                           [&](const auto& pair) { return pair.image == i; });
+		};
+		const bool storage = base.resource_class == ImageResourceClass::Storage;
+		const bool direct  = image.indirect_root == ImageResource::NoIndirectImage;
+		const auto format =
+		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+		const bool packed = !storage && format == Prospero::BufferFormat::k11_11_10UNorm;
+		const bool bound  = !NullImageDescriptor(descriptor);
+		if (bound && Prospero::IsFmaskTextureFormat(format) &&
+		    (storage || base.depth_compare || !direct || is_sampled())) [[unlikely]] {
+			ReplaceBadTexture(program, i, snapshot.images[i], "bound as null, only a load reads FMASK");
+		} else if (bound && packed && direct && is_sampled() && !CanSamplePackedUnorm(program, snapshot, i))
+		    [[unlikely]] {
+			ReplaceBadTexture(program, i, snapshot.images[i],
+			                  "bound as null, packed UNorm needs one level and bilinear clamp sampling");
+		}
 		image.mip_count = ImageMipCount(base, descriptor);
 		// A null T# reads zero; it keeps the dimension and cube its instructions declare.
 		if (NullImageDescriptor(descriptor)) {
@@ -1057,21 +1231,15 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		image.dimension = descriptor_dimension;
 		image.cube      = DescriptorIsCube(descriptor);
-		const auto format =
-		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
 		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64) &&
 		    !DropsAtomicUpdates(base, format)) {
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));
 		}
-		const bool storage      = base.resource_class == ImageResourceClass::Storage;
-		image.fmask             = Prospero::IsFmaskTextureFormat(format);
+		image.fmask = Prospero::IsFmaskTextureFormat(format);
 		if (image.fmask) {
-			if (storage || base.depth_compare ||
-			    image.indirect_root != ImageResource::NoIndirectImage ||
-			    std::ranges::any_of(program.info.sampled_pairs,
-			                        [&](const auto& pair) { return pair.image == i; })) {
+			if (storage || base.depth_compare || !direct || is_sampled()) {
 				return SpecializationFail("FMASK requires a direct image load");
 			}
 		}
@@ -1107,13 +1275,14 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm : Prospero::RemapTextureFormat(format));
-		if (!storage && format == Prospero::BufferFormat::k11_11_10UNorm) {
-			if (image.indirect_root != ImageResource::NoIndirectImage) {
+		if (packed) {
+			if (!direct) {
 				return SpecializationFail("packed UNorm sampling requires a direct image");
 			}
-			if (std::ranges::any_of(program.info.sampled_pairs,
-			                       [&](const auto& pair) { return pair.image == i; }) &&
-			    !ValidatePackedUnormSampling(program, snapshot, i)) return false;
+			if (is_sampled() && !CanSamplePackedUnorm(program, snapshot, i)) {
+				return SpecializationFail("packed UNorm sampling requires a centered, single-mip 2D "
+				                          "image and a direct, normalized bilinear clamp sampler");
+			}
 		}
 		if (storage) {
 			if (raw_sint_storage || base.atomic) {
@@ -1193,7 +1362,6 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
 		}
-		const auto& image_class = specialization.images[exemplar];
 		const auto& base = program.info.images[root_index];
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
@@ -1216,23 +1384,13 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return !sliced &&
 			       (dimension == Decoder::ImageDimension::Dim2D || dimension == base.dimension);
 		};
-		const bool leading_coordinates = (base.dimension == Decoder::ImageDimension::Dim2D ||
-		                                  base.dimension == Decoder::ImageDimension::Dim3D) &&
-		    leading(image_class.dimension, snapshot.images[exemplar]) &&
+		const bool only_coordinates = (base.dimension == Decoder::ImageDimension::Dim2D ||
+		                               base.dimension == Decoder::ImageDimension::Dim3D) &&
 		    OnlyCoordinates(program, root_index);
-		for (uint32_t candidate = 0; candidate < specialization.images.size(); candidate++) {
-			auto& image = specialization.images[candidate];
-			if (image.indirect_root != root_index) {
-				continue;
-			}
-			if (NullImageDescriptor(snapshot.images[candidate])) {
-				image.numeric_class     = image_class.numeric_class;
-				image.dimension         = image_class.dimension;
-				image.mip_count         = image_class.mip_count;
-				image.conversion_format = image_class.conversion_format;
-				image.shader_swizzle    = image_class.shader_swizzle;
-				image.cube              = image_class.cube;
-			}
+		// Whether the shader can take the place of the candidate for the one its code is made for.
+		const auto fits = [&](uint32_t made_for, uint32_t candidate) {
+			const auto& image_class = specialization.images[made_for];
+			const auto& image       = specialization.images[candidate];
 			const bool same_coordinates = image.dimension == image_class.dimension &&
 			                              image.cube == image_class.cube;
 			const bool unfiltered_coordinates = base.unfiltered_access_only &&
@@ -1240,15 +1398,55 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    !image.cube && !image_class.cube && is_1d_or_2d(image.dimension) &&
 			    is_1d_or_2d(image_class.dimension);
 			const bool prefix_coordinates =
-			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
-			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
-			     !unfiltered_coordinates && !prefix_coordinates) ||
-			    image.conversion_format != image_class.conversion_format ||
-			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
-				return SpecializationFail(
-				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
-				                program.info.images[root_index].first_use_pc));
+			    only_coordinates && leading(image_class.dimension, snapshot.images[made_for]) &&
+			    leading(image.dimension, snapshot.images[candidate]);
+			return (same_coordinates || (is_2d(image.dimension) && is_2d(image_class.dimension)) ||
+			        unfiltered_coordinates || prefix_coordinates) &&
+			       image.conversion_format == image_class.conversion_format &&
+			       (storage_swizzle || image.shader_swizzle == image_class.shader_swizzle);
+		};
+		const auto is_candidate = [&](uint32_t index) {
+			return specialization.images[index].indirect_root == root_index &&
+			       !NullImageDescriptor(snapshot.images[index]);
+		};
+		const auto all = std::views::iota(0u, static_cast<uint32_t>(specialization.images.size()));
+		const auto is_misfit = [&](uint32_t index) {
+			return is_candidate(index) && !fits(exemplar, index);
+		};
+		if (std::ranges::any_of(all, is_misfit)) [[unlikely]] {
+			if (t_srt_readbacks.missing != nullptr) return false;
+			// The few that do not fit the others are what the game left in unused entries. The first may be
+			// one of them.
+			constexpr int MaxTried = 16;
+			int           tried    = 0;
+			ptrdiff_t     most     = 0;
+			for (const auto index: all) {
+				if (!is_candidate(index) || tried++ >= MaxTried) continue;
+				const auto fitting = std::ranges::count_if(
+				    all, [&](uint32_t other) { return is_candidate(other) && fits(index, other); });
+				if (fitting > most) {
+					most     = fitting;
+					exemplar = index;
+				}
 			}
+			for (const auto index: all) {
+				if (is_misfit(index)) {
+					ReplaceBadTexture(program, index, snapshot.images[index],
+					                  "bound as null, it does not fit the others of its table");
+				}
+			}
+		}
+		const auto image_class = specialization.images[exemplar];
+		for (const auto index: all) {
+			auto& image = specialization.images[index];
+			if (image.indirect_root != root_index || !NullImageDescriptor(snapshot.images[index])) continue;
+			image.numeric_class     = image_class.numeric_class;
+			image.dimension         = image_class.dimension;
+			image.mip_count         = image_class.mip_count;
+			image.conversion_format = image_class.conversion_format;
+			image.shader_swizzle    = image_class.shader_swizzle;
+			image.cube              = image_class.cube;
+			image.skip_degamma      = false;
 		}
 	}
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
@@ -1721,8 +1919,48 @@ bool ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
 	return good && !heap.asked && missing.empty();
 }
 
+static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
+                        ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	// Without can_bind_unreached, as for the reads ahead, only the selected entries can be told apart.
+	if (HasFullSelectors(program) && runtime.can_bind_unreached != nullptr && FullSelectorMode() != 0)
+	    [[unlikely]] {
+		t_offers_all_keys = true;
+		const bool good   = Materialize(program, runtime, snapshot, specialization);
+		t_offers_all_keys = false;
+		const auto* missing = t_srt_readbacks.missing;
+		if (missing != nullptr && !missing->empty()) return false; // The caller waits and comes again.
+		(good ? g_full_selector.offered : g_full_selector.refused)++;
+		if (good) return true;
+		static std::atomic<uint32_t> reports {0};
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 8u) {
+			std::fprintf(stderr, "KYTY_FULL_SELECTOR: shader 0x%016llx waits for its selectors: %s\n",
+			             static_cast<unsigned long long>(program.shader_hash), t_offer_failure.c_str());
+		}
+	}
+	return Materialize(program, runtime, snapshot, specialization);
+}
+
+void PrintFullSelectors(std::FILE* out, uint64_t frames) {
+	const auto per_frame = [&](std::atomic<uint64_t>& count) {
+		return static_cast<double>(count.exchange(0, std::memory_order_relaxed)) /
+		       static_cast<double>(std::max<uint64_t>(frames, 1u));
+	};
+	auto&      stats    = g_full_selector;
+	const auto compared = stats.compared.exchange(0, std::memory_order_relaxed);
+	const auto offered  = per_frame(stats.offered), refused = per_frame(stats.refused);
+	const auto entries = per_frame(stats.entries), nulls = per_frame(stats.nulls);
+	std::fprintf(out,
+	             "  FULL_SELECTOR per frame: %.2f materialized without the GPU's selectors, %.2f had to read them | "
+	             "entries offered %.1f, null %.1f | compared %llu, wrong %llu in all\n",
+	             offered, refused, entries, nulls, static_cast<unsigned long long>(compared),
+	             static_cast<unsigned long long>(stats.wrong.load(std::memory_order_relaxed)));
+}
+
+static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
+                        ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
@@ -1749,7 +1987,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	if (runtime.indirect_args_address != 0u) {
 		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
 			if (!WalkedActive(program, source) ||
-			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
+			    !uses_workgroup_count(program.descriptor_sources[source]) ||
+			    (FullSelectorMode() != 2 &&
+			     OffersAllKeys(*program.descriptor_sources[source].indirect_descriptor))) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
@@ -1897,6 +2137,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				             DescriptorImageSwizzle(value) == 0u) ||
 				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
 					        value.dwords.fill(0u);
+				        else if (UnusableImageFormat(image, value, true)) [[unlikely]]
+					        ReplaceBadTexture(program, i, value, UnusableFormat);
 				        return true;
 			        })) {
 				return resource_failed("image", i, image.source, snapshot.images.size());
@@ -1909,6 +2151,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if (!WalkedImageActive(program, i) ||
 			    !ValidImageDescriptor(snapshot.images[i], image.r128)) {
 				snapshot.images[i].dwords.fill(0);
+			}
+			if (!NullImageDescriptor(snapshot.images[i]) &&
+			    UnusableImageFormat(image, snapshot.images[i], false)) [[unlikely]] {
+				ReplaceBadTexture(program, i, snapshot.images[i], UnusableFormat);
 			}
 		}
 	}
@@ -1943,8 +2189,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			// primary/secondary bias; linear mip snapping is not implemented.
 			if (filter > 2u || (filter != 0u && (control & 0xfffffu) != 0u) ||
 			    (filter == 2u && perf_mip != 0u)) {
-				return SpecializationFail(
-				    "explicit-LOD gather requires None, unbiased Point, or unbiased Linear without mip snapping");
+				auto& words = snapshot.samplers[i].dwords;
+				if (!CanReplace(program, "sampler", i, snapshot.samplers[i],
+				                "the gather takes the base level")) return false;
+				words[1] &= ~(15u << 24u);
+				words[2] &= ~(3u << 26u | 0xfffffu);
 			}
 		}
 	}

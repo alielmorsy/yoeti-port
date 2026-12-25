@@ -32,6 +32,14 @@ inline const bool g_lookup_tables = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// The image table of a new frame takes over the copy of an older one, also if their sizes differ a
+// little, with KYTY_HEAP_MOVES=1; 2 also compares every slot of a copy that moved with its table and
+// counts those that are wrong. Off until a game run with 2 has shown none. Not constant for the tests.
+inline int g_heap_moves = [] {
+	const char* value = std::getenv("KYTY_HEAP_MOVES");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+
 // Direct dispatches that follow each other are noted like draws (DrawRuns), and other threads find
 // their shaders and tables. KYTY_DISPATCH_RUNS=0 turns that off, 2 finds them again on the GPU thread
 // and counts the results that differ. Not constant for the tests, nor is the next one.

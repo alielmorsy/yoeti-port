@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -34,6 +35,11 @@ struct TextureBinding {
 void DescribeBuffers(const GraphicContext&                      graphics,
                      std::span<const ShaderStageRuntime* const> stages,
                      const ShaderStageRuntime& stage, std::vector<ShaderBufferRange>& ranges);
+
+// The bytes of a written buffer, from its start, that the shader can reach; 0 if that is not known to be
+// less than the whole.
+[[nodiscard]] uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
+                                 const ShaderBufferResource& descriptor, uint64_t size);
 
 struct PreparedBindings {
 	struct BufferSource {
@@ -104,6 +110,11 @@ template <typename T>
 	std::memcpy(&result, value.dwords.data(), sizeof(result));
 	return result;
 }
+
+// Reports a descriptor that ResolveTexture refused. now is what guest memory holds in its place, if known.
+void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view reader,
+                      const ShaderRecompiler::IR::DescriptorValue& used, const Common::CheckFailed& check,
+                      bool unsupported, const ShaderRecompiler::IR::DescriptorValue* now);
 
 [[nodiscard]] bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor,
                                                    bool r128 = false);

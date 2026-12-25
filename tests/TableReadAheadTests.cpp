@@ -1007,6 +1007,42 @@ void TestReadHere() {
 	Check(tries(true) > 40u && tries(true) == 64u, "a shader whose results are used again was not read");
 }
 
+// The helper leaves a shader alone whose tables change after it read them, also if other threads read
+// them again in time.
+void TestHelperMissesBesideReads() {
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	const auto commands = Dispatches(64);
+	const auto stored   = commands.Store();
+	constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+	TableReadAhead::Taker             taker;
+	const auto run = [&](uint32_t records) {
+		const auto list  = ahead.Submit(0, stored);
+		const auto stage = Await(ahead).read;
+		ahead.Begin(list.get());
+		for (uint32_t i = 0; i < 64u; ++i) {
+			Guest::Write(Table(i) + 8u, std::array {records});
+			const std::array user_data {static_cast<uint32_t>(Table(i)), static_cast<uint32_t>(Table(i) >> 32u)};
+			auto             runtime = DirectRuntime(user_data, ShaderA);
+			runtime.workgroup_counts = groups;
+			TableReadAhead::Origin read;
+			Taken                  taken;
+			const TableReadAhead::Place place {list.get(), commands.work[i]};
+			Check(!ahead.TakeAhead(place, taker, plan, runtime, taken.resources, taken.specialization, read) &&
+			          ahead.ReadHere(taker, plan, runtime, taken.resources, taken.specialization, read) &&
+			          ahead.Holds(read),
+			      "a table that changed was not read again");
+			ahead.NoteUse(read, true);
+		}
+		ahead.End(true);
+		return stage;
+	};
+	Check(run(1001u) == 64u && run(1002u) <= 4u, "the helper went on reading what nobody can use");
+}
+
 // In a list the GPU thread is already working on, the next few dispatches are left to it.
 void TestLead() {
 	Guest::Reset();
@@ -1291,6 +1327,7 @@ int main() {
 	TestTakenAhead();
 	TestTakenWithoutStamp();
 	TestReadHere();
+	TestHelperMissesBesideReads();
 	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestRoom();

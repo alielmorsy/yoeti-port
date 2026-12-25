@@ -341,6 +341,9 @@ private:
 	[[nodiscard]] ImageId ReleaseStencil(ImageId plane);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
+	// Whether a new image can be made of a texture and filled. With other, an image over its whole range
+	// may serve it instead.
+	[[nodiscard]] bool CanCreate(const ImageInfo& info, bool other);
 	void ConfigureGarbageCollectionBudget(uint64_t available_budget);
 
 	// Caller holds m_lock. With unlocked_copy, m_lock is released while the guest bytes are copied

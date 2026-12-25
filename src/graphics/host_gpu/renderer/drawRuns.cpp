@@ -139,9 +139,12 @@ void DrawRuns::CollectCounts() {
 void DrawRuns::CloseForReaders(uint64_t window) {
 	// As often as the GPU thread uploads for them. More often would only make the guest's stores fault
 	// again.
-	if (m_closed_window.exchange(window, std::memory_order_relaxed) == window) {
-		return;
-	}
+	auto before = m_closed_before.load(std::memory_order_relaxed);
+	do {
+		if (window < before) {
+			return; // Also for a thread that comes late with an earlier window.
+		}
+	} while (!m_closed_before.compare_exchange_weak(before, window + 1u, std::memory_order_relaxed));
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	// Off its core this thread would keep the others waiting for its locks.
 	if (Common::Thread::SetCurrentPriorityHighest()) [[likely]] {

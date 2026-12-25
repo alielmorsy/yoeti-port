@@ -70,6 +70,7 @@ public:
 
 	class List;
 	struct Reader;
+	struct Shader;
 
 	// Where a draw or dispatch stands in the lists, which with the stage names its results.
 	struct Place {
@@ -89,6 +90,8 @@ public:
 		uint64_t            known_base = 0;
 		std::shared_ptr<Reader> reader; // Scratch of ReadHere, from its first call on.
 		uint32_t                skips = 0; // Of ReadHere, for shaders with many misses.
+		// Of the helper's result that the last TakeAhead turned down, if it did.
+		Shader*                 rejected = nullptr;
 	};
 
 	// check: the GPU thread also does the work itself and compares. Other threads that take results
@@ -192,7 +195,6 @@ private:
 		TableReadAhead&                        owner;
 		ShaderRecompiler::IR::ImageHeapSource* source = nullptr;
 	};
-	struct Shader;
 	struct Result;
 	struct Registers;
 	struct Log;

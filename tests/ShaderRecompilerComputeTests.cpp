@@ -442,6 +442,7 @@ struct ImageHeapTestAccess {
   }
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
+  static uint64_t WrongSlots(const ImageHeap &heap) { return heap.m_wrong; }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
   }
@@ -655,6 +656,8 @@ struct RenderExecutorTestAccess {
       uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
     return executor.TryConsumeComputeFill(input, command, x, y, z, mode);
   }
+
+  static size_t KnownRefusals(const RenderExecutor &executor) { return executor.m_known_refusals.size(); }
 
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
                                          const ShaderComputeInputInfo &input,
@@ -3072,6 +3075,15 @@ public:
 
     Require(name, "queue order", stalled([] { CommandRecorder::SyncQueue(); }),
             "another queue call could overtake a submission");
+
+    Require(name, "labels", !stalled([&] {
+              std::string text = "a label";
+              const vk::DebugUtilsLabelEXT label{.pLabelName = text.c_str()};
+              scheduler.Current().Handle().beginDebugUtilsLabelEXT(&label);
+              text.assign(text.size(), '?');
+              scheduler.Current().Handle().endDebugUtilsLabelEXT();
+            }),
+            "a label waited for the ring");
 
     // The ring holds 32 MiB.
     Require(name, "full ring", stalled([&] {
@@ -7374,6 +7386,132 @@ public:
       Require(name, "unmapped descriptor", !textures.IsRegionRegistered(texture(23), 0x1000u),
               "a descriptor over unmapped memory was resolved");
 
+      // Words that describe no texture, as the guest leaves them in slots that no shader reads, or as
+      // they are while it writes them. Each binds null and names the check it failed, in a table and
+      // on its own, and the slot works again once the guest writes a texture there.
+      const auto junk = [&](uint32_t word, uint32_t clear, uint32_t set, Format format = Format::k8_8_8_8UNorm) {
+        auto words = descriptor(26, format);
+        words[word] = (words[word] & ~clear) | set;
+        return words;
+      };
+      const auto tile = [](uint32_t mode) { return mode << 20u; };
+      const auto volume_type = static_cast<uint32_t>(Prospero::ImageType::kColor3D) << 28u;
+      auto depth_blocks = junk(3, 0, tile(0x18) | (1u << 16u), Format::kBc1UNorm);
+      depth_blocks[5] = 1u << 4u;
+      auto large = junk(2, 0, 0x0fffcfffu, Format::k32_32_32_32Float);
+      large[1] |= 3u << 30u;
+      auto misaligned = junk(0, 0, 1u);
+      misaligned[2] = 255u | (255u << 14u);
+      misaligned[3] |= tile(5);
+      const std::array bad{junk(3, 0, tile(2)), junk(3, 0, tile(0x1f)), junk(3, 0xfu << 28u, volume_type | tile(1)),
+                           depth_blocks, misaligned, large, junk(4, 0, 853u << 16u),
+                           junk(1, 0, 2096u << 8u)};
+      for (uint32_t i = 0; i < bad.size(); ++i) {
+        const auto at = "junk " + std::to_string(i);
+        auto alone = sampled;
+        alone.numeric_class = Prospero::TextureNumericClass::Float;
+        alone.resource_class = IR::ImageResourceClass::Sampled;
+        alone.read = true;
+        const auto binding = executor.ResolveTexture(alone, {.dwords = bad[i], .dword_count = 8u});
+        Require(name, at.c_str(),
+                !binding.image_id && !binding.image_view && executor.RefusedBy() &&
+                    !executor.RefusedBy()->unsupported,
+                "a descriptor that describes no texture was bound");
+        const auto known = RenderExecutorTestAccess::KnownRefusals(executor);
+        const auto first = executor.RefusedBy()->check;
+        (void)executor.ResolveTexture(alone, {.dwords = bad[i], .dword_count = 8u});
+        Require(name, at.c_str(),
+                known == RenderExecutorTestAccess::KnownRefusals(executor) && executor.RefusedBy() &&
+                    executor.RefusedBy()->check.line == first.line,
+                "the refusal was not remembered with its reason");
+        write(26, bad[i]);
+        Require(name, at.c_str(), acquire(sampled), "the view was declined");
+        draw();
+        Require(name, at.c_str(), !ImageHeapTestAccess::ImageOf(heap, filtered.slots[208]),
+                "a table entry that describes no texture got an image");
+      }
+      // Words that do describe a texture, but none that can be made: larger than 4 GiB, with more
+      // layers than an image can have, and one in memory the guest does not own.
+      auto huge = descriptor(48, Format::k32_32_32_32Float);
+      huge[1] |= 3u << 30u;
+      huge[2] = 0x0fffcfffu;
+      huge[3] |= tile(9);
+      auto layered = descriptor(27, Format::k8_8_8_8UNorm);
+      layered[3] = (layered[3] & 0x0fffffffu) |
+                   (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) << 28u);
+      layered[4] = 0x1fffu;
+      auto foreign = descriptor(27, Format::k8_8_8_8UNorm);
+      uint64_t outside = 0;
+      for (const uint64_t address : {0x1000000ull, 0x10000000ull, 0x4000000000ull, 0xfe00000000ull}) {
+        if (outside == 0 && !Libs::LibKernel::Memory::CanReadSparseBacking(address, 0x400)) outside = address;
+      }
+      Require(name, "outside", outside != 0, "every address belongs to the guest");
+      foreign[0] = static_cast<uint32_t>(outside >> 8u);
+      foreign[1] = (foreign[1] & ~0xffu) | static_cast<uint32_t>(outside >> 40u);
+      uint32_t index = 0;
+      for (const auto &words : {huge, layered, foreign}) {
+        IR::ImageResource alone = sampled;
+        alone.resource_class = IR::ImageResourceClass::Sampled;
+        alone.numeric_class = Prospero::TextureNumericClass::Float;
+        alone.read = true;
+        const auto known = RenderExecutorTestAccess::KnownRefusals(executor);
+        const auto binding = executor.ResolveTexture(alone, {.dwords = words, .dword_count = 8u});
+        Require(name, ("unsupported texture " + std::to_string(index++)).c_str(),
+                !binding.image_id && executor.RefusedBy() && executor.RefusedBy()->unsupported &&
+                    known == RenderExecutorTestAccess::KnownRefusals(executor),
+                "a texture that cannot be made was bound, or refused for good");
+      }
+
+      // An upscale without its input does nothing.
+      Pssr::Request upscale{};
+      auto upscale_input = descriptor(27, Format::k16_16_16_16Float);
+      upscale_input[3] |= tile(2);
+      auto upscale_output = descriptor(28, Format::k11_11_10Float);
+      upscale_output[3] |= tile(1);
+      std::ranges::copy(upscale_input, upscale.input);
+      std::ranges::copy(upscale_output, upscale.output);
+      upscale.width = upscale.height = 4;
+      executor.ProcessPssr(scheduler.Current(), upscale);
+      Require(name, "upscale without input", !textures.IsRegionRegistered(texture(27), 0x1000u),
+              "an input that describes no texture got an image");
+      textures.UnmapMemory(texture(28), 0x1000u);
+
+      // An entry that the depth image at its address does not serve is tried again once that is gone.
+      auto depth_desc = MakeLinearDesc(texture(28), 0, vk::Format::eD32Sfloat, Format::k32Float,
+                                       Prospero::ImageType::kColor2D, {4, 4, 1}, 1, 4, 1);
+      depth_desc.info.pitch = 64;
+      depth_desc.info.UpdateSize();
+      depth_desc.type = TextureCache::BindingType::DepthTarget;
+      depth_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      depth_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      Require(name, "depth image", static_cast<bool>(textures.FindImage(depth_desc)),
+              "the depth image was not created");
+      write(28, descriptor(28, Format::k32Float));
+      Require(name, "entry over depth", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "entry over depth",
+              filtered.slots[224] != 0u && !ImageHeapTestAccess::ImageOf(heap, filtered.slots[224]) &&
+                  ImageHeapTestAccess::HeldCount(heap) == 1u,
+              "an entry that the image at its address does not serve was bound or given up");
+      textures.UnmapMemory(texture(28), 0x1000u);
+      write(29, descriptor(29, Format::k8_8_8_8UNorm)); // Its image has the held ones tried again.
+      for (uint32_t pass = 0; pass < 2u; ++pass) {
+        Require(name, "entry without depth", acquire(sampled), "the view was declined");
+        draw();
+      }
+      Require(name, "entry without depth",
+              static_cast<bool>(ImageHeapTestAccess::ImageOf(heap, filtered.slots[224])) &&
+                  ImageHeapTestAccess::HeldCount(heap) == 0u,
+              "an entry stayed null after the image that kept it from its texture was gone");
+
+      write(26, descriptor(26, Format::k8_8_8_8UNorm));
+      Require(name, "after junk", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "after junk",
+              static_cast<bool>(ImageHeapTestAccess::ImageOf(heap, filtered.slots[208])) &&
+                  !executor.RefusedBy(),
+              "a texture written over junk was not resolved");
+
       // An idle view keeps the element of a freed image. Once a new image takes its slot,
       // reactivating the view must resolve the descriptor again.
       write(30, descriptor(30, Format::k8_8_8_8UNorm));
@@ -7517,6 +7655,52 @@ public:
                   ImageHeapTestAccess::IndexCount(heap) == indexed,
               "a republished table did not take over its idle copy");
       draw();
+      // So does one that grew a little and has other descriptors here and there. Its view is like a new
+      // one, also if the kinds come in another order.
+      const auto moves = std::exchange(g_heap_moves, 2);
+      constexpr uint64_t next_table = base + 0x1a0000, next_size = table_size + 0x800u;
+      const auto next_put = [&](uint64_t probe, const std::array<uint32_t, 8> &words) {
+        std::memcpy(reinterpret_cast<void *>(next_table + probe * 32u), words.data(), sizeof(words));
+      };
+      for (const bool other_order : {false, true}) {
+        std::memcpy(reinterpret_cast<void *>(next_table), reinterpret_cast<void *>(table), next_size);
+        next_put(9, descriptor(41, Format::k8_8_8_8UNorm));
+        next_put(700, descriptor(42, Format::k8_8_8_8UNorm));
+        next_put(next_size / 32u - 1u, descriptor(43, Format::k8_8_8_8UNorm));
+        if (other_order) next_put(0, descriptor(12, Format::k8_8_8_8UInt));
+        const IR::ImageHeapRequest next{next_table, next_size, 32u, 0u, next_size / 32u, &sampled};
+        std::vector<std::pair<uint32_t, IR::DescriptorValue>> slots[2]; // Kind and descriptor.
+        std::vector<IR::DescriptorValue> kinds[2];
+        for (const bool fresh : {false, true}) {
+          if (!fresh) {
+            // The copies of both older tables idle a frame.
+            heap.RunGarbageCollector();
+            heap.RunGarbageCollector();
+            heap.BeginDraw();
+          }
+          const auto tables = ImageHeapTestAccess::MemoryCount(heap);
+          Require(name, "next table", heap.Acquire(next, view), "the next table was declined");
+          Require(name, "moved table", ImageHeapTestAccess::MemoryCount(heap) == tables + (fresh ? 1u : 0u),
+                  "a table of a similar size was copied anew, or the comparison was not");
+          size_t at = 0;
+          while (ImageHeapTestAccess::Slots(heap, at).size() != next_size / 4u + 1u) ++at;
+          for (const auto entry : ImageHeapTestAccess::Slots(heap, at))
+            slots[fresh].emplace_back(entry >> IR::ImageHeapKindShift,
+                                      ImageHeapTestAccess::Element(heap, entry).key.value);
+          kinds[fresh].assign(view.kinds.begin(), view.kinds.end());
+          draw();
+          heap.UnmapMemory(next_table, next_size);
+          g_heap_moves = 0;
+        }
+        g_heap_moves = 2;
+        Require(name, "moved slots",
+                slots[0] == slots[1] && kinds[0] == kinds[1] && ImageHeapTestAccess::WrongSlots(heap) == 0u,
+                "a table that took over a copy has other slots or kinds than one copied anew");
+        Require(name, "older tables", acquire(sampled) && acquire(sampled, republished), "a table was declined");
+        draw();
+      }
+      std::memset(reinterpret_cast<void *>(next_table), 0, next_size);
+      g_heap_moves = moves;
       // A copy that buried a word is not taken over: a new table resolves the word.
       context.UnmapMemory(texture(31), 0x1000u);
       context.MapMemory(texture(31), 0x1000u);
@@ -9010,6 +9194,26 @@ public:
               words.load() == before + 1 && // The nested word is still GPU-written.
                   read(output) == 4321 && read(copied + 0x40) == 6,
               "the shader or a readback lost a known copy");
+      // Words of one copy: neighbours that become one region, gaps, any order and one place named
+      // twice, where the last one counts.
+      {
+        constexpr uint64_t words_at = base + 0x68000, copied_words = base + 0xa0000;
+        for (u32 i = 0; i < 8; ++i) write(words_at + i * 4, 100 + i);
+        auto &stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+        const std::array<u32, 9> kept{0, 1, 2, 3, 4, 5, 6, 7, 8};
+        const auto offset = stream.Copy(kept.data(), sizeof(kept), 256);
+        const std::array<std::pair<u32, uint64_t>, 7> list{
+            {{6, words_at}, {0, words_at + 8}, {1, words_at + 12}, {2, words_at + 16},
+             {4, words_at + 4}, {5, words_at + 24}, {4, words_at + 28}}};
+        cache.CopyWordsToStream(list, offset);
+        auto [result, result_offset] = cache.ObtainBuffer(copied_words, sizeof(kept), true);
+        result->CopyFrom(scheduler.Current(), stream, offset, result_offset, sizeof(kept));
+        std::array<u32, 9> got{};
+        for (u32 i = 0; i < got.size(); ++i) got[i] = read(copied_words + i * 4);
+        Require(name, "words of one copy",
+                got == std::array<u32, 9>{102, 103, 104, 3, 107, 106, 100, 7, 8},
+                "a word went to a wrong place, or one beside them changed");
+      }
       // The last GPU-written byte of a page is replaced: the page must become readable again.
       write(base + 0x60000, 8);
       cache.CopyBuffer(base + 0x60000, source, 4, false, false);
@@ -15575,6 +15779,160 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Tiles that select their material's descriptors with a key the GPU has only just written, as two
+  // shaders of Ghost of Yotei do: every entry is offered, and neither the tiles nor their number are read
+  // back. Entries the game does not use hold a packet, an address outside memory or a buffer that must
+  // stay as it is.
+  void CheckOfferedMaterials() {
+    constexpr const char *name = "OfferedMaterials";
+    constexpr uint64_t base = 0x000000020a000000ull;
+    constexpr uint64_t size = 0x200000, block = 0x4000;
+    constexpr uint64_t tiles = base + block, args = base + 2 * block, constants = base + 3 * block;
+    constexpr uint64_t sources = base + 0x20000, targets = base + 0x60000, buffers = base + 0xa0000;
+    constexpr u32 old = 0x40a00000u; // 5.0
+    // tile = tiles[group]; key = tile >> 16 & 31; value = source[key][0, 0];
+    // target[key][tile & 0xffff, 0] = value; buffer[key][tile & 0xffff] = {value, 1, 2, 0.5}
+    // The sources lie at +0x10 of the constants, the targets at +0x410, the buffers at +0x810.
+    std::vector<u32> code{
+        0xf4080200u, 0xfa000000u, 0x8f038202u, 0xbf8c0000u, 0xf4200104u, 0x06000000u, 0xbf8c0000u,
+        0x9385ff04u, 0x00050010u, 0x8706ff04u, 0x0000ffffu, 0x8f078505u, 0xf40c0300u, 0x0e000010u,
+        0xf40c0500u, 0x0e000410u, 0x9887ff05u, 0x00000810u, 0xf4080700u, 0x0e000000u, 0xbf8c0000u,
+        0x7e000280u, 0x7e020280u, 0xf0000108u, 0x00030200u, 0x7e100206u, 0x7e120280u, 0x7e0a02f2u,
+        0x7e0c02f4u, 0x7e0e02f0u, 0xbf8c0000u, 0x7e080302u, 0xf0200108u, 0x00050208u, 0xe01c2000u,
+        0x80070408u};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    const auto memory = [&](uint64_t address) { return reinterpret_cast<u32 *>(address); };
+    std::ranges::fill(std::span(memory(base), size / sizeof(u32)), old);
+    std::memset(memory(tiles), 0, block);
+    std::memset(memory(args), 0, block);
+    const auto image = [&](uint64_t address, u32 width, u32 type) {
+      return std::array<u32, 8>{static_cast<u32>(address >> 8u),
+                                static_cast<u32>(address >> 40u) |
+                                    static_cast<u32>(Prospero::BufferFormat::k32Float) << 20u |
+                                    ((width - 1u) & 3u) << 30u,
+                                (width - 1u) >> 2u, type << 28u | DstSel(4, 0, 0, 1)};
+    };
+    const auto buffer = [&](uint64_t address) {
+      return std::array<u32, 4>{static_cast<u32>(address), static_cast<u32>(address >> 32u) | 8u << 16u, 8u,
+                                static_cast<u32>(Prospero::BufferFormat::k16_16_16_16Float) << 12u |
+                                    DstSel(4, 5, 6, 7)};
+    };
+    constexpr std::array<u32, 4> packet{0x0bu, 0xc0027600u, 0x240u, 0x13553d40u};
+    // Keys 0, 1, 3 and 4 are selected, 4 with images of one dimension. 31 could be.
+    constexpr std::array<u32, 4> selected{0u, 3u, 1u, 4u};
+    std::memset(memory(constants), 0, 0xa10);
+    const auto list = std::array<u32, 4>{static_cast<u32>(tiles), static_cast<u32>(tiles >> 32u) | 4u << 16u, 4u,
+                                         static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u |
+                                             DstSel(4, 5, 6, 7)};
+    std::ranges::copy(list, memory(constants));
+    for (u32 key = 0; key < 32u; ++key) {
+      auto *source = memory(constants + 0x10u + key * 32u), *target = memory(constants + 0x410u + key * 32u);
+      auto *stores = memory(constants + 0x810u + key * 16u);
+      const bool material = key < 5u && key != 2u || key == 31u;
+      std::ranges::copy(material ? image(sources + key * 0x1000u, 1, key == 4u ? 8u : 9u)
+                                 : image(0x0000000f00000000ull + key * 0x1000u, 1, 9), source);
+      std::ranges::copy(material ? image(targets + key * 0x1000u, 4, key == 4u ? 8u : 9u)
+                                 : std::array<u32, 8>{}, target);
+      std::ranges::copy(material ? buffer(buffers + key * 0x1000u)
+                        : key == 7u ? buffer(0x0000000f00000000ull) : packet, stores);
+      if (material) *memory(sources + key * 0x1000u) = std::bit_cast<u32>(static_cast<float>(key + 1u));
+    }
+    LibKernel::Memory::InstallGpuResources(&context);
+    namespace IR = ShaderRecompiler::IR;
+    const auto  game_shaders = IR::g_full_selector_shaders;
+    const auto *setting      = std::getenv("KYTY_FULL_SELECTOR");
+    const auto  mode         = setting == nullptr ? 1 : std::atoi(setting);
+    const auto  wrong        = IR::g_full_selector.wrong.load();
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 2, .tgid_x_en = true});
+      shaders.SetCsUserSgpr(0, static_cast<u32>(constants));
+      shaders.SetCsUserSgpr(1, static_cast<u32>(constants >> 32u));
+      ShaderComputeInputInfo info{};
+      IR::g_full_selector_shaders[0] = PrepareProgram(shaders.GetCs(), info).hash;
+      const auto dispatch = [&] {
+        const auto put = [&](uint64_t address, u32 value) {
+          auto [destination, offset] = cache.ObtainBuffer(address, sizeof(u32), true);
+          destination->Fill(offset, sizeof(u32), value);
+        };
+        for (u32 tile = 0; tile < selected.size(); ++tile) put(tiles + tile * 4u, selected[tile] << 16u | tile);
+        for (u32 axis = 0; axis < 3u; ++axis) put(args + axis * 4u, axis == 0u ? 4u : 1u);
+        processor.DispatchIndirect(args, 0x41u);
+        // Whether they are still the GPU's alone.
+        return cache.HasGpuDirtyBytes(args, 12u) && cache.HasGpuDirtyBytes(tiles, 16u);
+      };
+      const auto check = [&](const char *pass) {
+        for (const u32 key : {0u, 1u, 3u, 4u, 31u}) {
+          const auto found = std::ranges::find(selected, key);
+          const auto tile = found != selected.end() ? static_cast<u32>(found - selected.begin()) : 4u;
+          auto desc = MakeLinearDesc(targets + key * 0x1000u, 0, vk::Format::eR32Sfloat,
+                                     Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                     {4, 1, 1}, 1, 4, 1);
+          desc.info.UpdateSize();
+          const auto texels = ReadCachedTexel(name, context, textures.FindImage(desc), {}, {4, 1, 1});
+          const auto value = static_cast<float>(key + 1u);
+          for (u32 x = 0; x < 4u; ++x)
+            Require(name, pass, texels.at(x) == (x == tile ? std::bit_cast<u32>(value) : old),
+                    "target " + std::to_string(key) + " texel " + std::to_string(x) + " is " +
+                        std::to_string(std::bit_cast<float>(texels.at(x))));
+          cache.ReadMemory(buffers + key * 0x1000u, 64u);
+          std::array<uint16_t, 32> stored{};
+          Require(name, pass, LibKernel::Memory::TryReadBacking(buffers + key * 0x1000u, stored.data(), 64u),
+                  "a buffer could not be read");
+          constexpr std::array<uint16_t, 5> halves{0x3c00u, 0x4000u, 0x4200u, 0x4400u, 0x4500u};
+          for (u32 record = 0; record < 8u; ++record) {
+            const auto expected = record == tile && tile < 4u
+                ? std::array<uint16_t, 4>{halves[key], 0x3c00u, 0x4000u, 0x3800u}
+                : std::array<uint16_t, 4>{0u, 0x40a0u, 0u, 0x40a0u};
+            Require(name, pass, std::ranges::equal(expected, std::span(stored).subspan(record * 4u, 4u)),
+                    "buffer " + std::to_string(key) + " record " + std::to_string(record) + " is wrong");
+          }
+        }
+      };
+      Require(name, "no readback", dispatch() == (mode == 1), "the tiles or their number were read back, or not");
+      check("offered");
+      // A buffer for writing over an image: its memory is not what the image holds, so now the tiles tell.
+      std::ranges::copy(buffer(targets), memory(constants + 0x810u + 9u * 16u));
+      Require(name, "texture", !dispatch(), "a buffer that lies on a texture was offered for writing");
+      check("selected");
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    const auto compared = IR::g_full_selector.compared.load();
+    Require(name, "check mode", IR::g_full_selector.wrong == wrong && (mode != 2 || compared != 0),
+            "the offered entries differ from the selected ones");
+    IR::g_full_selector_shaders = game_shaders;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckBgra16Readback() {
     constexpr const char *name = "Bgra16Readback";
     constexpr uintptr_t base = 0x0000000204000000ull;
@@ -21301,14 +21659,13 @@ public:
       mipped_storage_resource.mip_mode =
           ShaderRecompiler::IR::ImageMipMode::Dynamic;
       mipped_storage_resource.mip_count = 3;
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-      ExpectFatal("MipViewPhysicalLayoutChange", [&] {
-        auto linear_view = overwide_mipped_storage_descriptor;
-        linear_view.dwords[3] &= ~(0x1fu << 20u);
-        (void)RenderExecutorTestAccess::ResolveTexture(executor, mipped_storage_resource,
-                                                       linear_view);
-      });
-#endif
+      auto linear_view = overwide_mipped_storage_descriptor;
+      linear_view.dwords[3] &= ~(0x1fu << 20u);
+      Require(name, "mip view that changes the physical layout",
+              !RenderExecutorTestAccess::ResolveTexture(executor, mipped_storage_resource, linear_view)
+                       .image_id &&
+                  executor.RefusedBy(),
+              "it was bound, or refused without a reason");
       auto sampled_overwide_resource = storage_resource;
       sampled_overwide_resource.resource_class =
           ShaderRecompiler::IR::ImageResourceClass::Sampled;
@@ -21386,13 +21743,12 @@ public:
                     store.desc.info.data.size == 0x20000 &&
                     store.desc.view_info.base_level == 0,
                 "a view past MAX_MIP did not rebase to its own 128x128 chain");
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TailMipViewPastMaxMip", [&] {
-          auto tail = descriptor;
-          tail.dwords[3] = 0xd054402cu;
-          (void)RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail);
-        });
-#endif
+        auto tail = descriptor;
+        tail.dwords[3] = 0xd054402cu;
+        Require(name, "tail mip view past MAX_MIP",
+                !RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail).image_id &&
+                    executor.RefusedBy(),
+                "it was bound, or refused without a reason");
       }
       {
         // PPSA28180 samples a 512x32 R32 Standard256B chain, which ends at 1x1
@@ -21569,14 +21925,14 @@ public:
         AppendStoreVgpr(&lod_test.code, 0, 0);
         AppendEnd(&lod_test.code);
         const auto lod_program = CompileCase(lod_test, SubgroupSize());
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TextureMinLodBeyondView", [&] {
-          auto invalid_lod = lod_descriptor;
-          invalid_lod.dwords[1] |= 1024u << 8u;
-          (void)RenderExecutorTestAccess::ResolveTexture(
-              executor, lod_program.program.info.images[0], invalid_lod);
-        });
-#endif
+        auto invalid_lod = lod_descriptor;
+        invalid_lod.dwords[1] |= 1024u << 8u;
+        Require(name, "minimum LOD past the view",
+                !RenderExecutorTestAccess::ResolveTexture(
+                     executor, lod_program.program.info.images[0], invalid_lod)
+                        .image_id &&
+                    executor.RefusedBy(),
+                "it was bound, or refused without a reason");
         const auto lod_binding = RenderExecutorTestAccess::ResolveTexture(
             executor, lod_program.program.info.images[0], lod_descriptor);
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -23766,6 +24122,18 @@ public:
               "at the stencil guest address");
       RenderExecutorTestAccess::ResetBindings(executor);
 
+      // The image has to be found again, and the descriptor no longer describes one.
+      PreparedBindings lost;
+      executor.PrepareBindings(runtime, lost);
+      texture_cache.GetImage(lost.images[0].image_id).binding.needs_rebind = true;
+      snapshot.images[0] = torn_descriptor;
+      executor.RebindImages(lost);
+      Require(name, "descriptor lost before the rebind",
+              !lost.images[0].image_id && !lost.images[0].image_view && lost.images[0].mip_views.empty(),
+              "a binding without an image kept a view");
+      snapshot.images[0] = descriptor;
+      RenderExecutorTestAccess::ResetBindings(executor);
+
       PreparedBindings redirected;
       context.GetRenderExecutor().PrepareBindings(runtime, redirected);
       Require(name, "redirected owner discovery",
@@ -23845,6 +24213,13 @@ public:
               scheduler.Current(), 1, 1, 1, 0x41u),
           "an aliased scalar load was consumed as a uniform image clear");
       stencil_source = clean_source;
+      const auto stencil_words = stencil_snapshot.images[0];
+      stencil_snapshot.images[0].dwords[3] |= 2u << 20u; // A tile mode that does not exist.
+      Require(name, "stencil fill of no texture",
+          !RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
+              scheduler.Current(), 1, 1, 1, 0x41u) && executor.RefusedBy(),
+          "a store to a descriptor of no texture was consumed as a clear");
+      stencil_snapshot.images[0] = stencil_words;
       Require(name, "stencil IMAGE_STORE clear",
           RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
               scheduler.Current(), 1, 1, 1, 0x41u),
@@ -27340,10 +27715,13 @@ public:
             // shows.
             const auto scratch =
                 tiler.GetScratchBuffer(info.LinearSize(), input.buffer);
-            scheduler.Current().Handle().fillBuffer(
-                scratch.buffer, scratch.offset, scratch.size, 0xa5a5a5a5u);
+            const auto second = tiler.GetScratchBuffer(info.LinearSize(), scratch.buffer);
+            for (const auto &used : {scratch, second}) {
+              scheduler.Current().Handle().fillBuffer(used.buffer, used.offset, used.size,
+                                                      0xa5a5a5a5u);
+            }
           }
-          const auto result = tiler.Detile(input.buffer, source_offset, info);
+          const auto result = tiler.Detile(input.buffer, source_offset, info, true);
           Require(name, "detile capacity", result.size <= padded_linear,
                   "canonical transfer size exceeded the fixture output");
           const vk::BufferCopy copy{result.offset, 0, align_dword(result.size)};
@@ -27992,6 +28370,19 @@ public:
           MakeTilingImage(format, 67, 51, 1, layers, tile, 0, false);
       check_round_trip("R64 BC1 array", small_array.data.size, small_array);
     }
+    {
+      // Large enough for a copy to the card first, at an offset no descriptor can start at.
+      const auto info = MakeTilingImage(Prospero::BufferFormat::kBc7Srgb, 512, 512, 1, 2,
+                                        Prospero::TileMode::kStandard4KB, 0, false);
+      Require(name, "large upload", info.data.size == 0x80000, "unexpected size");
+      std::vector<uint8_t> tiled(info.data.size), expected(info.LinearSize(), 0), observed;
+      for (const uint64_t offset : {0u, 260u}) {
+        fill(&tiled, ++case_index);
+        convert_reference(false, &expected, tiled, info, 0);
+        gpu_detile(tiled, &observed, info.data.size, info.LinearSize(), info, nullptr, offset);
+        compare("large upload", expected, observed);
+      }
+    }
 
     {
       constexpr auto format = Prospero::BufferFormat::k11_11_10UInt;
@@ -28610,6 +29001,10 @@ private:
     vk::InstanceCreateInfo instance_info{};
     instance_info.sType = vk::StructureType::eInstanceCreateInfo;
     instance_info.pApplicationInfo = &app;
+    // For KYTY_GPU_LABELS and the recorder's hooks of the label commands; the loader has it.
+    const char *labels = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    instance_info.enabledExtensionCount = 1;
+    instance_info.ppEnabledExtensionNames = &labels;
     RequireVk("VulkanHarness", "dispatch",
               vk::createInstance(&instance_info, nullptr, &m_instance),
               "vkCreateInstance");
@@ -51758,7 +52153,12 @@ void CheckMixedDimensionImageTable(VulkanHarness &vulkan) {
     AppendBufferStoreDword(&code, 5, 30);
     AppendEnd(&code);
     if (variant != 0u) {
-      Require(test.name, "coordinate layout", !MaterializeCase(test),
+      // As a probe: the GPU thread replaces the one that does not fit by null.
+      std::vector<std::pair<uint64_t, uint64_t>> missing;
+      ShaderRecompiler::IR::t_srt_readbacks.missing = &missing;
+      const bool accepted = MaterializeCase(test);
+      ShaderRecompiler::IR::t_srt_readbacks.missing = nullptr;
+      Require(test.name, "coordinate layout", !accepted,
               "a candidate read a coordinate outside its layout");
       continue;
     }
@@ -52364,7 +52764,12 @@ void CheckGuardedSelectorImageTable(VulkanHarness &vulkan) {
       continue;
     }
     if (!guarded) {
-      Require(test.name, "excluded row", MaterializeCase(test) == heap,
+      // As a probe: the GPU thread replaces the row that does not fit by null.
+      std::vector<std::pair<uint64_t, uint64_t>> missing;
+      ShaderRecompiler::IR::t_srt_readbacks.missing = &missing;
+      const bool accepted = MaterializeCase(test);
+      ShaderRecompiler::IR::t_srt_readbacks.missing = nullptr;
+      Require(test.name, "excluded row", accepted == heap,
               "a guard on another value excluded row -1, or a V# table enumerated it");
       continue;
     }
@@ -58421,6 +58826,29 @@ void CheckImageTransitionState(RenderContext &renderer) {
                      "repeat transfer write");
   CheckRepeatedWrite(vk::AccessFlagBits2::eShaderWrite, "repeat shader write");
   CheckRepeatedWrite(vk::AccessFlagBits2::eMemoryWrite, "repeat memory write");
+  {
+    image.backing.state = {};
+    image.backing.subresource_states.clear();
+    const auto Write = [&](bool by_dispatch,
+                           std::optional<ImageSubresourceRange> range) {
+      return image
+          .GetBarriers(vk::ImageLayout::eGeneral,
+                       vk::AccessFlagBits2::eShaderRead |
+                           vk::AccessFlagBits2::eShaderWrite,
+                       graphics_stage, range, by_dispatch)
+          .size();
+    };
+    Require(name, "repeat dispatch write",
+            Write(false, {}) == 1 && Write(true, {}) == 1 &&
+                Write(true, {}) == 0 && Write(false, {}) == 1 &&
+                Write(true, {}) == 1,
+            "only two dispatch writes in a row may leave out the barrier");
+    const ImageSubresourceRange level {1, 1, 0, 1};
+    Require(name, "repeat dispatch write of one level",
+            Write(true, level) == 0 && Write(false, level) == 1 &&
+                Write(true, level) == 1 && Write(true, level) == 0,
+            "a level lost who wrote it last");
+  }
   image.backing.state = {};
   image.backing.subresource_states.clear();
   const auto attachment_access = vk::AccessFlagBits2::eColorAttachmentRead |
@@ -60052,9 +60480,10 @@ void CheckShaderRecompilerFatalContracts() {
     auto plan = ShaderRecompiler::IR::ExtractResourcePlan(program);
     ShaderRecompiler::IR::ResourceSnapshot snapshot;
     ShaderRecompiler::IR::ResourceSpecialization specialization;
+    std::vector<std::pair<uint64_t, uint64_t>> missing;
     Require("PackedAtomicImageRejection", "resource materialization",
-            !ShaderRecompiler::IR::MaterializeResources(
-                plan, {}, snapshot, specialization),
+            !ShaderRecompiler::IR::ProbeResources(
+                plan, {}, missing, snapshot, specialization),
             "packed atomic image descriptor was accepted");
   }
 }
@@ -64084,6 +64513,7 @@ int main(int argc, char **argv) {
     CheckSigned16ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+    vulkan.CheckOfferedMaterials();
     vulkan.CheckDepthWriter();
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
@@ -64957,6 +65387,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckNullTextureDescriptors();
     CheckCountedRowImageSelector(vulkan);
+    vulkan.CheckOfferedMaterials();
     CheckPointerImageTable(vulkan);
     CheckWorkgroupDividedImageTable(vulkan);
     CheckWaterfallFloorImageTable(vulkan);

@@ -741,6 +741,7 @@ struct UniformFillPlan {
 struct ResourcePlan {
 	struct SelectorKeys {
 		std::vector<uint32_t> values;
+		std::vector<uint32_t> selected; // Only to check an offer of all keys.
 		bool                  resolved = false;
 	};
 

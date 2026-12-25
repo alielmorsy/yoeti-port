@@ -170,6 +170,10 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 	BindImage(input.image_id, false);
 	auto output = resolve(request.output, true);
 	BindImage(output.image_id, true);
+	if (!input.image_id || !output.image_id) {
+		ResetBindings();
+		return false;
+	}
 	if (refused(input.desc.info.data.address < output.desc.info.data.End() &&
 	            output.desc.info.data.address < input.desc.info.data.End())) {
 		return false;
@@ -195,16 +199,24 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 			previous.binding = {};
 			binding = resolve(words, storage);
 			BindImage(binding.image_id, storage);
+			if (!binding.image_id) {
+				return false;
+			}
 		}
 		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
+		return true;
 	};
 	for (size_t i = 0; i < dlss_words.size(); ++i) {
-		if (dlss_bindings[i]) {
-			acquire(*dlss_bindings[i], dlss_words[i], false);
+		// An upscaler needs them all.
+		if (dlss_bindings[i] && (!dlss_bindings[i]->image_id ||
+		                         !acquire(*dlss_bindings[i], dlss_words[i], false))) {
+			dlss_bindings = {};
 		}
 	}
-	acquire(input, request.input, false);
-	acquire(output, request.output, true);
+	if (!acquire(input, request.input, false) || !acquire(output, request.output, true)) {
+		ResetBindings();
+		return false;
+	}
 	auto& source = cache.GetImage(input.image_id);
 	auto& destination = cache.GetImage(output.image_id);
 	const auto& source_view = input.desc.view_info;
@@ -370,11 +382,17 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 	std::array<Dlss::Resource, 2>        resources {};
 	bool                                 whole = true;
 	for (size_t i = 0; i < bindings.size(); ++i) {
-		auto& binding  = bindings[i];
-		auto& previous = cache.GetImage(binding.image_id);
-		if (!previous.registered || previous.binding.needs_rebind) {
-			previous.binding = {};
-			binding          = resolve(words[i]);
+		auto& binding = bindings[i];
+		if (binding.image_id) {
+			auto& previous = cache.GetImage(binding.image_id);
+			if (!previous.registered || previous.binding.needs_rebind) {
+				previous.binding = {};
+				binding          = resolve(words[i]);
+			}
+		}
+		if (!binding.image_id) {
+			ResetBindings();
+			return; // No generated frame this time.
 		}
 		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
 	}

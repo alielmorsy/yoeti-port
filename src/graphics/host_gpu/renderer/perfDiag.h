@@ -128,6 +128,8 @@ struct Stats {
 	std::atomic<uint64_t>                           host_store_copies {0}; // Into cached buffers.
 	std::atomic<uint64_t>                           host_store_reads {0};  // Later reads that wait.
 	std::atomic<uint64_t>                           cpu_only_loads {0};    // See CpuOnlyLoads.
+	// By place, never reset: loads compared before and after the wait, and those that differed.
+	std::array<std::atomic<uint64_t>, 3>            cpu_only_checks {}, cpu_only_wrong {};
 	std::atomic<uint64_t>                           texture_upload_bytes {0};
 	std::atomic<uint64_t>                           gc_calls {0};
 	std::atomic<uint64_t>                           idle_submits {0};
@@ -167,6 +169,7 @@ struct Stats {
 	std::atomic<uint64_t>                           dispatches_wrong {0};
 	std::atomic<uint64_t>                           textures_kept {0}; // Found in ResolveCache's table.
 	std::atomic<uint64_t>                           textures_resolved {0};
+	std::atomic<uint64_t>                           textures_refused {0};
 	std::atomic<uint64_t>                           draws_noted {0}; // See KYTY_WORKER_READS.
 	std::atomic<uint64_t>                           draws_prepared {0};
 	std::atomic<uint64_t>                           draws_wrong {0};
@@ -238,6 +241,18 @@ struct WriteHistory {
 		uint32_t                            uses = 0; // SrtLoadUse bits of the walker's loads.
 	};
 	std::map<std::tuple<bool, uint64_t, Writer, uint64_t>, SuspendedRead> suspended_reads;
+	// Uploads for shaders that read by address, by the strongest thing the command stream passed
+	// since the last one. After the first three the guest's stores are ordered before GPU work.
+	enum BdaCause : uint8_t { Submission, Wait, Semaphore, Packet, Nothing, BdaCauseCount };
+	struct BdaSyncs {
+		uint32_t                            count  = 0;
+		uint32_t                            filled = 0; // With pages to look at.
+		std::chrono::steady_clock::duration time {};
+	};
+	BdaCause                            bda_cause  = Nothing;
+	uint32_t                            bda_packet = 0; // The last one that ended a draw window.
+	std::array<BdaSyncs, BdaCauseCount> bda_syncs {};
+	std::map<uint32_t, BdaSyncs>        bda_packets; // Those of cause Packet, by opcode.
 };
 
 struct Reader {
@@ -250,6 +265,28 @@ inline thread_local uint32_t g_cp_opcode = 0; // PM4 opcode being executed.
 inline WriteHistory& GetWriteHistory() {
 	static WriteHistory history;
 	return history;
+}
+
+inline void NoteBdaCause(WriteHistory::BdaCause cause, uint32_t opcode = 0) {
+	auto& history     = GetWriteHistory();
+	history.bda_cause = std::min(history.bda_cause, cause);
+	if (cause == WriteHistory::Packet) {
+		history.bda_packet = opcode;
+	}
+}
+
+inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time) {
+	auto&      history = GetWriteHistory();
+	const auto cause   = std::exchange(history.bda_cause, WriteHistory::Nothing);
+	const auto add     = [&](WriteHistory::BdaSyncs& syncs) {
+		syncs.count++;
+		syncs.filled += filled ? 1 : 0;
+		syncs.time += time;
+	};
+	add(history.bda_syncs[cause]);
+	if (cause == WriteHistory::Packet) {
+		add(history.bda_packets[history.bda_packet]);
+	}
 }
 
 inline void RecordCpRead(uint64_t vaddr) {
@@ -601,6 +638,17 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             done / seconds, waits / seconds,
 		             s.host_store_kept.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.cpu_only_loads.exchange(0, std::memory_order_relaxed) / seconds);
+		if (std::ranges::any_of(s.cpu_only_checks, [](const auto& count) { return count != 0; })) {
+			std::fprintf(out,
+			             "  EMITTER_LOADS so far, different of compared: 0x11ddb62 %llu of %llu | "
+			             "0x11ddf07 %llu of %llu | 0x11f00b1 %llu of %llu\n",
+			             static_cast<unsigned long long>(s.cpu_only_wrong[0].load()),
+			             static_cast<unsigned long long>(s.cpu_only_checks[0].load()),
+			             static_cast<unsigned long long>(s.cpu_only_wrong[1].load()),
+			             static_cast<unsigned long long>(s.cpu_only_checks[1].load()),
+			             static_cast<unsigned long long>(s.cpu_only_wrong[2].load()),
+			             static_cast<unsigned long long>(s.cpu_only_checks[2].load()));
+		}
 		std::fprintf(out,
 		             "    stores past closed pages after repeated faults: %.1f/s | copy loops: pages "
 		             "opened together %.1f/s, stored in place %.1f/s | compute queues released during a "
@@ -766,6 +814,30 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		std::fprintf(out, "]");
 	}
 	history.address_readers.clear();
+	const auto print_syncs = [&](const WriteHistory::BdaSyncs& syncs) {
+		std::fprintf(out, " x%.1f (with pages %.1f) %.2f ms", syncs.count / frames,
+		             syncs.filled / frames,
+		             std::chrono::duration<double, std::milli>(syncs.time).count() / frames);
+	};
+	std::fprintf(out, "\n  BDA_SYNCS per frame by what came before:");
+	constexpr std::array bda_causes {"submission", "WAIT_REG_MEM", "semaphore", "other packet",
+	                                 "nothing"};
+	for (size_t i = 0; i < bda_causes.size(); ++i) {
+		std::fprintf(out, "%s %s", i == 0 ? "" : " |", bda_causes[i]);
+		print_syncs(history.bda_syncs[i]);
+	}
+	std::vector<std::pair<uint32_t, WriteHistory::BdaSyncs>> packets(history.bda_packets.begin(),
+	                                                                 history.bda_packets.end());
+	std::ranges::sort(packets, std::greater {}, [](const auto& entry) { return entry.second.count; });
+	packets.resize(std::min<size_t>(packets.size(), 5));
+	std::fprintf(out, "\n    other packets:");
+	for (const auto& [opcode, syncs]: packets) {
+		std::fprintf(out, " [op 0x%02x", opcode);
+		print_syncs(syncs);
+		std::fprintf(out, "]");
+	}
+	history.bda_syncs = {};
+	history.bda_packets.clear();
 	std::fprintf(out,
 	             "\n  GPU_COUNTS: draw counts read by the GPU=%.1f/s instance counts=%.1f/s\n",
 	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,
@@ -775,9 +847,10 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.dispatches_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.dispatches_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)));
-	std::fprintf(out, "  TEXTURE_LOOKUPS per frame: kept from an earlier draw %.1f, done %.1f\n",
+	std::fprintf(out, "  TEXTURE_LOOKUPS per frame: kept from an earlier draw %.1f, done %.1f, refused as no texture %.2f\n",
 	             s.textures_kept.exchange(0, std::memory_order_relaxed) / frames,
-	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames);
+	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames,
+	             s.textures_refused.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
