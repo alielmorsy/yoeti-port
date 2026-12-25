@@ -157,14 +157,83 @@ uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resour
 	return representative;
 }
 
+bool IsEmptyTableEntry(const EmitterState& state, const IR::BufferResource& buffer) {
+	return buffer.packed_stride == 0u && buffer.source < state.program.descriptor_sources.size() &&
+	       state.program.descriptor_sources[buffer.source].indirect_descriptor.has_value();
+}
+
+BufferTable GroupBufferTable(const EmitterState& state, uint32_t resource) {
+	constexpr size_t MaxKinds   = 1u << (32u - BufferTable::BindingBits);
+	constexpr size_t MaxEntries = 32768; // An instruction has at most 65,535 words.
+	const auto&      buffers    = state.program.info.buffers;
+	const auto&      resources  = buffers[resource].indirect_resources;
+	if (buffers[resource].indirect_root != resource || resources.size() < 3u ||
+	    resources.size() > MaxEntries || SharedIndirectBufferResource(state, resource) != UINT32_MAX) {
+		return {};
+	}
+	BufferTable table;
+	table.entries.reserve(resources.size());
+	for (const auto entry: resources) {
+		const auto& buffer = buffers[entry];
+		const bool  empty  = IsEmptyTableEntry(state, buffer);
+		const bool  bound  = buffer.packed_stride != 0u &&
+		                     buffer.packed_stride != IR::BufferResource::RuntimeStride &&
+		                     buffer.descriptor_index < (1u << BufferTable::BindingBits);
+		const auto  found  = std::ranges::find_if(table.kinds, [&](const BufferTable::Kind& kind) {
+			const auto& other = buffers[kind.resource];
+			return (empty || bound) && buffer.packed_stride == other.packed_stride &&
+			       buffer.descriptor_format == other.descriptor_format &&
+			       buffer.descriptor_swizzle == other.descriptor_swizzle &&
+			       buffer.source == other.source && other.descriptor_index != UINT32_MAX;
+		});
+		const auto kind = static_cast<uint32_t>(found - table.kinds.begin());
+		if (found == table.kinds.end()) {
+			if (table.kinds.size() == MaxKinds) return {};
+			table.kinds.push_back({entry});
+		} else {
+			found->dynamic = bound;
+		}
+		table.entries.push_back(kind << BufferTable::BindingBits | (bound ? buffer.descriptor_index : 0u));
+	}
+	return table.kinds.size() < resources.size() ? table : BufferTable {};
+}
+
+uint32_t LoadConstantWord(EmitterState& state, std::span<const uint32_t> words, uint32_t index) {
+	std::vector<uint32_t> ids(words.size());
+	std::ranges::transform(words, ids.begin(), [&](uint32_t word) { return ConstantU32(state, word); });
+	const auto type  = state.builder.Type(spv::OpTypeArray, TypeU32(state),
+	                                      ConstantU32(state, static_cast<uint32_t>(ids.size())));
+	const auto value = state.builder.Constant(spv::OpConstantComposite, type, std::span<const uint32_t>(ids));
+	auto&      array = state.constant_arrays[value];
+	if (array == 0u) {
+		array = state.builder.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, type),
+		                                           spv::StorageClassPrivate, value);
+	}
+	const auto pointer = state.builder.AllocateId();
+	const auto word    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain,
+	                          TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), pointer,
+	                          array, index);
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), word, pointer);
+	return word;
+}
+
 void EmitMemoryBindings(EmitterState& state) {
 	const auto count = state.program.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)];
 	state.memory_byte_offsets.resize(count);
 	state.memory_byte_sizes.resize(count);
 	std::vector<bool> dynamic_offsets(count);
 	for (uint32_t resource = 0; resource < state.program.info.buffers.size(); ++resource) {
-		if (SharedIndirectBufferResource(state, resource) == UINT32_MAX) continue;
-		for (const auto candidate: state.program.info.buffers[resource].indirect_resources) {
+		const auto& buffer = state.program.info.buffers[resource];
+		if (SharedIndirectBufferResource(state, resource) == UINT32_MAX) {
+			const auto table = GroupBufferTable(state, resource);
+			for (size_t i = 0; i < table.entries.size(); ++i) {
+				if (table.kinds[table.entries[i] >> BufferTable::BindingBits].dynamic)
+					dynamic_offsets[state.program.info.buffers[buffer.indirect_resources[i]].descriptor_index] = true;
+			}
+			continue;
+		}
+		for (const auto candidate: buffer.indirect_resources) {
 			dynamic_offsets[state.program.info.buffers[candidate].descriptor_index] = true;
 		}
 	}

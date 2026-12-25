@@ -50444,6 +50444,134 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", test.name);
 }
 
+// A buffer table whose entries differ in stride. Every lane loads from or stores to an entry of its
+// own, among them null ones, the last one and some outside the table. What the shader needs per
+// entry must stay a few words: with one access for each the driver took minutes.
+void CheckMixedBufferTable(VulkanHarness &vulkan) {
+  using namespace ShaderRecompiler::IR;
+  static constexpr u32 strides[] = {4, 8, 12, 36};
+  constexpr u32 block = 64, children = 40, null_child = 6;
+  constexpr u32 mapped = 48, inactive = 5, outside = 9;
+  const auto stride_of = [](u32 ordinal) {
+    return ordinal == 0 || ordinal > children || ordinal == null_child ? 0u : strides[ordinal % 4u];
+  };
+  for (const bool stores : {false, true}) {
+    std::array<size_t, 2> sizes{};
+    for (const u32 entries : {children, 16u * children}) for (const u32 first : {0u, 32u}) {
+      TestCase test;
+      test.name = stores ? "MixedBufferTableStore" : "MixedBufferTableLoad";
+      CompiledShader compiled;
+      auto &program = compiled.program;
+      program.stage = ShaderType::Compute;
+      program.wave_size = 32;
+      program.srt_plan_complete = program.resource_tracking_complete = true;
+      program.block_storage.push_back(std::make_unique<Block>());
+      auto *block_ir = program.block_storage.back().get();
+      program.blocks.push_back(block_ir);
+      const auto add = [&](ValueOpcode op, std::initializer_list<Value> args) -> Inst & {
+        return block_ir->AppendNewInst(op, args);
+      };
+      auto &lane = add(ValueOpcode::LaneId, {});
+      auto &position = add(ValueOpcode::IAdd32, {Value(&lane), Value(first)});
+      auto &key = add(ValueOpcode::IMul32, {Value(&position), Value(4u)});
+      auto &selection = add(ValueOpcode::GetBufferResourceIndex, {Value(&key)});
+      selection.SetFlags<uint32_t>(0u);
+      auto &handle = add(ValueOpcode::GetBufferResource,
+                         {Value(&selection), Value(0u), Value(0u), Value(0u)});
+      handle.SetFlags<uint32_t>(0u);
+      auto &record = add(ValueOpcode::BitwiseAnd32, {Value(&lane), Value(3u)});
+      auto &is_outside = add(ValueOpcode::IEqual32, {Value(&lane), Value(outside)});
+      auto &index = add(ValueOpcode::SelectU32, {Value(&is_outside), Value(0x1000u), Value(&record)});
+      auto &exec = add(ValueOpcode::INotEqual32, {Value(&lane), Value(inactive)});
+      program.memory_info.push_back({.kind = ResourceKind::Buffer, .idxen = true});
+      if (stores) {
+        auto &data = add(ValueOpcode::IAdd32, {Value(&position), Value(0x1000u)});
+        add(ValueOpcode::StoreBufferU32, {Value(&handle), Value(&index), Value(0u), Value(0u),
+                                          Value(&data), Value(&exec)});
+      } else {
+        auto &load = add(ValueOpcode::LoadBufferU32, {Value(&handle), Value(&index), Value(0u),
+                                                      Value(0u), Value(&exec)});
+        auto &output = add(ValueOpcode::GetBufferResource,
+                           {Value(0u), Value(0u), Value(0u), Value(0u)});
+        output.SetFlags<uint32_t>(1u);
+        auto &offset = add(ValueOpcode::IMul32, {Value(&lane), Value(4u)});
+        auto &store = add(ValueOpcode::StoreBufferU32, {Value(&output), Value(0u), Value(&offset),
+                                                        Value(0u), Value(&load), Value(true)});
+        store.SetFlags(MemoryFlags{.index = 1u});
+        program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 1u, .offen = true});
+      }
+      program.descriptor_sources.resize(1);
+      program.descriptor_sources[0].indirect_descriptor =
+          DescriptorSource::IndirectDescriptor{.table_stride = 16};
+      // The first entry of a table is its root, which is null here.
+      BufferResource root;
+      root.indirect_root = 0u;
+      root.written = stores;
+      root.indirect_resources = {0u};
+      BufferResource output;
+      output.packed_stride = 4u;
+      output.written = !stores;
+      program.info.buffers = {root, output};
+      test.storage_buffer_ranges = {{0u, block * 4u}, {0u, block * 4u}};
+      for (u32 ordinal = 1; ordinal <= entries; ++ordinal) {
+        BufferResource child;
+        child.indirect_root = 0u;
+        child.written = stores;
+        child.packed_stride = ordinal > children ? strides[ordinal % 4u] : stride_of(ordinal);
+        program.info.buffers[0].indirect_resources.push_back(
+            static_cast<u32>(program.info.buffers.size()));
+        program.info.buffers.push_back(child);
+        test.storage_buffer_ranges.emplace_back(block * 4u * (ordinal + 1u), block * 4u);
+      }
+      ShaderComputeInputInfo compute;
+      compute.wave_size = 32;
+      compute.host_subgroup_size = vulkan.SubgroupSize();
+      compute.threads_num[0] = 32;
+      compute.threads_num[1] = compute.threads_num[2] = 1;
+      CollectShaderInfo(program, {.compute = &compute});
+      PushData::Window push_data;
+      push_data.begin = PushData::DwordCount;
+      compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute}, push_data);
+      ValidateSpirv(test.name, compiled.spirv);
+      sizes[entries != children] = compiled.spirv.size();
+      std::vector<size_t> switches;
+      for (size_t at = 5; at < compiled.spirv.size(); at += compiled.spirv[at] >> 16u)
+        if ((compiled.spirv[at] & 0xffffu) == spv::OpSwitch)
+          switches.push_back(((compiled.spirv[at] >> 16u) - 3u) / 2u);
+      Require(test.name, "cases", switches == std::vector<size_t>{1u + std::size(strides)},
+              "a table access does not have one case for each kind of entry");
+      if (entries != children) continue; // More bindings than the test needs.
+
+      compiled.packed_user_data.resize(program.bindings.ShaderDataDwords());
+      compiled.resources.flattened_srt = {mapped};
+      for (u32 i = 0; i < mapped; ++i) compiled.resources.flattened_srt.push_back(i * 11u % mapped);
+      test.initial.resize(block * (children + 2u));
+      for (u32 word = 0; word < test.initial.size(); ++word) test.initial[word] = word * 3u + 1u;
+      test.expected = test.initial;
+      for (u32 i = 0; i < 32u; ++i) {
+        const u32 ordinal = i + first < mapped ? (i + first) * 11u % mapped : UINT32_MAX;
+        const u32 stride = stride_of(ordinal);
+        const bool reaches = stride != 0u && i != inactive && i != outside;
+        const u32 word = reaches ? block * (ordinal + 1u) + (i & 3u) * stride / 4u : 0u;
+        if (stores) {
+          if (reaches) test.expected[word] = 0x1000u + first + i;
+        } else {
+          test.expected[i] = reaches ? test.initial[word] : 0u;
+        }
+      }
+      auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+      vulkan.Dispatch(test, compiled, buffer);
+      const auto actual = vulkan.ReadBuffer(test.name, buffer, test.expected.size());
+      vulkan.DestroyBuffer(&buffer);
+      CompareWords(test, "strides, null, last and missing entries", test.expected, actual);
+    }
+    Require("MixedBufferTable", "size", sizes[1] - sizes[0] <= 15u * children * 8u,
+            "a table entry adds " + std::to_string((sizes[1] - sizes[0]) / (15u * children)) +
+                " words to the module");
+  }
+  std::printf("[compute] %-32s ok\n", "MixedBufferTable");
+}
+
 void CheckFiniteFirstLaneImageChoice(VulkanHarness &vulkan) {
   using O = ShaderOpcode;
   constexpr u32 table = 512u, stride = 440u, poison = 0xdeadbeefu;
@@ -63549,6 +63677,7 @@ int main(int argc, char **argv) {
     for (u32 groups : {1u, 2u}) RunCase(&vulkan, BufferStoreWorkgroupDescriptors(groups));
     CheckFiniteBufferSelection(vulkan);
     CheckIndirectBufferStore(vulkan);
+    CheckMixedBufferTable(vulkan);
     CheckBoundedRecordBufferAccess(vulkan);
     CheckGpuSelectedRecordBufferAccess(vulkan);
     CheckGuardedWaterfallBufferRecords(vulkan);
@@ -64473,6 +64602,7 @@ int main(int argc, char **argv) {
   CheckSigned16ImageStore(vulkan);
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
+  CheckMixedBufferTable(vulkan);
   CheckBoundedRecordBufferAccess(vulkan);
   CheckGpuSelectedRecordBufferAccess(vulkan);
   CheckGuardedWaterfallBufferRecords(vulkan);

@@ -286,7 +286,7 @@ uint64_t BufferCache::HotCopyLimit(bool refresh) {
 
 void BufferCache::StartHotCopies(uint64_t limit) {
 	constexpr size_t   MaxTransfers = 16; // The others stay free for threads that wait.
-	constexpr uint64_t MaxGap       = 0;
+	constexpr uint64_t MaxGap       = 32 * 1024;
 	m_hot_tick           = limit;
 	uint64_t       begin = 0;
 	uint64_t       end   = 0;
@@ -1024,40 +1024,28 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			PerfDiag::GetStats().host_store_reads.fetch_add(1, std::memory_order_relaxed);
 		}
 		const auto buffer_end = buffer.CpuAddress() + buffer.Size();
-		const auto first      = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-		const auto last       = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-		uint64_t   start      = first;
-		uint64_t   end        = last;
-		uint64_t   tick       = 0;
-		if (wait == nullptr || is_write) {
-			// Narrow GPU-thread readbacks (SRT, ImageHeap, CP) and guest write faults only need
-			// the exact requested pages (no neighboring-page widening).
-			start = std::max(first, buffer.CpuAddress());
-			end   = std::min(last, buffer_end);
-			tick  = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
-			                                             : m_scheduler.CurrentTick();
-		} else {
-			constexpr uint64_t window_size = 64 * 1024;
-			start = std::max(Common::AlignDown(vaddr, window_size), buffer.CpuAddress());
-			end   = std::min(std::max(start + window_size, last), buffer_end);
-			tick  = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
-			                                             : m_scheduler.CurrentTick();
-			if (tick != 0 && m_graphics.transfer_queue != nullptr) {
-				// Leave out neighbours that would delay the requested pages.
-				const auto requested = PendingWriteTick(first, last - first);
-				for (auto window = window_size / 2; tick != requested; window /= 2) {
-					start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
-					end   = std::min(std::max(start + window, last), buffer_end);
-					if (window <= TRACKER_PAGE_SIZE) {
-						start = first;
-						end   = last;
-					}
-					tick = PendingWriteTick(start, end - start);
+		auto       start =
+		    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+		auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer_end);
+		auto tick = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
+		                                                 : m_scheduler.CurrentTick();
+		if (tick != 0 && m_graphics.transfer_queue != nullptr) {
+			// Leave out neighbours that would delay the requested pages.
+			const auto first     = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			const auto last      = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+			const auto requested = PendingWriteTick(first, last - first);
+			for (auto window = DownloadWindowSize / 2; tick != requested; window /= 2) {
+				start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+				end   = std::min(std::max(start + window, last), buffer_end);
+				if (window <= TRACKER_PAGE_SIZE) {
+					start = first;
+					end   = last;
 				}
+				tick = PendingWriteTick(start, end - start);
 			}
 		}
-		if (wait != nullptr && !is_write && CopyHotPagesEnabled()) {
-			m_hot_pages.NoteWait(first, m_gc_tick);
+		if (wait != nullptr && CopyHotPagesEnabled()) {
+			m_hot_pages.NoteWait(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), m_gc_tick);
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFree(tick);
@@ -1091,7 +1079,8 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 				return false;
 			}
 		} else if (pending && m_graphics.transfer_queue != nullptr) {
-			m_awaited_pages.Add(first, last - first);
+			const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			m_awaited_pages.Add(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first);
 		}
 		PerfDiag::RecordReadback(recording ? PerfDiag::ReadbackPath::Drain
 		                         : pending ? PerfDiag::ReadbackPath::TransferPending

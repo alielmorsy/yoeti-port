@@ -331,17 +331,21 @@ void TestHotPages() {
   };
   for (uint64_t frame = 1; frame <= 2; ++frame)
     for (uint64_t i = 0; i < count; ++i) many.NoteWait(page * 2 * (i * step % count), frame);
+  // One page more takes the place of the oldest, here the one at address 0.
   many.NoteWait(page, 2);
   many.NoteWait(page, 3);
   Check(many.Size() == count, "the page limit was not kept");
   for (uint64_t i = 0; i < count; ++i) many.NoteWrite(page * 2 * (i * step % count) + 8, 8, 70);
   many.NoteWrite(page, page, 71);
-  copy_many(71, 3, 100);
-  Check(copied_from(0, 100, false, 70), "hot pages were not copied in address order");
-  copy_many(71, 3, count);
+  copy_many(72, 3, 100);
+  Check(!pages.empty() && pages.front() == std::pair{page, uint64_t{71}}, "a new page did not replace the oldest");
+  pages.erase(pages.begin());
+  Check(copied_from(1, 99, false, 70), "hot pages were not copied in address order");
+  copy_many(72, 3, count);
   Check(copied_from(100, count, false, 70) && !many.AnyWritten(),
         "a stop lost or repeated hot pages");
-  constexpr uint64_t later = 3 + Libs::Graphics::HotPages::IdleFrames;
+  constexpr uint64_t later = 4 + Libs::Graphics::HotPages::IdleFrames;
+  many.NoteWait(0, later - 1);
   for (uint64_t i = 0; i < count; i += 2) many.NoteWait(page * 2 * i, later);
   many.NoteWrite(0, page * 2 * count, 80);
   many.Forget(later);

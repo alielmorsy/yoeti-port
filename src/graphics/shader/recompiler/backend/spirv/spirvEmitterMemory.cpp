@@ -309,9 +309,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 		mem.resource = resource;
 		if (mem.kind == IR::ResourceKind::Buffer) {
 			const auto& buffer = state.program.info.buffers[resource];
-			if (buffer.packed_stride == 0u &&
-			    buffer.source < state.program.descriptor_sources.size() &&
-			    state.program.descriptor_sources[buffer.source].indirect_descriptor) {
+			if (IsEmptyTableEntry(state, buffer)) {
 				// Empty candidates still carry the format/swizzle needed for OOB loads.
 				return emit(mem, MemoryResourceAccess{});
 			}
@@ -329,6 +327,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto representative = SharedIndirectBufferResource(state, root_resource);
 	const auto shared = representative != UINT32_MAX;
 	const auto empty_root = shared && buffer.packed_stride == 0u;
+	const auto table = shared ? BufferTable {} : GroupBufferTable(state, root_resource);
 	const auto selected_access = [&]() {
 		if (shared) {
 			const auto root_slot = buffer.descriptor_index;
@@ -342,12 +341,26 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 			mem.resource = representative;
 			return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result));
 		}
-		return EmitIndexSwitch(state, selected, buffer.indirect_resources.size(),
-		                       has_result ? TypeU32Composite(state, components) : 0u,
-		                       [&](uint32_t item) { return access(buffer.indirect_resources[item]); });
+		const auto type = has_result ? TypeU32Composite(state, components) : 0u;
+		if (table.entries.empty()) {
+			return EmitIndexSwitch(state, selected, buffer.indirect_resources.size(), type,
+			    [&](uint32_t item) { return access(buffer.indirect_resources[item]); });
+		}
+		const auto entry = LoadConstantWord(state, table.entries, selected);
+		const auto kind  = Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
+		                          ConstantU32(state, BufferTable::BindingBits));
+		const auto slot  = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
+		                          ConstantU32(state, (1u << BufferTable::BindingBits) - 1u));
+		return EmitIndexSwitch(state, kind, static_cast<uint32_t>(table.kinds.size()), type,
+		    [&](uint32_t item) {
+			    if (!table.kinds[item].dynamic) return access(table.kinds[item].resource);
+			    mem.resource = table.kinds[item].resource;
+			    return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result));
+		    });
 	};
 	if constexpr (!has_result) {
-		if (!shared) return selected_access();
+		// The switch over all entries has no case for an index outside.
+		if (!shared && table.entries.empty()) return selected_access();
 	}
 	auto valid = Binary(state, spv::OpULessThan, TypeBool(state), selected,
 	                          ConstantU32(state, buffer.indirect_resources.size()));

@@ -193,6 +193,7 @@ struct EmitterState {
 	std::vector<InputBinding>  inputs;
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
+	std::unordered_map<uint32_t, uint32_t> constant_arrays; // The variable of each constant.
 };
 
 uint32_t TypeVoid(EmitterState& state);
@@ -428,6 +429,25 @@ uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryIn
 Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::MemoryInfo& mem);
 
 uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resource);
+// The kinds of entries in a buffer table that has more than one. All entries of a kind share an
+// access that takes its binding at run time. One access per entry made modules of 888 guest dwords
+// 900,000 words long, and the driver spent minutes on them.
+struct BufferTable {
+	struct Kind {
+		uint32_t resource = 0;     // The first entry of the kind.
+		bool     dynamic  = false; // Else the access of that entry serves the whole kind.
+	};
+	std::vector<Kind>     kinds;
+	std::vector<uint32_t> entries; // For each entry the kind << BindingBits | the binding.
+
+	static constexpr uint32_t BindingBits = 24;
+};
+// Empty where grouping saves nothing, or the entries share one access already.
+BufferTable GroupBufferTable(const EmitterState& state, uint32_t resource);
+// Whether the entry of a table holds no buffer. It still has the format that loads outside need.
+bool IsEmptyTableEntry(const EmitterState& state, const IR::BufferResource& buffer);
+// words[index], from a constant array. The index must be inside.
+uint32_t LoadConstantWord(EmitterState& state, std::span<const uint32_t> words, uint32_t index);
 
 void EmitMemoryBindings(EmitterState& state);
 

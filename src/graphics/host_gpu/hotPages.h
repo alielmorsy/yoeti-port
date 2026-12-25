@@ -16,8 +16,8 @@ namespace Libs::Graphics {
 class HotPages final {
 public:
 	static constexpr size_t   MaxPages       = 2048;
-	static constexpr uint64_t IdleFrames     = 64; // Copied pages do not fault, so reads go unseen.
-	static constexpr uint32_t CopiesPerFrame = 1;
+	static constexpr uint64_t IdleFrames     = 256; // Copied pages do not fault, so reads go unseen.
+	static constexpr uint32_t CopiesPerFrame = 4;
 
 	// A host thread waits for the page. It is hot from the second frame this happens in.
 	void NoteWait(uint64_t page, uint64_t frame) {
