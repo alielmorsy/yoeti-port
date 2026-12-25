@@ -38,9 +38,19 @@ constexpr bool ShaderFlushF16Inputs(uint8_t float_mode) { return (float_mode & 0
 
 struct ShaderModule;
 
+// Guest memory that a stage's buffer descriptor binds; nothing without a size.
+struct ShaderBufferRange {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+
+	bool operator==(const ShaderBufferRange&) const = default;
+};
+
 struct ShaderStageRuntime {
 	const ShaderModule*                           module    = nullptr;
 	const ShaderRecompiler::IR::ResourceSnapshot* resources = nullptr;
+	// What DescribeBuffers gives, if another thread has called it already.
+	const std::vector<ShaderBufferRange>*         buffer_ranges = nullptr;
 
 	[[nodiscard]] explicit operator bool() const {
 		return module != nullptr && resources != nullptr;

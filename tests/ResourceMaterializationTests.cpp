@@ -1139,8 +1139,10 @@ void TestWalkerAsksBeforeLoading() {
   Check(compare(8u, 2u, 6u).gpu_words.empty(), "a word the host needs was left to the GPU");
   std::vector<std::pair<uint64_t, uint64_t>> missing;
   t_srt_readbacks.needed = false;
-  ProbeResources(plan, asking, missing);
-  Check(missing == std::vector{std::pair{base + page + 0x40u, uint64_t{4}}} &&
+  ResourceSnapshot probed;
+  ResourceSpecialization probed_as;
+  Check(!ProbeResources(plan, asking, missing, probed, probed_as) &&
+            missing == std::vector{std::pair{base + page + 0x40u, uint64_t{4}}} &&
             !t_srt_readbacks.needed && t_srt_readbacks.missing == nullptr,
         "a probe did not list the word the host needs, or read it");
   Check(compare(8u, 2u, 6u).flat[8] == PageWord(base + page + 0x40u) && t_srt_readbacks.needed,
@@ -2178,6 +2180,113 @@ void TestMixedTablesShareModule() {
   }
 }
 
+// Which textures and samplers of a material differ changes with the materials in view, and with it
+// what is a table. One module serves every mix, and every key still leads to what it had.
+void TestMaterialTablesShareModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.descriptor_sources.resize(3u);
+  plan.selector_groups = {0u, 0u, 0u};
+  for (uint32_t i = 0; i < 2u; ++i) {
+    ImageResource image;
+    image.resource_class = ImageResourceClass::Sampled;
+    image.source = i;
+    plan.info.images.push_back(image);
+  }
+  plan.info.samplers.resize(1u);
+  plan.info.samplers[0].source = 2u;
+  // The entries of the two images and the sampler for this many keys; one entry needs no table.
+  const auto variant = [](uint32_t keys, std::array<uint32_t, 3> entries, ResourceSnapshot &snapshot) {
+    snapshot = {.flattened_srt = {77u}};
+    ResourceSpecialization result;
+    result.images.resize(2u, {.numeric_class = Prospero::TextureNumericClass::Float});
+    result.samplers.resize(1u);
+    const auto fill = [&](uint32_t id, uint32_t root, uint32_t dwords, auto &resources, auto &descriptors) {
+      descriptors.push_back({.dwords = {id * 1000u}, .dword_count = dwords});
+      if (entries[id] == 1u) return;
+      resources[root].indirect_root = root;
+      resources[root].indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+      resources[root].indirect_search_iterations = std::bit_width(keys);
+      snapshot.flattened_srt.push_back(keys);
+      for (uint32_t key = 0; key < keys; ++key) {
+        snapshot.flattened_srt.push_back(key * 3u);
+        snapshot.flattened_srt.push_back(key % entries[id]);
+      }
+    };
+    const auto children = [&](uint32_t id, uint32_t root, uint32_t dwords, auto &resources, auto &descriptors) {
+      for (uint32_t i = 1; i < entries[id]; ++i) {
+        auto child = resources[root];
+        child.indirect_mapping_offset = child.indirect_search_iterations = 0u;
+        resources.push_back(child);
+        descriptors.push_back({.dwords = {id * 1000u + i}, .dword_count = dwords});
+      }
+    };
+    fill(0u, 0u, 8u, result.images, snapshot.images);
+    fill(1u, 1u, 8u, result.images, snapshot.images);
+    fill(2u, 0u, 4u, result.samplers, snapshot.samplers);
+    children(0u, 0u, 8u, result.images, snapshot.images);
+    children(1u, 1u, 8u, result.images, snapshot.images);
+    children(2u, 0u, 4u, result.samplers, snapshot.samplers);
+    return result;
+  };
+  // What each key selects, searched as the shader does.
+  const auto read = [](const ResourceSpecialization &module, const ResourceSnapshot &snapshot, uint32_t keys) {
+    std::vector<uint32_t> result;
+    const auto select = [&](const auto &resources, const auto &descriptors, uint32_t root) {
+      Check(resources.size() == descriptors.size(), "a descriptor is missing");
+      std::vector<uint32_t> table{root};
+      for (uint32_t i = 0; i < resources.size(); ++i)
+        if (i != root && resources[i].indirect_root == root) table.push_back(i);
+      const auto &flat = snapshot.flattened_srt;
+      const auto base = resources[root].indirect_mapping_offset;
+      for (uint32_t key = 0; key < keys; ++key) {
+        uint32_t ordinal = 0u, low = 0u, high = resources[root].indirect_root == root ? flat.at(base) : 0u;
+        for (uint32_t step = 0; step < resources[root].indirect_search_iterations && low < high; ++step) {
+          const auto mid = (low + high) / 2u;
+          if (flat.at(base + 1u + mid * 2u) < key * 3u) low = mid + 1u;
+          else high = mid;
+        }
+        if (resources[root].indirect_root == root && low < flat.at(base) && flat.at(base + 1u + low * 2u) == key * 3u)
+          ordinal = flat.at(base + 2u + low * 2u);
+        result.push_back(descriptors.at(table.at(ordinal)).dwords[0]);
+      }
+    };
+    select(module.images, snapshot.images, 0u);
+    select(module.images, snapshot.images, 1u);
+    select(module.samplers, snapshot.samplers, 0u);
+    return result;
+  };
+  constexpr std::array<uint32_t, 5> keys{3u, 20u, 90u, 60u, 5u};
+  constexpr std::array<std::array<uint32_t, 3>, 5> entries{{{3, 1, 1}, {4, 1, 1}, {9, 12, 3}, {1, 7, 2}, {1, 1, 1}}};
+  std::array<ResourceSnapshot, 5> snapshots;
+  std::array<ResourceSpecialization, 5> variants;
+  for (size_t i = 0; i < variants.size(); ++i) variants[i] = variant(keys[i], entries[i], snapshots[i]);
+  auto merged = variants[0];
+  const std::array known{&variants[1]};
+  MergeSpecializations(plan, known, &snapshots[0], merged, true);
+  Check(merged.images.size() == 2u + 2u * 16u && merged.samplers.size() == 5u,
+        "an image or sampler that a material selects did not become a table");
+  for (size_t i = 0; i < variants.size(); ++i) {
+    Check(ServesSpecialization(plan, merged, variants[i], &snapshots[i]), "a mix of tables needed its own module");
+    const auto wanted = read(variants[i], snapshots[i], keys[i]);
+    FitSnapshot(plan, merged, variants[i], snapshots[i]);
+    Check(read(merged, snapshots[i], keys[i]) == wanted, "a material got the texture or sampler of another");
+    Check(std::ranges::none_of(snapshots[i].samplers, [](const auto &sampler) { return sampler.dwords[0] < 2000u; }),
+          "a spare sampler is not a copy of its root");
+  }
+  // Merging again, as every start does with the listed variants, changes nothing.
+  auto again = variants[4];
+  const std::array all{&variants[2], &merged, &variants[0]};
+  MergeSpecializations(plan, all, nullptr, again, true);
+  Check(ServesSpecialization(plan, merged, again, nullptr), "the merged module changes with every start");
+  // Without a common selector they stay as they are, and so they do for other games.
+  auto apart = variants[0];
+  MergeSpecializations(plan, known, &snapshots[0], apart);
+  Check(apart.samplers.size() == 1u && apart.images.size() == 2u + 16u, "another game got material tables");
+}
+
 // A vertex program that samples a 3D texture in one draw and a 2D one in another binds both, and a
 // word says which one to read.
 void TestEitherDimensionSharesModule() {
@@ -2466,6 +2575,7 @@ int main() {
   TestTableCapacitySharesModule();
   TestSearchedImageTablesShareModule();
   TestMixedTablesShareModule();
+  TestMaterialTablesShareModule();
   TestHeapBesideMixedTable();
   TestEitherDimensionSharesModule();
   TestLargeTableSharesEqualDescriptors();

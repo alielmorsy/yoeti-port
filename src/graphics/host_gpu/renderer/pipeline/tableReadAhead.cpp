@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
 #include <algorithm>
@@ -81,6 +82,15 @@ uint64_t Address(uint32_t low, uint32_t high) {
 uint64_t Mix(uint64_t value) {
 	value = (value ^ (value >> 31u)) * 0x9e3779b97f4a7c15ull;
 	return value ^ (value >> 29u);
+}
+
+void Prefetch([[maybe_unused]] const void* data, [[maybe_unused]] size_t size) {
+#if defined(__x86_64__) || defined(_M_X64)
+	constexpr size_t MaxBytes = 1024;
+	for (size_t offset = 0; offset < std::min(size, MaxBytes); offset += 64u) {
+		_mm_prefetch(static_cast<const char*>(data) + offset, _MM_HINT_T0);
+	}
+#endif
 }
 
 // Two results with one key only cost a rejection, since Take compares everything.
@@ -620,15 +630,35 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		result->shader->Missed();
 	}
 	m_keys[slot].store(0, std::memory_order_release);
-#if defined(__x86_64__) || defined(_M_X64)
-	// The next stage usually takes the next result, which lies in the helper's cache until then.
-	const auto* next = reinterpret_cast<const char*>(
-	    &m_results[m_next[slot].load(std::memory_order_relaxed)]);
-	for (size_t offset = 0; offset < sizeof(Result); offset += 64u) {
-		_mm_prefetch(next + offset, _MM_HINT_T0);
+	if constexpr (GpuThread) {
+		PrefetchAfter(slot);
+	} else {
+		Prefetch(&m_results[m_next[slot].load(std::memory_order_relaxed)], sizeof(Result));
 	}
-#endif
 	return good;
+}
+
+// Results are usually taken in the order made, and lie in the helper's cache until then: the next one
+// was fetched during the last call, now what it points to follows, and the one after it.
+void TableReadAhead::PrefetchAfter(uint32_t slot) const {
+	const auto next = m_next[slot].load(std::memory_order_relaxed);
+	if (!g_dispatch_fast) [[unlikely]] {
+		Prefetch(&m_results[next], sizeof(Result));
+		return;
+	}
+	Prefetch(&m_results[m_next[next].load(std::memory_order_relaxed)], sizeof(Result));
+	if (m_keys[next].load(std::memory_order_acquire) <= Busy) [[unlikely]] {
+		return;
+	}
+	// Another thread may take the result meanwhile. What is read here only says where to fetch.
+	const auto& result = m_results[next];
+	const auto  each   = [&](const auto&... parts) {
+		(Prefetch(parts.data(), parts.size() * sizeof(parts[0])), ...);
+	};
+	each(result.heaps, result.ranges, result.resources.buffers, result.resources.images,
+	     result.resources.samplers, result.resources.flattened_srt, result.resources.gpu_srt_words,
+	     result.resources.user_data, result.specialization.buffers, result.specialization.images,
+	     result.specialization.samplers);
 }
 
 void TableReadAhead::AddCounts(Taker& taker) {

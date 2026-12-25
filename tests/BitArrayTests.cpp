@@ -35,6 +35,9 @@ void TestPointAndRangeOperations() {
   Check(bits.Any(67, 68) && bits.Any(0, 61) && !bits.Any(0, 60) &&
             !bits.Any(68, 128) && !bits.Any(64, 64),
         "Any tested the wrong bits");
+  Check(bits.All(60, 68) && bits.All(63, 65) && !bits.All(59, 68) &&
+            !bits.All(60, 69),
+        "All tested the wrong bits");
   for (size_t index = 0; index < 128; index++) {
     Check(bits.Get(index) == (index >= 60 && index < 68),
           "cross-word SetRange changed the wrong bits");
@@ -284,6 +287,11 @@ void TestTrackerSizedRandomizedDifferential() {
                           reference.begin() + any_last,
                           [](bool value) { return value; }),
           "tracker-sized randomized range test diverged");
+    Check(bits.All(any_first, any_last) ==
+              std::all_of(reference.begin() + any_first,
+                          reference.begin() + any_last,
+                          [](bool value) { return value; }),
+          "tracker-sized randomized All diverged");
 
     size_t expected = 0;
     for (const auto [begin, end] : bits) {

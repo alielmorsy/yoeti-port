@@ -1,3 +1,16 @@
+#if defined(_WIN32) && defined(_MSC_VER)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef CreateDirectory
+#undef CreateDirectory
+#endif
+#ifdef DeleteFile
+#undef DeleteFile
+#endif
+#endif
+
 #include "kernel/fileSystem.h"
 
 #include "common/archive.h"
@@ -192,13 +205,56 @@ static uint64_t ReadDirectory(File* file, void* buf, uint64_t count) {
 	return bytes;
 }
 
-// The system itself rejects a buffer the guest may not write as a whole, and then reads nothing.
-static void ReadToGuest(Common::File& file, void* buf, uint32_t size, uint32_t* bytes_read) {
-	if (Memory::CanGuestWrite(reinterpret_cast<uint64_t>(buf), size)) {
-		file.ReadToGuest(buf, size, bytes_read);
-	} else {
-		file.Read(buf, size, bytes_read);
+static bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
+	if (size == 0) {
+		return true;
 	}
+#if defined(_WIN32) && defined(_MSC_VER)
+	__try {
+		std::memcpy(dst, src, size);
+		return true;
+	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+	                                                            : EXCEPTION_CONTINUE_SEARCH) {
+		return false;
+	}
+#else
+	std::memcpy(dst, src, size);
+	return true;
+#endif
+}
+
+// The system itself rejects a buffer the guest may not write as a whole, and then reads nothing.
+// Returns false if the guest unmaps or write-protects the buffer between the check and the copy.
+static bool ReadToGuest(Common::File& file, void* buf, uint32_t size, uint32_t* bytes_read) {
+	if (!Memory::CanGuestWrite(reinterpret_cast<uint64_t>(buf), size)) {
+		file.Read(buf, size, bytes_read);
+		return true;
+	}
+	constexpr uint32_t                chunk_size = 1u << 20u;
+	thread_local std::vector<uint8_t> chunk;
+	if (chunk.size() < std::min(size, chunk_size)) {
+		chunk.resize(std::min(size, chunk_size));
+	}
+	uint32_t read = 0;
+	while (read < size) {
+		const auto step = std::min(size - read, chunk_size);
+		uint32_t   got  = 0;
+		file.Read(chunk.data(), step, &got);
+		if (!SafeGuestMemcpy(static_cast<uint8_t*>(buf) + read, chunk.data(), got)) {
+			if (bytes_read != nullptr) {
+				*bytes_read = read;
+			}
+			return false;
+		}
+		read += got;
+		if (got < step) {
+			break;
+		}
+	}
+	if (bytes_read != nullptr) {
+		*bytes_read = read;
+	}
+	return true;
 }
 
 static int PosixToKernel(int posix_errno) {
@@ -720,11 +776,15 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	const auto remaining  = pos < file_size ? file_size - pos : 0;
 	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
 	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
-	ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	uint32_t   bytes_read = 0;
+	const bool copy_ok    = ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 
 	file->mutex.Unlock();
+
+	if (!copy_ok) {
+		return KERNEL_ERROR_EFAULT;
+	}
 
 	if (is_invalid) {
 		LOGF("\tfile is invalid\n");
@@ -849,11 +909,15 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	                         std::min<uint64_t>(nbytes, remaining));
 	uint32_t bytes_read = 0;
 	file->f.Seek(offset);
-	ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	const bool copy_ok = ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 	file->f.Seek(pos);
 
 	file->mutex.Unlock();
+
+	if (!copy_ok) {
+		return KERNEL_ERROR_EFAULT;
+	}
 
 	if (is_invalid) {
 		LOGF("\tfile is invalid\n");
@@ -951,7 +1015,11 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		const auto count = static_cast<uint32_t>(std::min<uint64_t>(buffer.iov_len, remaining));
 		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
 		uint32_t bytes = 0;
-		ReadToGuest(file->f, buffer.iov_base, count, &bytes);
+		if (!ReadToGuest(file->f, buffer.iov_base, count, &bytes)) {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
+			(void)file->f.Seek(position);
+			return KERNEL_ERROR_EFAULT;
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
 		bytes_read += bytes;
 		remaining -= bytes;

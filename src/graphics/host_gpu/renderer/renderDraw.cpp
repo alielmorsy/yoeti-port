@@ -641,16 +641,6 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 	return size;
 }
 
-struct VertexBufferRange {
-	uint64_t base_address;
-	uint64_t requested_end;
-	uint64_t acquired_end;
-	Buffer*  buffer;
-	uint64_t offset;
-
-	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
-};
-
 struct PreparedVertexBuffers {
 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
 
@@ -661,19 +651,17 @@ struct PreparedVertexBuffers {
 	uint32_t                               count = 0;
 };
 
-static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
-                                 PreparedVertexBuffers& prepared) {
+void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRanges& vertices) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 
 	// Collect the non-empty guest vertex ranges.
-	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes;
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges;
-	uint32_t                                                      range_count = 0;
+	auto&    ranges      = vertices.ranges;
+	uint32_t range_count = 0;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
 		const auto  size   = VertexBufferDescriptorSize(i, vs_input_info);
-		sizes[i]           = size;
+		vertices.sizes[i]  = size;
 		if (size == 0) {
 			continue;
 		}
@@ -681,34 +669,45 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 			     vertex.addr, size);
 		}
-		ranges[range_count++] = {.base_address = vertex.addr, .requested_end = vertex.addr + size};
+		ranges[range_count++] = {vertex.addr, vertex.addr + size};
 	}
 
 	std::sort(ranges.begin(), ranges.begin() + range_count,
-	          [](const VertexBufferRange& left, const VertexBufferRange& right) {
-		          return left.base_address < right.base_address;
-	          });
+	          [](const auto& left, const auto& right) { return left.begin < right.begin; });
 
 	// Merge overlapping or touching ranges in place before acquiring host buffers.
 	uint32_t merged_count = 0;
 	for (uint32_t i = 0; i < range_count; i++) {
-		const auto& range = ranges[i];
-		if (merged_count != 0 && ranges[merged_count - 1].requested_end >= range.base_address) {
-			auto& merged         = ranges[merged_count - 1];
-			merged.requested_end = std::max(merged.requested_end, range.requested_end);
+		const auto range = ranges[i];
+		if (merged_count != 0 && ranges[merged_count - 1].end >= range.begin) {
+			auto& merged = ranges[merged_count - 1];
+			merged.end   = std::max(merged.end, range.end);
 			continue;
 		}
 		ranges[merged_count++] = range;
 	}
-	const auto merged_ranges = std::span(ranges).first(merged_count);
+	for (auto& range: std::span(ranges).first(merged_count)) {
+		// PPSA20298
+		range.end = range.begin + Libs::LibKernel::Memory::ClampRangeSize(range.begin,
+		                                                                  range.end - range.begin);
+	}
+	vertices.count = merged_count;
+}
+
+static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                 const VertexRanges* known, PreparedVertexBuffers& prepared) {
+	VertexRanges own;
+	if (known == nullptr) {
+		DescribeVertexBuffers(vs_input_info, own);
+		known = &own;
+	}
+	const auto merged_ranges = std::span(known->ranges).first(known->count);
 
 	auto& cache = buffer.GetContext().GetBufferCache();
-	for (auto& range: merged_ranges) {
-		// PPSA20298
-		const auto size =
-		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
-		range.acquired_end = range.base_address + size;
-		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
+	std::array<std::pair<Buffer*, uint64_t>, ShaderVertexInputInfo::RES_MAX> acquired;
+	for (size_t i = 0; i < merged_ranges.size(); i++) {
+		const auto& range = merged_ranges[i];
+		acquired[i]       = cache.ObtainBuffer(range.begin, range.end - range.begin, false);
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -716,7 +715,7 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	vk::Buffer null_buffer = nullptr;
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
-		const auto  size   = sizes[i];
+		const auto  size   = known->sizes[i];
 		if (size == 0) {
 			if (null_buffer == nullptr) {
 				null_buffer = cache.GetBuffer(NULL_BUFFER_ID).Handle();
@@ -727,17 +726,18 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 
-		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexRanges::Range& value) {
+			return vertex.addr >= value.begin && vertex.addr < value.end;
 		});
 		if (range == merged_ranges.end()) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
 		}
 
-		prepared.buffers[i] = range->buffer->Handle();
-		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
-		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
+		const auto& [host, offset] = acquired[static_cast<size_t>(range - merged_ranges.begin())];
+		prepared.buffers[i]        = host->Handle();
+		prepared.offsets[i]        = offset + vertex.addr - range->begin;
+		prepared.sizes[i]          = std::min(size, range->end - vertex.addr);
 	}
 }
 
@@ -846,11 +846,51 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	    !SameBytes(last.depth, hw.GetDepthRenderTarget()) ||
 	    !SameBytes(last.render_control, hw.GetRenderControl()) ||
 	    !SameBytes(last.depth_control, hw.GetDepthControl()) ||
-	    !SameBytes(last.stencil_control, hw.GetStencilControl()) ||
-	    !SameBytes(last.stencil_mask, hw.GetStencilMask()) ||
 	    last.depth_clear_value != hw.GetDepthClearValue() ||
 	    last.stencil_clear_value != hw.GetStencilClearValue()) {
 		return false;
+	}
+	const bool stencil_control_changed = !SameBytes(last.stencil_control, hw.GetStencilControl());
+	const bool stencil_mask_changed    = !SameBytes(last.stencil_mask, hw.GetStencilMask());
+	if ((stencil_control_changed || stencil_mask_changed) && m_targets.depth.stencil_test_enable) {
+		const auto& sc = hw.GetStencilControl();
+		const auto& sm = hw.GetStencilMask();
+		const auto& z  = hw.GetDepthRenderTarget();
+		const auto& rc = hw.GetRenderControl();
+		const auto& dc = hw.GetDepthControl();
+		const auto  simple_op = [](uint8_t op) {
+			const auto s = static_cast<Prospero::StencilOp>(op);
+			return s != Prospero::StencilOp::kReplaceOp && s != Prospero::StencilOp::kXor;
+		};
+		if (stencil_control_changed || !simple_op(sc.stencil_fail) ||
+		    !simple_op(sc.stencil_zpass) || !simple_op(sc.stencil_zfail) ||
+		    (dc.backface_enable && (!simple_op(sc.stencil_fail_bf) ||
+		                            !simple_op(sc.stencil_zpass_bf) ||
+		                            !simple_op(sc.stencil_zfail_bf)))) {
+			return false;
+		}
+		const bool    stencil_ops_disabled =
+		    rc.stencil_clear_enable || z.depth_view.stencil_write_disable;
+		const uint8_t front_write_mask = stencil_ops_disabled ? 0 : sm.stencil_writemask;
+		const uint8_t back_write_mask  = stencil_ops_disabled ? 0 : sm.stencil_writemask_bf;
+		// ConvertStencilOp bakes eKeep when write_mask == 0, so a zero <-> non-zero transition
+		// must re-resolve stencil ops instead of updating only the dynamic masks.
+		if ((front_write_mask == 0) != (m_targets.depth.stencil_front.writeMask == 0) ||
+		    (dc.backface_enable &&
+		     (back_write_mask == 0) != (m_targets.depth.stencil_back.writeMask == 0))) {
+			return false;
+		}
+		m_targets.depth.stencil_front.compareMask = sm.stencil_mask;
+		m_targets.depth.stencil_front.writeMask   = front_write_mask;
+		m_targets.depth.stencil_front.reference   = sm.stencil_testval;
+		if (dc.backface_enable) {
+			m_targets.depth.stencil_back.compareMask = sm.stencil_mask_bf;
+			m_targets.depth.stencil_back.writeMask   = back_write_mask;
+			m_targets.depth.stencil_back.reference   = sm.stencil_testval_bf;
+		} else {
+			m_targets.depth.stencil_back = m_targets.depth.stencil_front;
+		}
+		std::memcpy(&m_target_registers.stencil_mask, &sm, sizeof(sm));
 	}
 	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
 		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
@@ -1243,7 +1283,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;
 	if (!mesh_active) {
-		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+		AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
 		index_binding = PrepareIndexBuffer(buffer, index_source);
 	} else if (draw.indexed) {
 		const auto [indices, offset] =

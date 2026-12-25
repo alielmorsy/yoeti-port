@@ -3,13 +3,19 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/renderDraw.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -37,6 +43,9 @@ void Pause() {
 
 DrawRuns::DrawRuns(RenderContext& context, uint32_t threads)
     : m_context(context), m_slots(std::make_unique<Slot[]>(MaxDraws)) {
+	if (const char* env = std::getenv("KYTY_DRAW_RANGES"); env != nullptr) {
+		m_describes = std::strcmp(env, "0") != 0;
+	}
 	m_finders.reserve(threads);
 	m_threads.reserve(threads);
 	for (uint32_t i = 0; i < threads; ++i) {
@@ -114,15 +123,38 @@ void DrawRuns::CollectCounts() {
 }
 
 void DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
-	auto& draw = slot.draw;
+	auto& draw               = slot.draw;
+	draw.state.vertex_ranges = nullptr;
 	try {
-		draw.ready = m_context.GetPipelineCache().FindGraphicsPrograms(
+		const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
 		    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
 		    draw.state);
+		if (found && m_describes) Describe(draw);
+		draw.ready = found;
 	} catch (const Common::CheckFailed&) {
 		// The GPU thread comes to the same check.
 	}
 	slot.progress.store(Progress::Done, std::memory_order_release);
+}
+
+// The sizes depend on the memory map, whose changes FinishGraphicsPrograms notices.
+void DrawRuns::Describe(NotedDraw& draw) const {
+	auto&       state    = draw.state;
+	auto&       vertex   = state.vertex_info[0].stage;
+	auto&       pixel    = state.ps_input_info.stage;
+	const auto& graphics = m_context.GetGraphics();
+	const std::array<const ShaderStageRuntime*, 2> both {&vertex, &pixel};
+	const auto stages = std::span {both}.first(state.ps_active ? 2u : 1u);
+	DescribeBuffers(graphics, stages, vertex, draw.vertex_stage_buffers);
+	if (state.ps_active) {
+		DescribeBuffers(graphics, stages, pixel, draw.pixel_stage_buffers);
+		pixel.buffer_ranges = &draw.pixel_stage_buffers;
+	}
+	vertex.buffer_ranges = &draw.vertex_stage_buffers;
+	if (vertex.module->info.stage != ShaderType::Mesh) {
+		DescribeVertexBuffers(state.vertex_info[0], draw.vertex_buffers);
+		state.vertex_ranges = &draw.vertex_buffers;
+	}
 }
 
 void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) {

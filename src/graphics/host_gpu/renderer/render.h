@@ -13,9 +13,11 @@
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -103,10 +105,34 @@ struct SubmitInfo {
 // whose descriptors do not conflict, 2 (default) also where the guest does not order them.
 [[nodiscard]] int ComputeOverlapLevel();
 
+// Ranges as they come. For a dispatch's few, and for those of many that are mostly dropped unread.
+class RangeList {
+public:
+	void Add(uint64_t address, uint64_t size) {
+		EXIT_IF(size == 0 || size > UINT64_MAX - address);
+		m_ranges.emplace_back(address, address + size);
+	}
+	void               Clear() { m_ranges.clear(); }
+	[[nodiscard]] bool Empty() const { return m_ranges.empty(); }
+	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size) const {
+		return std::ranges::any_of(m_ranges, [end = address + size, address](const auto& range) {
+			return range.first < end && address < range.second;
+		});
+	}
+	template <typename Func>
+	void ForEach(Func&& func) const {
+		for (const auto& [begin, end]: m_ranges) func(begin, end);
+	}
+
+private:
+	std::vector<std::pair<uint64_t, uint64_t>> m_ranges;
+};
+
 // What dispatches access: guest buffer ranges and images of their descriptors, and more.
-struct ComputeAccess {
-	RangeSet             reads;
-	RangeSet             writes;
+template <typename Ranges>
+struct ComputeAccesses {
+	Ranges               reads;
+	Ranges               writes;
 	std::vector<ImageId> images_read;
 	std::vector<ImageId> images_written;
 	// Hashes of shaders that read guest memory by address: any of it. They write by descriptor only.
@@ -114,8 +140,10 @@ struct ComputeAccess {
 	bool                  any_image = false; // Reads a resident image heap.
 	bool                  gds       = false;
 
-	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& other) const;
-	void                                                  Merge(const ComputeAccess& other);
+	// Goes through all ranges of other, and searches these for each.
+	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier>
+	     Conflict(const ComputeAccesses<RangeList>& other) const;
+	void Merge(const ComputeAccesses<RangeList>& other);
 	// Keeps the memory: every dispatch and every barrier starts a new list.
 	void Clear() {
 		reads.Clear();
@@ -126,6 +154,7 @@ struct ComputeAccess {
 		any_image = gds = false;
 	}
 };
+using ComputeAccess = ComputeAccesses<RangeList>;
 
 // The dispatches recorded since the last barrier. The guest orders dispatches with waits, flushes
 // and labels, and each ends its draw window (BufferCache::EndDrawWindow). Dispatches of one window
@@ -145,9 +174,9 @@ public:
 		m_earlier.Clear();
 		m_current.Clear();
 	}
-	[[nodiscard]] uint64_t             Window() const noexcept { return m_window; }
-	[[nodiscard]] const ComputeAccess& Earlier() const noexcept { return m_earlier; }
-	[[nodiscard]] const ComputeAccess& Current() const noexcept { return m_current; }
+	[[nodiscard]] uint64_t                         Window() const noexcept { return m_window; }
+	[[nodiscard]] const ComputeAccesses<RangeSet>& Earlier() const noexcept { return m_earlier; }
+	[[nodiscard]] const ComputeAccess&             Current() const noexcept { return m_current; }
 
 private:
 	void Enter(uint64_t window) {
@@ -158,8 +187,10 @@ private:
 		}
 	}
 
-	ComputeAccess m_earlier;
-	ComputeAccess m_current; // Of the dispatches in m_window.
+	ComputeAccesses<RangeSet> m_earlier;
+	// Of the dispatches in m_window, which no other one of it is compared with. Most groups end
+	// before their window does.
+	ComputeAccess m_current;
 	uint64_t      m_window = 0;
 };
 

@@ -39,6 +39,7 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+static thread_local bool          g_yielded_to_compute = false;
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -806,6 +807,7 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 
+		g_yielded_to_compute = false;
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
@@ -814,10 +816,12 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
-			submission.blocked = true;
+			submission.blocked   = !g_yielded_to_compute;
+			g_yielded_to_compute = false;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 		} else {
+			g_yielded_to_compute = false;
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {
 					queue.front().blocked = false;
@@ -964,20 +968,48 @@ static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode) {
 }
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
-	const bool debug_dump = graphics_debug_dump_enabled();
-	auto*      read_ahead = m_renderer.GetPipelineCache().GetReadAhead();
-	const auto* draw_runs = m_renderer.GetDrawRuns();
+	constexpr uint32_t YieldCheckInterval        = 64;
+	const bool         debug_dump                = graphics_debug_dump_enabled();
+	auto*              read_ahead                = m_renderer.GetPipelineCache().GetReadAhead();
+	const auto*        draw_runs                 = m_renderer.GetDrawRuns();
+	uint32_t           packets_since_yield_check = 0;
 	while (!execution.m_buffer_stack.empty()) {
 		// With draws noted, this waits for them: it may submit, or serve another thread's request.
 		const bool noted = draw_runs != nullptr && !draw_runs->Empty();
 		if (!noted) {
 			ProcessBetweenPackets();
 		}
-		auto& cursor = execution.m_buffer_stack.back();
-		if (cursor.offset_dw == cursor.commands.size()) {
+		if (execution.m_buffer_stack.back().offset_dw ==
+		    execution.m_buffer_stack.back().commands.size()) {
 			execution.m_buffer_stack.pop_back();
 			continue;
 		}
+		if (++packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
+		    execution.m_awaiting_since == std::chrono::steady_clock::time_point {} &&
+		    !IsAsyncComputeQueue() && g_gpu_state != nullptr) {
+			packets_since_yield_check = 0;
+			bool compute_ready        = false;
+			{
+				Common::LockGuard lock(g_gpu_state->m_queue_mutex);
+				for (uint32_t id = 1; id < GuestGpu::QueueCount; id++) {
+					if (!g_gpu_state->m_queues[id].empty() &&
+					    !g_gpu_state->m_queues[id].front().blocked) {
+						compute_ready = true;
+						break;
+					}
+				}
+			}
+			if (compute_ready) {
+				// Flush any pending draw run before handing the shared scheduler/caches to compute.
+				if (draw_runs != nullptr && !draw_runs->Empty()) {
+					RecordNotedDraws();
+					ProcessBetweenPackets();
+				}
+				g_yielded_to_compute = true;
+				return;
+			}
+		}
+		auto& cursor = execution.m_buffer_stack.back();
 
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());

@@ -619,9 +619,19 @@ void PipelineCache::MergeListedModules(std::stop_token stop) {
 			IoAll(bytes, *variant);
 			return std::pair {empty(variant), XXH3_64bits(bytes.bytes.data(), bytes.bytes.size())};
 		});
+		// Only for shaders that select textures by material: the rules for Ghost of Yotei would build
+		// others anew without need, some of which take the driver minutes.
+		const bool materials =
+		    m_shader_list_path.filename().string().starts_with("PPSA26344") && // Named after its game.
+		    std::ranges::any_of(variants, [](const Specialization* variant) {
+			    return std::ranges::any_of(variant->images, [](const auto& image) {
+				    return image.indirect_search_iterations != 0u &&
+				           image.indirect_search_iterations != ShaderRecompiler::IR::ImageResource::EitherDimension;
+			    });
+		    });
 		auto merged = *variants.front();
 		ShaderRecompiler::IR::MergeSpecializations(program.resource_plan, std::span(variants).subspan(1),
-		                                           nullptr, merged);
+		                                           nullptr, merged, materials);
 		// A module that already serves the merged variant is the merged one of an earlier start.
 		if (std::ranges::any_of(variants, [&](const Specialization* variant) {
 			    return ShaderRecompiler::IR::ServesSpecialization(program.resource_plan, *variant, merged,

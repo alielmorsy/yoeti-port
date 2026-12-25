@@ -192,6 +192,7 @@ private:
 	bool    Materialize(Result& result, const SrtRuntime& dispatch);
 	bool    AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
 	Shader* FindShader(uint64_t base, bool insert);
+	void    PrefetchAfter(uint32_t slot) const;
 	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
 	uint32_t Claim(uint64_t key);
 	void    Count(HelperCount what, uint64_t amount = 1) {

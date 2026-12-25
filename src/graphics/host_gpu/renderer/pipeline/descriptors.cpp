@@ -843,6 +843,16 @@ void RenderExecutor::FinishDepthWrites() {
 	}
 }
 
+static bool SameDescriptorValues(
+    const std::vector<ShaderRecompiler::IR::DescriptorValue>& a,
+    const std::vector<ShaderRecompiler::IR::DescriptorValue>& b) noexcept {
+	using Value = ShaderRecompiler::IR::DescriptorValue;
+	static_assert(std::is_trivially_copyable_v<Value> &&
+	              std::has_unique_object_representations_v<Value>);
+	return a.size() == b.size() &&
+	       (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(Value)) == 0);
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -855,49 +865,113 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.flattened_srt = prepared.flattened_srt_uniform = {};
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory = {};
-	prepared.images.resize(program.info.images.size());
-	prepared.image_sources.resize(program.info.images.size());
 	prepared.shader_data.clear();
-	auto& resolve_cache = m_context.GetResolveCache();
-	PerfDiag::g_image_shader = program.shader_hash;
-	for (uint32_t i = 0; i < program.info.images.size(); i++) {
-		auto& image = prepared.images[i];
-		if (program.info.images[i].heap) {
-			image = {};
-			continue;
-		}
-		auto& source = prepared.image_sources[i];
-		if (program.shader_hash == g_depth_writer && program.info.images[i].written) [[unlikely]] {
-			if (const auto view = BindDepthWrites(runtime, i)) {
-				source           = {};
-				image            = {};
-				image.image_view = view;
-				continue;
+	const auto image_count = program.info.images.size();
+	if (image_count != 0) {
+		auto&       resolve_cache = m_context.GetResolveCache();
+		auto&       texture_cache = m_context.GetTextureCache();
+		const auto  resolve_epoch = resolve_cache.Epoch();
+		const auto  window        = m_context.GetBufferCache().DrawWindow();
+		const auto  tick          = m_context.GetCommandScheduler().CurrentTick();
+		PerfDiag::g_image_shader  = program.shader_hash;
+
+		const bool images_fast_hit =
+		    !m_lod_stats && prepared.images_cache_valid &&
+		    prepared.images_module == runtime.module->id &&
+		    prepared.images_resolve_epoch == resolve_epoch &&
+		    prepared.images.size() == image_count &&
+		    (!prepared.images_has_clear_keys ||
+		     (prepared.images_window == window && prepared.images_tick == tick)) &&
+		    SameDescriptorValues(prepared.image_values, snapshot.images);
+
+		if (images_fast_hit) [[likely]] {
+			m_bound_images.reserve(m_bound_images.size() + image_count);
+			for (const auto& image: prepared.images) {
+				if (image.image_id) {
+					BindImage(image.image_id,
+					          image.desc.type == TextureCache::BindingType::Storage);
+				}
 			}
-		}
-		// ResolveTexture counts mip stats.
-		if (m_lod_stats || source.module != runtime.module->id ||
-		    source.value != snapshot.images[i] ||
-		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-			const auto& resource = program.info.images[i];
-			source               = {snapshot.images[i], runtime.module->id};
-			const auto* known =
-			    m_lod_stats ? nullptr : resolve_cache.FindTexture(resource, snapshot.images[i]);
-			if (known != nullptr) {
-				image = *known;
+		} else {
+			prepared.images.resize(image_count);
+			prepared.image_sources.resize(image_count);
+			bool all_cacheable  = !m_lod_stats && program.shader_hash != g_depth_writer &&
+			                      snapshot.images.size() == image_count;
+			bool has_clear_keys = false;
+			for (uint32_t i = 0; i < image_count; i++) {
+				auto& image = prepared.images[i];
+				if (program.info.images[i].heap) {
+					image = {};
+					continue;
+				}
+				auto& source = prepared.image_sources[i];
+				if (program.shader_hash == g_depth_writer &&
+				    program.info.images[i].written) [[unlikely]] {
+					if (const auto view = BindDepthWrites(runtime, i)) {
+						source           = {};
+						image            = {};
+						image.image_view = view;
+						continue;
+					}
+				}
+				// ResolveTexture counts mip stats.
+				if (m_lod_stats || source.module != runtime.module->id ||
+				    source.value != snapshot.images[i] ||
+				    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
+					const auto& resource = program.info.images[i];
+					source               = {snapshot.images[i], runtime.module->id};
+					const auto* known =
+					    m_lod_stats ? nullptr
+					                : resolve_cache.FindTexture(resource, snapshot.images[i]);
+					if (known != nullptr) {
+						image = *known;
+					} else {
+						auto binding = ResolveTexture(resource, snapshot.images[i]);
+						binding.mip_views.swap(image.mip_views);
+						binding.mip_views.clear();
+						image = std::move(binding);
+						resolve_cache.SetTexture(resource, snapshot.images[i], image);
+					}
+				}
+				if (all_cacheable) {
+					if (image.image_id) {
+						if (image.desc.stamp.epoch == 0 ||
+						    texture_cache.m_slot_images[image.image_id].backing.first_level != 0) {
+							all_cacheable = false;
+						} else {
+							has_clear_keys |= image.desc.stamp.clear_keys;
+						}
+					} else if (image.desc.info.data.size != 0) {
+						// FindImage failed due to overlap; must retry next draw.
+						all_cacheable = false;
+					}
+				}
+				BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
+			}
+			// Only mark the whole array cacheable if no invalidation occurred mid-loop.
+			const bool clear_keys_stable =
+			    !has_clear_keys || (m_context.GetBufferCache().DrawWindow() == window &&
+			                        m_context.GetCommandScheduler().CurrentTick() == tick);
+			if (all_cacheable && resolve_cache.Epoch() == resolve_epoch && clear_keys_stable) {
+				prepared.image_values          = snapshot.images;
+				prepared.images_module         = runtime.module->id;
+				prepared.images_resolve_epoch  = resolve_epoch;
+				prepared.images_window         = window;
+				prepared.images_tick           = tick;
+				prepared.images_has_clear_keys = has_clear_keys;
+				prepared.images_cache_valid    = true;
 			} else {
-				auto binding = ResolveTexture(resource, snapshot.images[i]);
-				binding.mip_views.swap(image.mip_views);
-				binding.mip_views.clear();
-				image = std::move(binding);
-				resolve_cache.SetTexture(resource, snapshot.images[i], image);
+				prepared.images_cache_valid = false;
 			}
 		}
-		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
+	} else {
+		prepared.images.clear();
+		prepared.image_sources.clear();
+		prepared.images_cache_valid = false;
 	}
 	// The sampler cache keeps every sampler it made.
 	if (prepared.sampler_module != runtime.module->id ||
-	    prepared.sampler_values != snapshot.samplers) {
+	    !SameDescriptorValues(prepared.sampler_values, snapshot.samplers)) {
 		prepared.sampler_module = runtime.module->id;
 		prepared.sampler_values = snapshot.samplers;
 		prepared.samplers.clear();
@@ -917,60 +991,79 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
-void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
-	KYTY_PROFILER_FUNCTION();
-	auto& cache = m_context.GetBufferCache();
-	for (auto* stage: stages) {
-		auto&       prepared = *stage;
-		const auto& program  = prepared.runtime->module->info;
-		const auto& snapshot = *prepared.runtime->resources;
-		const auto& layout   = program.bindings;
-		for (const auto& [index, address]: snapshot.gpu_srt_words) {
-			(void)cache.FindBuffer(address, sizeof(uint32_t));
-		}
-		prepared.buffer_sources.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
-		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
+void DescribeBuffers(const GraphicContext&                      graphics,
+                     std::span<const ShaderStageRuntime* const> stages,
+                     const ShaderStageRuntime& stage, std::vector<ShaderBufferRange>& ranges) {
+	const auto& program  = stage.module->info;
+	const auto& snapshot = *stage.resources;
+	ranges.assign(program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)], {});
+	if (ranges.empty()) {
+		return;
+	}
+	for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
+		const auto& metadata = program.info.buffers[resource];
+		if (metadata.descriptor_index == UINT32_MAX) continue;
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+		const auto address = descriptor.Base48();
+		auto size = BufferBindingSize(metadata, descriptor);
+		if (address == 0 || size == 0) {
 			continue;
 		}
-		for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
-			const auto& metadata = program.info.buffers[resource];
-			if (metadata.descriptor_index == UINT32_MAX) continue;
-			auto& source = prepared.buffer_sources[metadata.descriptor_index];
-			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
-			const auto address = descriptor.Base48();
-			auto size = BufferBindingSize(metadata, descriptor);
-			if (address == 0 || size == 0) {
-				source = {};
-				continue;
-			}
-			if (descriptor.NumRecords() == UINT32_MAX) {
-				if (program.info.buffers[resource].written) {
-					// Sentinel write ranges end before tables captured by any bound stage.
-					for (const auto* reader: stages) {
-						for (const auto [read_address, read_size]: reader->runtime->resources->specialization_reads) {
-							if (read_size == 0) continue;
-							if (read_address > address) {
-								size = std::min(size, read_address - address);
-							} else if (address - read_address < read_size) {
-								EXIT("scalar resource reads overlap a shader buffer write\n");
-							}
+		if (descriptor.NumRecords() == UINT32_MAX) {
+			if (metadata.written) {
+				// Sentinel write ranges end before tables captured by any bound stage.
+				for (const auto* reader: stages) {
+					for (const auto [read_address, read_size]: reader->resources->specialization_reads) {
+						if (read_size == 0) continue;
+						if (read_address > address) {
+							size = std::min(size, read_address - address);
+						} else if (address - read_address < read_size) {
+							EXIT("scalar resource reads overlap a shader buffer write\n");
 						}
 					}
 				}
-				//  PPSA15246
-				const auto& graphics = m_context.GetGraphics();
-				const auto  limit =
-				    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
-				    (graphics.StorageMinAlignment() - 1);
-				size = Libs::LibKernel::Memory::ClampRangeSize(
-				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
-			} else if (size >= (uint64_t {1} << 30u)) {
-				//  PPSA18026
-				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
-				// in pieces, so they end at their last committed range.
-				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
 			}
-			source = {address, size, cache.FindBuffer(address, size)};
+			//  PPSA15246
+			const auto limit =
+			    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+			    (graphics.StorageMinAlignment() - 1);
+			size = Libs::LibKernel::Memory::ClampRangeSize(
+			    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
+		} else if (size >= (uint64_t {1} << 30u)) {
+			//  PPSA18026
+			// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
+			// in pieces, so they end at their last committed range.
+			size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+		}
+		ranges[metadata.descriptor_index] = {address, size};
+	}
+}
+
+void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+	KYTY_PROFILER_FUNCTION();
+	auto& cache = m_context.GetBufferCache();
+	std::array<const ShaderStageRuntime*, 4> runtimes {};
+	EXIT_IF(stages.size() > runtimes.size());
+	std::ranges::transform(stages, runtimes.begin(), [](const auto* stage) { return stage->runtime; });
+	for (auto* stage: stages) {
+		auto& prepared = *stage;
+		for (const auto& [index, address]: prepared.runtime->resources->gpu_srt_words) {
+			(void)cache.FindBuffer(address, sizeof(uint32_t));
+		}
+		const auto* ranges = prepared.runtime->buffer_ranges;
+		if (ranges == nullptr) {
+			DescribeBuffers(m_context.GetGraphics(), std::span {runtimes}.first(stages.size()),
+			                *prepared.runtime, prepared.buffer_ranges);
+			ranges = &prepared.buffer_ranges;
+		}
+		prepared.buffer_sources.resize(ranges->size());
+		for (size_t i = 0; i < ranges->size(); ++i) {
+			const auto [address, size] = (*ranges)[i];
+			if (size == 0) {
+				prepared.buffer_sources[i] = {};
+			} else {
+				prepared.buffer_sources[i] = {address, size, cache.FindBuffer(address, size)};
+			}
 		}
 	}
 }
@@ -1039,7 +1132,8 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		if (!images[i].image_id) continue;
 		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
+			old_image.binding           = {};
+			prepared.images_cache_valid = false;
 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
@@ -1081,7 +1175,21 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		uses_image_heap |= stage->runtime->module->info.info.uses_image_heap;
 	}
 	if (uses_dma) {
-		m_context.PrepareBda();
+		const auto window = m_context.GetBufferCache().DrawWindow();
+		const auto tick   = m_context.GetCommandScheduler().CurrentTick();
+		// Same rationale as CommandBuffer::PrepareComputeBda(): the guest wrote what draws read
+		// before the draw window began, so re-draining m_bda_sync on every draw inside the same
+		// window re-closes pages that another CPU thread is actively writing for the next frame.
+		static thread_local const RenderContext* s_last_bda_context = nullptr;
+		static thread_local uint64_t             s_last_bda_window  = UINT64_MAX;
+		static thread_local uint64_t             s_last_bda_tick    = UINT64_MAX;
+		if (s_last_bda_context != &m_context || s_last_bda_window != window ||
+		    s_last_bda_tick != tick) {
+			m_context.PrepareBda();
+			s_last_bda_context = &m_context;
+			s_last_bda_window  = window;
+			s_last_bda_tick    = tick;
+		}
 	}
 	if (uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
@@ -1160,10 +1268,60 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
+	static thread_local std::vector<vk::ImageMemoryBarrier2> s_image_barriers;
+	s_image_barriers.clear();
+	const auto image_dst_stage = vk::PipelineStageFlagBits2::eAllGraphics |
+	                             vk::PipelineStageFlagBits2::eComputeShader;
+	const bool is_current_cmd  = vk_buffer == m_context.GetCommandScheduler().Current().Native();
+	const auto flush_barriers  = [&]() {
+		if (s_image_barriers.empty()) {
+			return;
+		}
+		buffer.EndRendering();
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(s_image_barriers.size());
+		dependency.pImageMemoryBarriers    = s_image_barriers.data();
+		vk_buffer.pipelineBarrier2(dependency);
+		if (DescriptorStatsEnabled()) {
+			GetDescriptorStats().transit_barriers.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (buffer.ComputePending()) {
+			PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
+		}
+		s_image_barriers.clear();
+	};
+	const auto queue_image_barriers = [&](Image& image, vk::ImageLayout layout,
+	                                      vk::AccessFlags2                     access,
+	                                      std::optional<ImageSubresourceRange> range) {
+		const auto barriers = image.GetBarriers(layout, access, image_dst_stage, range);
+		if (barriers.empty()) {
+			return;
+		}
+		if (is_current_cmd && std::ranges::all_of(barriers, [](const auto& barrier) {
+			    return barrier.oldLayout == vk::ImageLayout::eUndefined;
+		    })) {
+			buffer.EndRendering();
+			for (const auto& barrier: barriers) {
+				m_context.GetCommandScheduler().BarrierFirst(barrier);
+			}
+			return;
+		}
+		// Barriers inside one vkCmdPipelineBarrier2 do not order against each other; if the same
+		// image appears twice in one draw/dispatch with distinct transitions, flush first.
+		if (!s_image_barriers.empty() &&
+		    std::ranges::any_of(s_image_barriers, [&](const vk::ImageMemoryBarrier2& queued) {
+			    return queued.image == image.backing.image;
+		    })) {
+			flush_barriers();
+		}
+		s_image_barriers.insert(s_image_barriers.end(), barriers.begin(), barriers.end());
+	};
+
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		if (descriptors.gds.buffer != nullptr && descriptors.gds_ordered) {
+			flush_barriers();
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
@@ -1194,26 +1352,32 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						EXIT("sampling a writable depth/stencil attachment aspect\n");
 					}
 				}
-				image.Transit(layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
-				                                              : vk::AccessFlags2 {}),
-				              {}, vk_buffer);
+				queue_image_barriers(
+				    image, layout,
+				    image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
+				        (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+				                                    : vk::AccessFlags2 {}),
+				    {});
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
-				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				queue_image_barriers(image, vk::ImageLayout::eGeneral,
+				                     vk::AccessFlagBits2::eShaderRead | storage_access, {});
 			} else if (storage) {
-				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer);
+				queue_image_barriers(
+				    image, vk::ImageLayout::eGeneral,
+				    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
-			}
-			if (DescriptorStatsEnabled()) {
-				GetDescriptorStats().transit_barriers.fetch_add(1, std::memory_order_relaxed);
+				const auto  read_layout = image.ReadLayout();
+				const auto& state       = image.backing.state;
+				if (image.backing.image != nullptr && image.backing.subresource_states.empty() &&
+				    state.layout == read_layout &&
+				    state.access_mask == vk::AccessFlagBits2::eShaderRead) [[likely]] {
+					binding.layout = read_layout;
+					continue;
+				}
+				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead, range);
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -1286,8 +1450,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			const auto kind = *ShaderRecompiler::IR::DescriptorBindingForImage(resource);
 			const auto start = image_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)] +
 			                   resource.descriptor_index;
-			for (uint32_t mip = 0; mip < resource.mip_count; ++mip) {
-				m_descriptor_images[start + mip] = MakeImageInfo(texture, mip);
+			if (resource.mip_count == 1u && texture.image_id && texture.mip_views.empty())
+			    [[likely]] {
+				EXIT_IF(texture.image_view == nullptr ||
+				        texture.layout == vk::ImageLayout::eUndefined);
+				m_descriptor_images[start] = {nullptr, texture.image_view, texture.layout};
+			} else {
+				for (uint32_t mip = 0; mip < resource.mip_count; ++mip) {
+					m_descriptor_images[start + mip] = MakeImageInfo(texture, mip);
+				}
 			}
 		}
 
@@ -1297,6 +1468,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			has_push_data = true;
 		}
 	}
+
+	flush_barriers();
 
 	if (has_push_data) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,

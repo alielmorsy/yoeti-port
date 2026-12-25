@@ -69,11 +69,14 @@ ResourcePlan ExtractResourcePlan(const Program& program);
 std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan);
 bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
+// Lists the GPU-written ranges MaterializeResources would wait for, without waiting or using the
+// image heap. Reads that depend on a missing word show up once that word is there. True if nothing is
+// missing and no image heap was asked for: the result is what MaterializeResources would give. Else
+// it must not be used.
+bool ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
+                    std::vector<std::pair<uint64_t, uint64_t>>& missing, ResourceSnapshot& snapshot,
+                    ResourceSpecialization& specialization);
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
-// Lists the GPU-written ranges MaterializeResources would wait for, without waiting, using the image
-// heap or keeping a result. Reads that depend on a missing word show up once that word is there.
-void ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
-                    std::vector<std::pair<uint64_t, uint64_t>>& missing);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
@@ -100,7 +103,8 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 // With stand_ins, the game is known to bind something else in place of what a draw lacks, so images
 // that the program samples as 3D are bound as both before a second variant asks, and the stride of a
 // stand-in buffer is taken at runtime. Its materials index tables of the textures that are near, so
-// tables that are read alike get the same kinds of images, and more room to grow.
+// tables that are read alike get the same kinds of images, and more room to grow. What it selects by
+// material but finds the same for all materials in view becomes a table, too.
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,

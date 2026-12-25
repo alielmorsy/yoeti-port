@@ -245,7 +245,28 @@ bool ImageHeap::Refresh(Memory& memory) {
 			    m_runs.emplace_back(begin, end);
 		    });
 	}
-	if (gpu_dirty) m_runs.assign(1u, {0u, pages});
+	if (gpu_dirty) {
+		const auto origin = Common::AlignDown(memory.base, TRACKER_PAGE_SIZE);
+		m_context.GetBufferCache().ForEachGpuDirtyRange(
+		    memory.base, memory.size, [&](uint64_t first, uint64_t last) {
+			    const auto begin = static_cast<size_t>((first - origin) / TRACKER_PAGE_SIZE);
+			    const auto end   = static_cast<size_t>(
+			        (last - origin + TRACKER_PAGE_SIZE - 1u) / TRACKER_PAGE_SIZE);
+			    m_runs.emplace_back(begin, std::min(end, pages));
+		    });
+		if (m_runs.size() > 1u) {
+			std::ranges::sort(m_runs);
+			size_t out = 0;
+			for (size_t i = 1u; i < m_runs.size(); ++i) {
+				if (m_runs[i].first <= m_runs[out].second) {
+					m_runs[out].second = std::max(m_runs[out].second, m_runs[i].second);
+				} else {
+					m_runs[++out] = m_runs[i];
+				}
+			}
+			m_runs.resize(out + 1u);
+		}
+	}
 	for (size_t run = 0; run < m_runs.size(); ++run) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);

@@ -96,6 +96,10 @@ public:
 		const auto [start, end] = GetPageRange(offset, size);
 		return GetBits<source>().Any(start, end);
 	}
+	[[nodiscard]] bool IsGpuModifiedThroughout(uint64_t offset, uint64_t size) const {
+		const auto [start, end] = GetPageRange(offset, size);
+		return m_gpu_dirty.All(start, end);
+	}
 
 	// noted(watched) runs once the state is changed and before the protection is: whether that
 	// changes for one of the pages, which with source Cpu means that the region watched it.

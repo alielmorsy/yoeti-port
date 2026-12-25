@@ -7,15 +7,18 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics {
 
+struct GraphicContext;
 struct ShaderStageRuntime;
 
 struct TextureBinding {
@@ -25,6 +28,12 @@ struct TextureBinding {
 	vk::ImageLayout            layout = vk::ImageLayout::eUndefined;
 	std::vector<vk::ImageView> mip_views;
 };
+
+// The guest ranges of a stage's buffers, by their index in the descriptor binding. `stages` are all
+// that are bound with it. Reads only the arguments and the memory map, so any thread may call it.
+void DescribeBuffers(const GraphicContext&                      graphics,
+                     std::span<const ShaderStageRuntime* const> stages,
+                     const ShaderStageRuntime& stage, std::vector<ShaderBufferRange>& ranges);
 
 struct PreparedBindings {
 	struct BufferSource {
@@ -43,9 +52,19 @@ struct PreparedBindings {
 	// Keep the resolved guest range through cache preparation; only the host buffer ID may
 	// become stale and need resolving again when bindings are rebound.
 	std::vector<BufferSource>             buffer_sources;
+	std::vector<ShaderBufferRange>        buffer_ranges; // Scratch.
 	std::vector<vk::DescriptorBufferInfo> buffers;
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;
+	// Whole-array cache for images: valid when module, descriptor words, ResolveCache epoch,
+	// and (when any bound image uses clear_keys) draw window / scheduler tick all match.
+	std::vector<ShaderRecompiler::IR::DescriptorValue> image_values;
+	uint64_t                                           images_module         = 0;
+	uint64_t                                           images_resolve_epoch  = 0;
+	uint64_t                                           images_window         = 0;
+	uint64_t                                           images_tick           = 0;
+	bool                                               images_cache_valid    = false;
+	bool                                               images_has_clear_keys = false;
 	std::vector<vk::Sampler>              samplers;
 	// What the samplers were made from, as for an image.
 	std::vector<ShaderRecompiler::IR::DescriptorValue> sampler_values;

@@ -126,6 +126,10 @@ public:
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	template <typename Func>
+	void ForEachGpuDirtyRange(uint64_t vaddr, uint64_t size, Func&& func) const {
+		m_gpu_modified_ranges.ForEachInRange(vaddr, size, std::forward<Func>(func));
+	}
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
@@ -351,6 +355,7 @@ private:
 	std::vector<VmaAllocation>                        m_bda_backing;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+	RangeSet                                          m_any_checked_color_metadata; // Of them all.
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;

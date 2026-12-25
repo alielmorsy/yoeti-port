@@ -2193,6 +2193,24 @@ int KYTY_SYSV_ABI Getsockname(int s, void* addr, uint32_t* addrlen) {
 	return result;
 }
 
+static bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
+	if (size == 0) {
+		return true;
+	}
+#if defined(_WIN32) && defined(_MSC_VER)
+	__try {
+		std::memcpy(dst, src, size);
+		return true;
+	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+	                                                            : EXCEPTION_CONTINUE_SEARCH) {
+		return false;
+	}
+#else
+	std::memcpy(dst, src, size);
+	return true;
+#endif
+}
+
 int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
 	PRINT_NAME();
 
@@ -2260,14 +2278,22 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 #endif
 		const int guest_timeout =
 		    static_cast<int>(std::min<int64_t>(usec, std::numeric_limits<int>::max()));
-		std::memcpy(optval, &guest_timeout, sizeof(guest_timeout));
+		if (!SafeGuestMemcpy(optval, &guest_timeout, sizeof(guest_timeout))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
 		len = sizeof(guest_timeout);
 	} else {
-		std::memcpy(optval, option.data(), static_cast<size_t>(len));
+		if (!SafeGuestMemcpy(optval, option.data(), static_cast<size_t>(len))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
 	}
 	if (socket_error && len >= static_cast<SocketLength>(sizeof(int))) {
-		auto* error = static_cast<int*>(optval);
-		*error = ConvertHostSocketError(*error);
+		int error = 0;
+		std::memcpy(&error, option.data(), sizeof(error));
+		error = ConvertHostSocketError(error);
+		if (!SafeGuestMemcpy(optval, &error, sizeof(error))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
 	}
 	*optlen = static_cast<uint32_t>(len);
 	return 0;
@@ -2465,7 +2491,9 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 	const bool      waitall  = (flags & MSG_WAITALL) != 0;
 	int             copied   = static_cast<int>(std::min<size_t>(buffered.size(), length));
 	if (copied != 0) {
-		std::memcpy(output, buffered.data(), copied);
+		if (!SafeGuestMemcpy(output, buffered.data(), static_cast<size_t>(copied))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
 		if (!peek) {
 			buffered.erase(buffered.begin(), buffered.begin() + copied);
 			transport.buffered_bytes.store(buffered.size(), std::memory_order_relaxed);
@@ -2504,12 +2532,14 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 			destination = buffered.data() + previous_size;
 		}
 		received = ::recv(socket, destination, requested, flags);
-		if (received > 0 && !in_place) {
-			std::memcpy(output + copied, destination, received);
-		}
 		if (peek) {
 			buffered.resize(previous_size + std::max(received, 0));
 			transport.buffered_bytes.store(buffered.size(), std::memory_order_relaxed);
+		}
+		if (received > 0 && !in_place) {
+			if (!SafeGuestMemcpy(output + copied, destination, static_cast<size_t>(received))) {
+				return copied != 0 ? copied : SetGuestSocketError(Posix::POSIX_EFAULT);
+			}
 		}
 		if (received <= 0) {
 			return copied != 0 || received == 0 ? copied : SetHostSocketError();
@@ -2613,7 +2643,9 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		result = host_len;
 	}
 	if (result > 0 && output != buf) {
-		std::memcpy(buf, output, static_cast<size_t>(result));
+		if (!SafeGuestMemcpy(buf, output, static_cast<size_t>(result))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
 	}
 #endif
 	if (result < 0) {

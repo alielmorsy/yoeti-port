@@ -43,18 +43,22 @@ int ComputeOverlapLevel() {
 	return level;
 }
 
-std::optional<PerfDiag::ComputeBarrier> ComputeAccess::Conflict(const ComputeAccess& other) const {
-	const auto ranges = [](const RangeSet& writes, const RangeSet& accesses) {
+template <typename Ranges>
+std::optional<PerfDiag::ComputeBarrier>
+ComputeAccesses<Ranges>::Conflict(const ComputeAccesses<RangeList>& other) const {
+	const auto ranges = [](const Ranges& earlier, const RangeList& later) {
 		bool found = false;
-		writes.ForEach([&](uint64_t begin, uint64_t end) {
-			found = found || accesses.Intersects(begin, end - begin);
-		});
+		if (!earlier.Empty()) {
+			later.ForEach([&](uint64_t begin, uint64_t end) {
+				found = found || earlier.Intersects(begin, end - begin);
+			});
+		}
 		return found;
 	};
 	const auto images = [](const std::vector<ImageId>& writes, const std::vector<ImageId>& accesses) {
 		return std::ranges::find_first_of(writes, accesses) != writes.end();
 	};
-	if (ranges(writes, other.writes) || ranges(writes, other.reads) || ranges(other.writes, reads) ||
+	if (ranges(writes, other.writes) || ranges(writes, other.reads) || ranges(reads, other.writes) ||
 	    images(images_written, other.images_written) || images(images_written, other.images_read) ||
 	    images(other.images_written, images_read) || (any_image && !other.images_written.empty()) ||
 	    (other.any_image && !images_written.empty())) {
@@ -70,7 +74,8 @@ std::optional<PerfDiag::ComputeBarrier> ComputeAccess::Conflict(const ComputeAcc
 	return std::nullopt;
 }
 
-void ComputeAccess::Merge(const ComputeAccess& other) {
+template <typename Ranges>
+void ComputeAccesses<Ranges>::Merge(const ComputeAccesses<RangeList>& other) {
 	other.reads.ForEach([&](uint64_t begin, uint64_t end) { reads.Add(begin, end - begin); });
 	other.writes.ForEach([&](uint64_t begin, uint64_t end) { writes.Add(begin, end - begin); });
 	images_read.insert(images_read.end(), other.images_read.begin(), other.images_read.end());
@@ -82,10 +87,14 @@ void ComputeAccess::Merge(const ComputeAccess& other) {
 	gds |= other.gds;
 }
 
+template struct ComputeAccesses<RangeList>;
+template struct ComputeAccesses<RangeSet>;
+
 void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
-	for (const auto* access: {&m_compute_group.Earlier(), &m_compute_group.Current()}) {
-		for (const auto shader: access->address_readers) {
+	for (const auto* readers: {&m_compute_group.Earlier().address_readers,
+	                           &m_compute_group.Current().address_readers}) {
+		for (const auto shader: *readers) {
 			PerfDiag::GetWriteHistory().address_readers[shader].barriers[static_cast<size_t>(cause)]++;
 		}
 	}
@@ -129,11 +138,11 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 	}
 	if (overlapped) [[likely]] {
 		count(stats.compute_overlaps);
-		// shortcut: one in 16 counts for all, as the number is only printed; count all to tell
+		// shortcut: one in 128 counts for all, as the number is only printed; count all to tell
 		// single dispatches apart.
 		static uint32_t overlaps = 0; // GPU thread.
-		if (++overlaps % 16u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
-			stats.compute_guest_overlaps.fetch_add(16, std::memory_order_relaxed);
+		if (++overlaps % 128u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
+			stats.compute_guest_overlaps.fetch_add(128, std::memory_order_relaxed);
 		}
 		return;
 	}

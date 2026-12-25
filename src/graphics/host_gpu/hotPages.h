@@ -16,17 +16,34 @@ namespace Libs::Graphics {
 class HotPages final {
 public:
 	static constexpr size_t   MaxPages       = 2048;
-	static constexpr uint64_t IdleFrames     = 256; // Copied pages do not fault, so reads go unseen.
-	static constexpr uint32_t CopiesPerFrame = 4;
+	static constexpr uint64_t IdleFrames     = 64; // Copied pages do not fault, so reads go unseen.
+	static constexpr uint32_t CopiesPerFrame = 1;
 
 	// A host thread waits for the page. It is hot from the second frame this happens in.
 	void NoteWait(uint64_t page, uint64_t frame) {
-		const auto at = LowerBound(m_addresses, page);
+		auto at = LowerBound(m_addresses, page);
 		if (at == m_addresses.size() || m_addresses[at] != page) {
-			if (m_pages.size() < MaxPages) {
-				m_addresses.insert(m_addresses.begin() + static_cast<ptrdiff_t>(at), page);
-				m_pages.insert(m_pages.begin() + static_cast<ptrdiff_t>(at), Page {.last_wait = frame});
+			if (m_pages.size() >= MaxPages) {
+				// Evict the oldest entry (preferring non-hot on ties) to make room.
+				size_t evict = 0;
+				for (size_t i = 1; i < m_pages.size(); ++i) {
+					if (m_pages[i].last_wait < m_pages[evict].last_wait ||
+					    (m_pages[i].last_wait == m_pages[evict].last_wait && m_pages[evict].hot &&
+					     !m_pages[i].hot)) {
+						evict = i;
+					}
+				}
+				if (m_pages[evict].written) {
+					std::erase(m_written, m_addresses[evict]);
+				}
+				m_addresses.erase(m_addresses.begin() + static_cast<ptrdiff_t>(evict));
+				m_pages.erase(m_pages.begin() + static_cast<ptrdiff_t>(evict));
+				if (evict < at) {
+					--at;
+				}
 			}
+			m_addresses.insert(m_addresses.begin() + static_cast<ptrdiff_t>(at), page);
+			m_pages.insert(m_pages.begin() + static_cast<ptrdiff_t>(at), Page {.last_wait = frame});
 			return;
 		}
 		m_pages[at].hot |= m_pages[at].last_wait != frame;

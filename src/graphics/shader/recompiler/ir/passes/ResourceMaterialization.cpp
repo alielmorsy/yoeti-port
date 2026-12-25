@@ -1706,17 +1706,18 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-void ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
-                    std::vector<std::pair<uint64_t, uint64_t>>& missing) {
+bool ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
+                    std::vector<std::pair<uint64_t, uint64_t>>& missing, ResourceSnapshot& snapshot,
+                    ResourceSpecialization& specialization) {
 	struct NoHeap final: ImageHeapSource {
-		bool Acquire(const ImageHeapRequest&, ImageHeapView&) override { return true; }
+		bool Acquire(const ImageHeapRequest&, ImageHeapView&) override { return asked = true; }
+		bool asked = false;
 	} heap;
 	if (runtime.image_heap != nullptr) runtime.image_heap = &heap;
-	static thread_local ResourceSnapshot       snapshot;
-	static thread_local ResourceSpecialization specialization;
 	t_srt_readbacks.missing = &missing;
-	(void)MaterializeResources(program, runtime, snapshot, specialization);
+	const bool good         = MaterializeResources(program, runtime, snapshot, specialization);
 	t_srt_readbacks.missing = nullptr;
+	return good && !heap.asked && missing.empty();
 }
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
@@ -2078,6 +2079,9 @@ std::vector<std::vector<uint32_t>> TableChildren(const std::vector<T>& resources
 bool CanPad(const ResourceSpecialization::Buffer&) {
 	return true;
 }
+bool CanPad(const ResourceSpecialization::Sampler&) {
+	return true;
+}
 // A heap's entries are its kinds, and either dimension has one.
 bool CanPad(const ResourceSpecialization::Image& root) {
 	return !root.heap && !EitherDimension(root);
@@ -2182,6 +2186,19 @@ uint32_t RoomyCapacity(size_t count) {
 	return static_cast<uint32_t>(std::bit_ceil(std::max(count, size_t {16})));
 }
 
+// How many words a table's keys get. The materials that a view selects from change with every place
+// and are few words each, so with roomy the tables of more than a few start at 256.
+uint32_t KeyCapacity(const TableKeys* table, bool roomy) {
+	if (table == nullptr || table->length == NoRoot) return TableCapacity(1u);
+	return roomy && table->length > 16u ? std::bit_ceil(std::max(table->length, 256u))
+	                                    : TableCapacity(table->length);
+}
+
+// The group of tables that a source's table has its keys in common with, or NoRoot.
+uint32_t SelectorGroup(const ResourcePlan& program, uint32_t source) {
+	return source < program.selector_groups.size() ? program.selector_groups[source] : NoRoot;
+}
+
 // Image tables of one size that a program reads alike, such as those that its materials index, hold
 // each other's kinds sooner or later. Gives every one of them all the kinds that fit it and the
 // largest count of each. False, and nothing changes, if that binds too much. shapes keeps the new kinds.
@@ -2191,8 +2208,7 @@ bool ShareKinds(const ResourcePlan& program, const ResourceSpecialization& merge
                 std::deque<ResourceSpecialization::Image>&                shapes) {
 	constexpr size_t MaxShared = 2048;
 	const auto       words     = [&](uint32_t root) {
-		const auto* table = FindTable(keys, {.kind = 1u, .root = root});
-		return TableCapacity(table == nullptr || table->length == NoRoot ? 1u : table->length);
+		return KeyCapacity(FindTable(keys, {.kind = 1u, .root = root}), true);
 	};
 	const auto alike = [&](uint32_t lhs, uint32_t rhs) {
 		const auto &a = program.info.images[lhs], &b = program.info.images[rhs];
@@ -2237,6 +2253,92 @@ bool ShareKinds(const ResourcePlan& program, const ResourceSpecialization& merge
 	return true;
 }
 
+// An image or sampler that a program selects by material is a direct one where all materials in view
+// have the same, or none. Makes it a table like the others that are searched for the same keys, which
+// serves both. The null or shared descriptor stays the root, and a table without keys reads that.
+void AddMaterialTables(const ResourcePlan& program, std::span<const ResourceSpecialization* const> known,
+                       ResourceSpecialization&                                   merged,
+                       std::vector<TableKeys>&                                   keys,
+                       std::vector<std::vector<ChildKind<ResourceSpecialization::Image>>>& kinds,
+                       std::deque<ResourceSpecialization::Image>&                shapes) {
+	const auto& info = program.info;
+	struct Searched {
+		uint32_t  group;
+		uint32_t  steps;
+		TableKeys keys;
+	};
+	std::vector<Searched> searched;
+	for (uint32_t i = 0; i < info.images.size(); ++i) {
+		const auto& image = merged.images[i];
+		const auto* table = FindTable(keys, {.kind = 1u, .root = i});
+		const auto  group = SelectorGroup(program, info.images[i].source);
+		if (image.indirect_root == i && CanPad(image) && image.indirect_search_iterations != 0u &&
+		    table != nullptr && group != NoRoot &&
+		    std::ranges::find(searched, group, &Searched::group) == searched.end())
+			searched.push_back({group, image.indirect_search_iterations, *table});
+	}
+	const auto find = [&](uint32_t source) -> const Searched* {
+		const auto group = SelectorGroup(program, source);
+		const auto found = std::ranges::find(searched, group, &Searched::group);
+		return group == NoRoot || found == searched.end() ? nullptr : &*found;
+	};
+	const auto add_keys = [&](uint32_t kind, uint32_t root, const Searched& like) {
+		if (FindTable(keys, {.kind = kind, .root = root}) == nullptr)
+			keys.push_back({kind, root, like.keys.offset, like.keys.length});
+	};
+	for (uint32_t i = 0; i < info.images.size(); ++i) {
+		auto&       image = merged.images[i];
+		const auto& base  = info.images[i];
+		const auto* like  = find(base.source);
+		// Only samples select, and packed UNorm textures are sampled directly.
+		if (like == nullptr || image.indirect_root != NoRoot || image.heap || image.fmask ||
+		    base.resource_class != ImageResourceClass::Sampled || !base.sample_access_only ||
+		    base.mip_mode == ImageMipMode::Dynamic ||
+		    image.conversion_format != Prospero::BufferFormat::kInvalid)
+			continue;
+		image.indirect_root = i;
+		kinds[i].push_back({&shapes.emplace_back(image), 1u});
+		image.indirect_search_iterations = like->steps;
+		add_keys(1u, i, *like);
+	}
+	// A table holds one kind of sampler. Its spare entries repeat the root, see FitSnapshot.
+	constexpr size_t MinSamplers = 4;
+	const auto       roots       = info.samplers.size();
+	auto             samplers    = std::vector(merged.samplers.begin(), merged.samplers.begin() + roots);
+	const auto       children    = TableChildren(merged.samplers, roots);
+	for (uint32_t i = 0; i < roots; ++i) {
+		auto&       sampler = samplers[i];
+		const auto* like    = find(info.samplers[i].source);
+		const bool  one_kind = std::ranges::all_of(children[i], [&](uint32_t child) {
+			return merged.samplers[child].force_unnormalized == sampler.force_unnormalized;
+		});
+		if (like != nullptr && one_kind && (sampler.indirect_root == NoRoot || sampler.indirect_search_iterations != 0u)) {
+			auto entry          = sampler;
+			entry.indirect_root = i;
+			entry.indirect_mapping_offset = entry.indirect_search_iterations = 0u;
+			sampler.indirect_root              = i;
+			sampler.indirect_search_iterations = std::max(sampler.indirect_search_iterations, like->steps);
+			add_keys(2u, i, *like);
+			size_t count = std::max(children[i].size(), MinSamplers);
+			for (const auto* other: known) {
+				if (other->samplers.size() >= roots)
+					count = std::max(count, TableChildren(other->samplers, roots)[i].size());
+			}
+			samplers.insert(samplers.end(), std::bit_ceil(count), entry);
+		} else {
+			for (const auto child: children[i]) samplers.push_back(merged.samplers[child]);
+		}
+	}
+	merged.samplers = std::move(samplers);
+}
+
+// Whether a module that selects from a sampler table serves a program's sampler that needs none.
+bool ServesDirectSampler(const ResourceSpecialization::Sampler& compiled,
+                         const ResourceSpecialization::Sampler& wanted, uint32_t root) {
+	return compiled.indirect_root == root && wanted.indirect_root == NoRoot &&
+	       compiled.force_unnormalized == wanted.force_unnormalized;
+}
+
 } // namespace
 
 uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
@@ -2271,8 +2373,12 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 	const auto& info = program.info;
 	if (compiled.buffers.size() < wanted.buffers.size() || compiled.images.size() < wanted.images.size() ||
 	    wanted.buffers.size() < info.buffers.size() || wanted.images.size() < info.images.size() ||
-	    !std::ranges::equal(compiled.samplers, wanted.samplers, ServesShape<ResourceSpecialization::Sampler>)) {
+	    compiled.samplers.size() < wanted.samplers.size() || wanted.samplers.size() < info.samplers.size()) {
 		return false;
+	}
+	for (uint32_t i = 0; i < info.samplers.size(); ++i) {
+		if (!ServesShape(compiled.samplers[i], wanted.samplers[i]) &&
+		    !ServesDirectSampler(compiled.samplers[i], wanted.samplers[i], i)) return false;
 	}
 	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
 		const auto &ours = compiled.buffers[i], &needed = wanted.buffers[i];
@@ -2286,7 +2392,8 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 		    !ServesDirectImage(compiled.images[i], wanted.images[i], i, snapshot)) return false;
 	}
 	if (!PlaceChildren(compiled.buffers, wanted.buffers, info.buffers.size()) ||
-	    !PlaceChildren(compiled.images, wanted.images, info.images.size())) return false;
+	    !PlaceChildren(compiled.images, wanted.images, info.images.size()) ||
+	    !PlaceChildren(compiled.samplers, wanted.samplers, info.samplers.size())) return false;
 	// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
 	if (std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask) &&
 	    !std::ranges::equal(compiled.images, wanted.images, ServesShape<ResourceSpecialization::Image>)) return false;
@@ -2339,6 +2446,10 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 		const auto to = TableChildren(ours, roots), from = TableChildren(needed, roots);
 		std::vector<DescriptorValue> placed(ours.size(), DescriptorValue {.dword_count = dwords});
 		std::copy_n(descriptors.begin(), roots, placed.begin());
+		// There is no null sampler, so those repeat their root.
+		if constexpr (std::is_same_v<decltype(ours), const std::vector<ResourceSpecialization::Sampler>&>) {
+			for (size_t i = roots; i < ours.size(); ++i) placed[i] = descriptors[ours[i].indirect_root];
+		}
 		for (size_t root = 0; root < roots; ++root) {
 			for (size_t i = 0; i < from[root].size(); ++i)
 				placed[to[root][moved ? places[root][i] - 1u : i]] = descriptors[from[root][i]];
@@ -2348,11 +2459,12 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 	};
 	const std::array places {
 	    place(compiled.buffers, wanted.buffers, program.info.buffers.size(), 4u, snapshot.buffers),
-	    place(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images)};
+	    place(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images),
+	    place(compiled.samplers, wanted.samplers, program.info.samplers.size(), 4u, snapshot.samplers)};
 	auto&      flat   = snapshot.flattened_srt;
 	const auto ours   = Tables(program, compiled, NoRoot);
 	const auto needed = Tables(program, wanted, FlatSize(&snapshot));
-	if (places[0].empty() && places[1].empty() &&
+	if (places[0].empty() && places[1].empty() && places[2].empty() &&
 	    std::ranges::equal(ours, needed, [](const TableKeys& lhs, const TableKeys& rhs) {
 		    return lhs.kind == rhs.kind && lhs.root == rhs.root && lhs.offset == rhs.offset;
 	    })) return;
@@ -2365,11 +2477,12 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 		if (keys == nullptr) continue;
 		std::copy_n(old.begin() + keys->offset, keys->length, flat.begin() + table.offset);
 		// The words of an image heap are its slot count and slot address.
-		if (table.kind == 2u || (table.kind == 1u && wanted.images[table.root].heap) ||
+		if ((table.kind == 1u && wanted.images[table.root].heap) ||
 		    places[table.kind].empty() || places[table.kind][table.root].empty()) continue;
 		// A searched table maps each key to an ordinal, a dense one holds only the ordinals.
-		const bool dense = (table.kind == 0u ? wanted.buffers[table.root].indirect_search_iterations
-		                                     : wanted.images[table.root].indirect_search_iterations) == 0u;
+		const bool dense = (table.kind == 0u   ? wanted.buffers[table.root].indirect_search_iterations
+		                    : table.kind == 1u ? wanted.images[table.root].indirect_search_iterations
+		                                       : wanted.samplers[table.root].indirect_search_iterations) == 0u;
 		const uint32_t step = dense ? 1u : 2u;
 		for (uint32_t key = 0; key < flat[table.offset]; ++key) {
 			auto& ordinal = flat[table.offset + (key + 1u) * step];
@@ -2471,6 +2584,7 @@ void MergeSpecializations(const ResourcePlan& program,
 	}
 	if (known.empty() && merged == specialization) return;
 	std::deque<ResourceSpecialization::Image> shapes;
+	if (stand_ins) AddMaterialTables(program, known, merged, keys, image_kinds, shapes);
 	const bool roomy = stand_ins && ShareKinds(program, merged, keys, image_kinds, shapes);
 	const auto pad = [&](auto& ours, const auto& kinds) {
 		constexpr bool images = std::is_same_v<decltype(ours), std::vector<ResourceSpecialization::Image>&>;
@@ -2502,7 +2616,7 @@ void MergeSpecializations(const ResourcePlan& program,
 			auto& root = resources[i];
 			if (root.indirect_root != i) continue;
 			const auto* table = FindTable(keys, {.kind = kind, .root = i});
-			const auto  words = TableCapacity(table == nullptr || table->length == NoRoot ? 1u : table->length);
+			const auto  words = KeyCapacity(table, stand_ins && kind != 0u);
 			root.indirect_mapping_offset = next;
 			if (root.indirect_search_iterations != 0u)
 				root.indirect_search_iterations = std::max<uint32_t>(root.indirect_search_iterations,

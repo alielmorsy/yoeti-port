@@ -573,11 +573,16 @@ void CommandScheduler::CountWork() {
 		m_work_tick = tick;
 		m_work      = 0;
 	}
-	if (m_work != 0 && m_work % WorkPerCheck == 0 && IsFree(m_work_tick - 1)) {
-		PerfDiag::GetStats().idle_submits.fetch_add(1, std::memory_order_relaxed);
-		Flush();
-		m_work_tick = CurrentTick();
-		m_work      = 0;
+	if (m_work != 0 && m_work % WorkPerCheck == 0) {
+		if (m_command.OpenPass() != 0) {
+			return;
+		}
+		if (IsFree(m_work_tick - 1)) {
+			PerfDiag::GetStats().idle_submits.fetch_add(1, std::memory_order_relaxed);
+			Flush();
+			m_work_tick = CurrentTick();
+			m_work      = 0;
+		}
 	}
 	m_work++;
 }

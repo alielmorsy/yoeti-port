@@ -778,6 +778,44 @@ void TestGpuDirtyBits() {
   Release(memory);
 }
 
+void TestRepeatedGpuWrites() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(3);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  uint32_t uploaded = 0, done = 0;
+  const auto write = [&](uint64_t first, uint64_t pages) {
+    ResetProtectionLog();
+    uploaded = done = 0;
+    tracker.ForEachUploadRange(
+        address + first * page_size + 16, pages * page_size - 32, true,
+        [&](uint64_t, uint64_t bytes) noexcept {
+          uploaded += static_cast<uint32_t>(bytes / page_size);
+        },
+        [&]() noexcept { ++done; });
+    Check(done == 1 && tracker.IsRegionGpuModified(address + first * page_size, page_size) &&
+              Protection(memory + first * page_size) == PAGE_NOACCESS,
+          "a GPU write left its page open or lost its upload step");
+  };
+  write(0, 2);
+  Check(uploaded == 2 && g_protection_calls != 0, "a first GPU write uploaded nothing");
+  write(0, 2);
+  Check(uploaded == 0 && g_protection_calls == 0, "a repeated GPU write closed its pages again");
+  write(1, 2);
+  Check(uploaded == 1 && Protection(memory + 2 * page_size) == PAGE_NOACCESS,
+        "a page beside a written one was skipped");
+  // A readback and a store open the first page; the next write has to upload and close it.
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  tracker.MarkRegionAsCpuModified(address, page_size);
+  Check(Protection(memory) == PAGE_READWRITE, "a store left its page closed");
+  write(0, 3);
+  Check(uploaded == 1, "a store before a repeated GPU write was not uploaded");
+  tracker.UnmarkRegionAsGpuModified(address, page_size * 3);
+  tracker.MarkRegionAsCpuModified(address, page_size * 3);
+  Release(memory);
+}
+
 void TestExactDirtyIntervalsSharingTrackerPage() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
@@ -2018,6 +2056,7 @@ int main(int argc, char **argv) {
   TestDirtyPagesAreNotedBeforeTheyOpen();
   TestGpuReacquisitionAfterInvalidation();
   TestGpuDirtyBits();
+  TestRepeatedGpuWrites();
   TestExactDirtyIntervalsSharingTrackerPage();
   TestGpuDownloadProtectionMirrors();
   TestCrossRegionUpload();

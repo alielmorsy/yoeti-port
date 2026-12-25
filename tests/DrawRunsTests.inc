@@ -1,3 +1,62 @@
+// Where a draw's buffers lie. The range [base, base + size) is mapped and ends the memory there.
+void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_t base, uint64_t size) {
+  using namespace ShaderRecompiler::IR;
+  constexpr u32 all = UINT32_MAX;
+  struct Case {
+    uint64_t address;
+    u32 stride, records;
+    bool written;
+  };
+  // Finite, null, open until the memory ends, and open until a table that the other stage read.
+  const std::array<Case, 4> cases{{{base + 0x100, 16, 8, true}, {0, 16, 8, false},
+                                   {base + size - 0x1000, 0, all, false}, {base + 0x2000, 0, all, true}}};
+  ShaderModule module, other;
+  ResourceSnapshot resources, other_resources;
+  module.info.bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] = 4;
+  for (u32 i = 0; i < cases.size(); ++i) {
+    const auto &value = cases[i];
+    BufferResource resource;
+    resource.descriptor_index = 3u - i;
+    resource.written = value.written;
+    module.info.info.buffers.push_back(resource);
+    resources.buffers.push_back({.dwords = {static_cast<u32>(value.address),
+                                            static_cast<u32>(value.address >> 32u) | value.stride << 16u,
+                                            value.records, 0},
+                                 .dword_count = 4});
+  }
+  other_resources.specialization_reads = {{base + 0x3000, 16}, {base + 0x1000, 16}};
+  const ShaderStageRuntime stage{.module = &module, .resources = &resources};
+  const ShaderStageRuntime reader{.module = &other, .resources = &other_resources};
+  const std::array<const ShaderStageRuntime *, 2> stages{&stage, &reader};
+  std::vector<ShaderBufferRange> ranges{{1, 1}};
+  DescribeBuffers(graphics, stages, stage, ranges);
+  Require(name, "buffer ranges",
+          ranges == std::vector<ShaderBufferRange>{{base + 0x2000, 0x1000}, {base + size - 0x1000, 0x1000},
+                                                   {}, {base + 0x100, 0x80}},
+          "a buffer range is wrong");
+  DescribeBuffers(graphics, stages, reader, ranges);
+  Require(name, "no buffers", ranges.empty(), "a stage without buffers got ranges");
+
+  // Out of order, two that touch, one without records and one past the end of the memory.
+  ShaderVertexInputInfo input;
+  const std::array<Case, 4> buffers{{{base + size - 0x100, 16, 0x100, false}, {base + 0x1100, 4, 0x40, false},
+                                     {base, 16, 0, false}, {base + 0x1000, 16, 0x10, false}}};
+  input.buffers_num = static_cast<int>(buffers.size());
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    input.buffers[i].addr = buffers[i].address;
+    input.buffers[i].stride = buffers[i].stride;
+    input.buffers[i].num_records = buffers[i].records;
+  }
+  VertexRanges vertices;
+  DescribeVertexBuffers(input, vertices);
+  Require(name, "vertex ranges",
+          vertices.count == 2 && vertices.ranges[0].begin == base + 0x1000 &&
+              vertices.ranges[0].end == base + 0x1200 && vertices.ranges[1].begin == base + size - 0x100 &&
+              vertices.ranges[1].end == base + size && vertices.sizes[0] == 0x1000 &&
+              vertices.sizes[1] == 0x100 && vertices.sizes[2] == 0 && vertices.sizes[3] == 0x100,
+          "a vertex buffer range is wrong");
+}
+
 // Draws that other threads prepare. The packets change the scissor of some draws and the color
 // table of all, a write in the middle changes tables that draws on both sides of it use, and there
 // are more draws than one run holds. Every pixel must show the last draw over it.
@@ -22,6 +81,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
           "guest allocation failed");
   std::memset(mapped, 0, size);
   LibKernel::Memory::InstallGpuResources(&context);
+  CheckBufferRanges(name, context.GetGraphics(), base, size);
 
   // A triangle over the whole target.
   static const auto vertex = [] {
@@ -192,6 +252,11 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
           Require(name, "current", before && beside, "a draw was outdated though nothing it read changed");
           Require(name, "outdated", !after,
                   "a table written after a draw was prepared from it was not noticed");
+          Require(name, "ranges",
+                  draw.state.vertex_ranges == &draw.vertex_buffers &&
+                      draw.state.vertex_info[0].stage.buffer_ranges == &draw.vertex_stage_buffers &&
+                      draw.state.ps_input_info.stage.buffer_ranges == &draw.pixel_stage_buffers,
+                  "a draw was prepared without the ranges of its buffers");
         }
         runs->Done();
       }

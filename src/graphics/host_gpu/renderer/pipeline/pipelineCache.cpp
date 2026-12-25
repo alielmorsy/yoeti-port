@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -892,19 +893,22 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, m_readers);
 		} else {
-			uint64_t   hash       = 0;
-			const bool read_ahead = m_read_ahead != nullptr &&
+			uint64_t hash         = 0;
+			bool     materialized = m_read_ahead != nullptr &&
 			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization,
 			                       &hash);
 			if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
-			if (!read_ahead && missing != nullptr && cached.needs_readbacks) {
-				ShaderRecompiler::IR::ProbeResources(cached.resource_plan, runtime, *missing);
+			if (!materialized && missing != nullptr && cached.needs_readbacks) {
+				materialized = ShaderRecompiler::IR::ProbeResources(
+				    cached.resource_plan, runtime, *missing, cached.resources, cached.specialization);
 				if (!missing->empty()) return nullptr;
+				materialized &= g_dispatch_fast;
+				if (materialized) hash = ShaderRecompiler::IR::HashSpecialization(cached.specialization);
 			}
 			auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
 			needed       = false;
 			module       = cached.FindModule<false>(
-			    runtime, push_data, m_readers, read_ahead ? std::optional {hash} : std::nullopt);
+			    runtime, push_data, m_readers, materialized ? std::optional {hash} : std::nullopt);
 			cached.needs_readbacks |= needed;
 		}
 		if (module != nullptr) [[likely]] return bind(*module);
@@ -1006,6 +1010,7 @@ void PipelineCache::RunWarmUp(std::stop_token stop) {
 	// It drops entries.
 	FinishBuilds();
 	m_last_pixel    = {};
+	m_recent_programs.fill({});
 	m_last_pipeline = nullptr;
 	WarmUp(m_shader_store_path, stop);
 }
@@ -1614,10 +1619,25 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
                                                      ShaderComputeInputInfo&      input_info,
                                                      std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 	input_info.host_subgroup_size = ComputeSubgroupSize(m_graphics);
+	const auto        shader_map  = ShaderMapVersion();
 	const auto        params      = PrepareProgram(regs, input_info);
 	input_info.lds_storage = ComputeLdsInStorage(m_graphics, input_info);
 	ShaderRecompiler::IR::PushData::Window push_data;
-	const auto* module = GetProgram(params, input_info, push_data, missing);
+	ProgramEntry**                         known = nullptr;
+	if (g_dispatch_fast) [[likely]] {
+		// The program follows from these and the mapped shaders alone.
+		auto& recent = m_recent_programs[(regs.cs_regs.data_addr >> 8u) % m_recent_programs.size()];
+		if (recent.shader_map != shader_map ||
+		    recent.thread_dimensions != input_info.dispatch_thread_dimensions ||
+		    !SameBytes(recent.registers, regs.cs_regs)) {
+			recent.shader_map        = shader_map;
+			recent.thread_dimensions = input_info.dispatch_thread_dimensions;
+			recent.program           = nullptr;
+			std::memcpy(&recent.registers, &regs.cs_regs, sizeof(recent.registers));
+		}
+		known = &recent.program;
+	}
+	const auto* module = GetProgram(params, input_info, push_data, missing, known);
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
 	                     module->info.info.reads_queue_id);
@@ -1915,8 +1935,14 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
 		StoreBuilt();
 	}
+	auto*& recent = m_recent_compute[module.id % m_recent_compute.size()];
+	if (recent != nullptr && recent->first == module.id && module.module == nullptr &&
+	    g_dispatch_fast) [[likely]] {
+		return recent->second;
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
+	recent                = &*iter;
 	if (!inserted) [[likely]] {
 		if (module.module != nullptr && pipeline.Ready() != nullptr) [[unlikely]] {
 			ReleaseComputeModule(module);

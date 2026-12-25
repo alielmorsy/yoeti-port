@@ -14,6 +14,13 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32) && defined(_MSC_VER)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 // IWYU pragma: no_include <fileapi.h>
 // IWYU pragma: no_include <windows.h>
 
@@ -212,6 +219,24 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	}
 }
 
+static bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
+	if (size == 0) {
+		return true;
+	}
+#if defined(_WIN32) && defined(_MSC_VER)
+	__try {
+		std::memcpy(dst, src, size);
+		return true;
+	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+	                                                            : EXCEPTION_CONTINUE_SEARCH) {
+		return false;
+	}
+#else
+	std::memcpy(dst, src, size);
+	return true;
+#endif
+}
+
 void File::ReadToGuest(void* data, uint32_t size, uint32_t* bytes_read) {
 	constexpr uint32_t                chunk_size = 1u << 20u;
 	thread_local std::vector<uint8_t> chunk;
@@ -223,7 +248,9 @@ void File::ReadToGuest(void* data, uint32_t size, uint32_t* bytes_read) {
 		const auto step = std::min(size - read, chunk_size);
 		uint32_t   got  = 0;
 		Read(chunk.data(), step, &got);
-		std::memcpy(static_cast<uint8_t*>(data) + read, chunk.data(), got);
+		if (!SafeGuestMemcpy(static_cast<uint8_t*>(data) + read, chunk.data(), got)) {
+			break;
+		}
 		read += got;
 		if (got < step) {
 			break;

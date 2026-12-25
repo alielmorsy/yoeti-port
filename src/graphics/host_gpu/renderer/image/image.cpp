@@ -292,7 +292,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
 	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
-	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -313,11 +313,12 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	GpuTimer::Note(GpuTimer::ImageUpload);
 	command.copyBufferToImage(buffer, backing.image, vk::ImageLayout::eTransferDstOptimal,
 	                          static_cast<uint32_t>(copies.size()), copies.data());
-	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	// Source staging buffer was only read by copyBufferToImage; WAR reuse needs an execution
+	// dependency only, with no memory flush/invalidation.
+	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eCopy;
+	buffer_barrier.srcAccessMask       = {};
+	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	buffer_barrier.dstAccessMask       = {};
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);

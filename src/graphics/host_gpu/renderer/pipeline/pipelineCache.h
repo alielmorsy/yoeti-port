@@ -154,6 +154,19 @@ struct DrawTargets {
 	uint32_t        color_count = 0;
 };
 
+// The guest memory of a draw's vertex buffers, where overlapping and touching ones are one range.
+struct VertexRanges {
+	struct Range {
+		uint64_t begin;
+		uint64_t end;
+	};
+
+	// Filled only up to the draw's buffers and to count.
+	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> sizes;
+	std::array<Range, ShaderVertexInputInfo::RES_MAX>    ranges;
+	uint32_t                                             count = 0;
+};
+
 // A draw's topology and shader stages (from PipelineCache::GetGraphicsPrograms).
 struct DrawRenderState {
 	// Color targets the pixel program writes.
@@ -166,6 +179,8 @@ struct DrawRenderState {
 	// Input: the user-data slots a GPU-read indirect draw patches.
 	ShaderIndirectOffsets                indirect_offsets;
 	bool                                 indirect_draw = false;
+	// What DescribeVertexBuffers gives, if another thread has called it already.
+	const VertexRanges*                  vertex_ranges = nullptr;
 
 	[[nodiscard]] std::span<const ShaderVertexInputInfo> VertexStages() const {
 		return {vertex_info.data(), vertex_info[1].stage ? 3u : 1u};
@@ -494,6 +509,17 @@ private:
 	// The entry of the last draw.
 	std::pair<const GraphicsPipelineKey, Pipeline>*                            m_last_pipeline = nullptr;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+	// Dispatches of a few shaders take turns. The program of the last one with these registers, in a
+	// slot picked by the shader's address.
+	struct RecentProgram {
+		uint64_t             shader_map        = 0; // ShaderMapVersion(); 0 if there was none.
+		HW::CsStageRegisters registers;
+		bool                 thread_dimensions = false;
+		ProgramEntry*        program           = nullptr; // Null until it is looked up.
+	};
+	std::array<RecentProgram, 256>                                             m_recent_programs;
+	// Entries of m_compute_pipelines by the module's id.
+	std::array<std::pair<const uint64_t, Pipeline>*, 64>                       m_recent_compute {};
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;

@@ -34,6 +34,10 @@ struct NotedDraw {
 	bool                                      ready = false;
 	DrawRenderState                           state;
 	PipelineCache::DrawTables                 tables;
+	// Where the buffers of a ready state lie, which points to these.
+	std::vector<ShaderBufferRange>            vertex_stage_buffers;
+	std::vector<ShaderBufferRange>            pixel_stage_buffers;
+	VertexRanges                              vertex_buffers;
 };
 
 // Draws that follow each other with nothing but register packets between them. The GPU thread notes
@@ -70,6 +74,7 @@ private:
 
 	void               Work(const std::stop_token& stop, PipelineCache::Finder& finder);
 	void               Prepare(Slot& slot, PipelineCache::Finder& finder) const;
+	void               Describe(NotedDraw& draw) const;
 	[[nodiscard]] Slot& At(uint64_t draw) const { return m_slots[draw % MaxDraws]; }
 
 	RenderContext&                                      m_context;
@@ -79,6 +84,8 @@ private:
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;
 	bool                                                m_waking   = false; // In this run.
+	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.
+	bool                                                m_describes = true;
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
 	alignas(64) std::atomic<uint32_t> m_wake {0};

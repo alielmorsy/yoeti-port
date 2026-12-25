@@ -6,9 +6,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
+#include <random>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace Libs {
 void InitAgcDriver_1(Loader::SymbolDatabase*);
@@ -190,6 +194,52 @@ TEST(ComputeOverlap, OnlyEarlierWindowsConflict) {
 	}
 	probe.Clear();
 	EXPECT_FALSE(probe.Conflict(everything).has_value());
+}
+
+// Every range of every dispatch of an earlier window, one by one.
+TEST(ComputeOverlap, RandomRangesConflictAsOneByOne) {
+	using Range = std::pair<uint64_t, uint64_t>;
+	struct Dispatch {
+		std::vector<Range> ranges[2]; // Reads, writes.
+		uint64_t           window = 0;
+	};
+	std::mt19937          random(1);
+	std::vector<Dispatch> recorded;
+	ComputeGroup          group;
+	uint64_t              window    = 1;
+	uint32_t              conflicts = 0, joined = 0;
+	for (uint32_t step = 0; step < 4000; ++step) {
+		window += random() % 4u == 0 ? 1u : 0u;
+		Dispatch      now {.window = window};
+		ComputeAccess access;
+		for (uint32_t i = 0, count = random() % 5u; i < count; ++i) {
+			const uint64_t begin   = random() % 0x8000u;
+			const uint64_t size    = 1u + random() % 0x40u;
+			const bool     written = random() % 3u == 0;
+			now.ranges[written].emplace_back(begin, begin + size);
+			(written ? access.writes : access.reads).Add(begin, size);
+		}
+		const auto meet = [](const std::vector<Range>& a, const std::vector<Range>& b) {
+			return std::ranges::any_of(a, [&](const Range& x) {
+				return std::ranges::any_of(
+				    b, [&](const Range& y) { return x.first < y.second && y.first < x.second; });
+			});
+		};
+		const bool expected = std::ranges::any_of(recorded, [&](const Dispatch& other) {
+			return other.window != window && (meet(other.ranges[1], now.ranges[0]) ||
+			                                  meet(other.ranges[1], now.ranges[1]) ||
+			                                  meet(other.ranges[0], now.ranges[1]));
+		});
+		ASSERT_EQ(group.Conflict(access, window).has_value(), expected) << step;
+		if (expected) {
+			group.Clear();
+			recorded.clear();
+		}
+		(expected ? conflicts : joined)++;
+		group.Add(access, window);
+		recorded.push_back(std::move(now));
+	}
+	EXPECT_TRUE(conflicts > 100 && joined > 100);
 }
 
 TEST(Agc, AcquireMemDbFlushIsGlobal) {

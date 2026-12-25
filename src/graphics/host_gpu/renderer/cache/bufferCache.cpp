@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -285,7 +286,7 @@ uint64_t BufferCache::HotCopyLimit(bool refresh) {
 
 void BufferCache::StartHotCopies(uint64_t limit) {
 	constexpr size_t   MaxTransfers = 16; // The others stay free for threads that wait.
-	constexpr uint64_t MaxGap       = 32 * 1024;
+	constexpr uint64_t MaxGap       = 0;
 	m_hot_tick           = limit;
 	uint64_t       begin = 0;
 	uint64_t       end   = 0;
@@ -943,6 +944,10 @@ void BufferCache::NoteOwnStore(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
+	if (size != 0) {
+		std::lock_guard lock(m_bda_sync_mutex);
+		m_faulted_pages.Subtract(vaddr, size);
+	}
 	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 }
 
@@ -1019,28 +1024,40 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			PerfDiag::GetStats().host_store_reads.fetch_add(1, std::memory_order_relaxed);
 		}
 		const auto buffer_end = buffer.CpuAddress() + buffer.Size();
-		auto       start =
-		    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
-		auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer_end);
-		auto tick = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
-		                                                 : m_scheduler.CurrentTick();
-		if (tick != 0 && m_graphics.transfer_queue != nullptr) {
-			// Leave out neighbours that would delay the requested pages.
-			const auto first     = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-			const auto last      = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-			const auto requested = PendingWriteTick(first, last - first);
-			for (auto window = DownloadWindowSize / 2; tick != requested; window /= 2) {
-				start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
-				end   = std::min(std::max(start + window, last), buffer_end);
-				if (window <= TRACKER_PAGE_SIZE) {
-					start = first;
-					end   = last;
+		const auto first      = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto last       = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+		uint64_t   start      = first;
+		uint64_t   end        = last;
+		uint64_t   tick       = 0;
+		if (wait == nullptr || is_write) {
+			// Narrow GPU-thread readbacks (SRT, ImageHeap, CP) and guest write faults only need
+			// the exact requested pages (no neighboring-page widening).
+			start = std::max(first, buffer.CpuAddress());
+			end   = std::min(last, buffer_end);
+			tick  = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
+			                                             : m_scheduler.CurrentTick();
+		} else {
+			constexpr uint64_t window_size = 64 * 1024;
+			start = std::max(Common::AlignDown(vaddr, window_size), buffer.CpuAddress());
+			end   = std::min(std::max(start + window_size, last), buffer_end);
+			tick  = m_graphics.transfer_queue != nullptr ? PendingWriteTick(start, end - start)
+			                                             : m_scheduler.CurrentTick();
+			if (tick != 0 && m_graphics.transfer_queue != nullptr) {
+				// Leave out neighbours that would delay the requested pages.
+				const auto requested = PendingWriteTick(first, last - first);
+				for (auto window = window_size / 2; tick != requested; window /= 2) {
+					start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+					end   = std::min(std::max(start + window, last), buffer_end);
+					if (window <= TRACKER_PAGE_SIZE) {
+						start = first;
+						end   = last;
+					}
+					tick = PendingWriteTick(start, end - start);
 				}
-				tick = PendingWriteTick(start, end - start);
 			}
 		}
-		if (wait != nullptr && CopyHotPagesEnabled()) {
-			m_hot_pages.NoteWait(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), m_gc_tick);
+		if (wait != nullptr && !is_write && CopyHotPagesEnabled()) {
+			m_hot_pages.NoteWait(first, m_gc_tick);
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFree(tick);
@@ -1074,8 +1091,7 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 				return false;
 			}
 		} else if (pending && m_graphics.transfer_queue != nullptr) {
-			const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-			m_awaited_pages.Add(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first);
+			m_awaited_pages.Add(first, last - first);
 		}
 		PerfDiag::RecordReadback(recording ? PerfDiag::ReadbackPath::Drain
 		                         : pending ? PerfDiag::ReadbackPath::TransferPending
@@ -1615,6 +1631,7 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
+	m_any_checked_color_metadata.Add(vaddr, size);
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {
 			m_checked_color_metadata[slot].Add(vaddr, size);
@@ -1632,6 +1649,10 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 }
 
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+	if (g_dispatch_fast && !m_any_checked_color_metadata.Intersects(vaddr, size)) [[likely]] {
+		return;
+	}
+	m_any_checked_color_metadata.Subtract(vaddr, size);
 	for (auto& checked: m_checked_color_metadata) {
 		checked.Subtract(vaddr, size);
 	}
@@ -1732,6 +1753,10 @@ void BufferCache::RunGarbageCollector() {
 			    buffer, buffer.CpuAddress(), buffer.Size()));
 			dirty_buffers.push_back(id);
 		} else {
+			{
+				std::lock_guard lock(m_bda_sync_mutex);
+				m_faulted_pages.Subtract(buffer.CpuAddress(), buffer.Size());
+			}
 			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 			DeleteBuffer(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
@@ -1748,6 +1773,10 @@ void BufferCache::RunGarbageCollector() {
 	m_scheduler.WaitPriorityOperations(completion_tick);
 	for (const auto id: dirty_buffers) {
 		auto& buffer = m_slot_buffers[id];
+		{
+			std::lock_guard lock(m_bda_sync_mutex);
+			m_faulted_pages.Subtract(buffer.CpuAddress(), buffer.Size());
+		}
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
@@ -1775,7 +1804,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
-	queued.ForEach([&](uint64_t begin, uint64_t end) {
+	const auto synchronize = [&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
@@ -1801,7 +1830,20 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				}
 			}
 		});
+	};
+	// Ranges a few pages apart are done as one. The pages between them are closed already, and one
+	// call that closes them all costs less than two.
+	constexpr uint64_t MaxGap = 32 * TRACKER_PAGE_SIZE;
+	uint64_t           begin  = 0;
+	uint64_t           end    = 0;
+	queued.ForEach([&](uint64_t first, uint64_t last) {
+		if (end == 0 || first - end > MaxGap) {
+			if (end != 0) synchronize(begin, end);
+			begin = first;
+		}
+		end = last;
 	});
+	if (end != 0) synchronize(begin, end);
 	UploadCopies(uploads, copies, total_size);
 }
 

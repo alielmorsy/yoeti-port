@@ -7127,17 +7127,20 @@ void TestWorkgroupSelectedBufferRecords() {
       pending.waits += dirty ? 1u : 0u;
       return ReadLinearTestMemory(&pending.memory, address, values);
     };
-    const auto kept = snapshot.buffers;
+    ResourceSnapshot probed;
+    ResourceSpecialization probed_as;
     using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
     for (const auto &expected : {Ranges{{memory.base, 12u}}, Ranges{{memory.base + selector, 16u}}, Ranges{}}) {
       Ranges missing;
-      ProbeResources(plan, waiting, missing);
-      Check(missing == expected && pending.waits == 0u && specialization == valid && snapshot.buffers == kept,
-            "a probe listed the wrong ranges, waited or changed a result");
+      const bool complete = ProbeResources(plan, waiting, missing, probed, probed_as);
+      Check(missing == expected && pending.waits == 0u && complete == expected.empty(),
+            "a probe listed the wrong ranges, waited or took its zeros for a result");
       if (!pending.dirty.empty()) pending.dirty.erase(pending.dirty.begin());
     }
     Check(MaterializeResources(plan, waiting, snapshot, specialization) && specialization == valid &&
-              snapshot.buffers == kept,
+              probed_as == valid && probed.buffers == snapshot.buffers &&
+              probed.flattened_srt == snapshot.flattened_srt &&
+              probed.specialization_reads == snapshot.specialization_reads,
           "materializing after the probes gave another result");
   }
   memory.words[selector / 4u] = 0x40000001u; // key*192 wraps to the valid second row.
