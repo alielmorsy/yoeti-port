@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -953,6 +954,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			bool all_cacheable  = !m_lod_stats && program.shader_hash != g_depth_writer &&
 			                      snapshot.images.size() == image_count;
 			bool has_clear_keys = false;
+			uint32_t kept = 0, resolved = 0;
+			if (g_lookup_tables && !m_lod_stats) {
+				// They are far apart in memory, so fetch them together.
+				for (uint32_t i = 0; i < image_count; i++) {
+					const auto& source = prepared.image_sources[i];
+					if (!program.info.images[i].heap && (source.module != runtime.module->id ||
+					                                     source.value != snapshot.images[i])) {
+						resolve_cache.PrefetchTexture(program.info.images[i], snapshot.images[i]);
+					}
+				}
+			}
 			for (uint32_t i = 0; i < image_count; i++) {
 				auto& image = prepared.images[i];
 				if (program.info.images[i].heap) {
@@ -980,7 +992,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					                : resolve_cache.FindTexture(resource, snapshot.images[i]);
 					if (known != nullptr) {
 						image = *known;
+						kept++;
 					} else {
+						resolved++;
 						auto binding = ResolveTexture(resource, snapshot.images[i]);
 						binding.mip_views.swap(image.mip_views);
 						binding.mip_views.clear();
@@ -1003,6 +1017,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				}
 				BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 			}
+			PerfDiag::GetStats().textures_kept.fetch_add(kept, std::memory_order_relaxed);
+			PerfDiag::GetStats().textures_resolved.fetch_add(resolved, std::memory_order_relaxed);
 			// Only mark the whole array cacheable if no invalidation occurred mid-loop.
 			const bool clear_keys_stable =
 			    !has_clear_keys || (m_context.GetBufferCache().DrawWindow() == window &&

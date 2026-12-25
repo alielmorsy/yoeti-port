@@ -25,12 +25,36 @@ inline const int g_plain_table_reads = [] {
 	return value == nullptr ? 1 : std::atoi(value);
 }();
 
+// Tables that keep the last lookups of textures and compute programs hold all of a frame.
+// KYTY_LOOKUP_TABLES=0 gives them the size of before. The results are the same.
+inline const bool g_lookup_tables = [] {
+	const char* value = std::getenv("KYTY_LOOKUP_TABLES");
+	return value == nullptr || value[0] != '0';
+}();
+
 // Direct dispatches that follow each other are noted like draws (DrawRuns), and other threads find
 // their shaders and tables. KYTY_DISPATCH_RUNS=0 turns that off, 2 finds them again on the GPU thread
-// and counts the results that differ.
-inline const int g_dispatch_runs = [] {
+// and counts the results that differ. Not constant for the tests, nor is the next one.
+inline int g_dispatch_runs = [] {
 	const char* value = std::getenv("KYTY_DISPATCH_RUNS");
 	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// The draw threads read the tables of a stage themselves if the read-ahead helper has not.
+// KYTY_WORKER_READS=0 leaves those stages to the GPU thread, 2 lets the GPU thread find the programs
+// of every prepared draw again and counts the results that differ (for dispatches:
+// KYTY_DISPATCH_RUNS=2).
+inline int g_worker_reads = [] {
+	const char* value = std::getenv("KYTY_WORKER_READS");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// Before a draw or dispatch that reads by address, the GPU thread closes and uploads the pages the
+// guest wrote. A draw thread that prepares the first such one of a run closes them ahead.
+// KYTY_CLOSE_FOR_READERS=0 leaves all of it to the GPU thread.
+inline const bool g_close_for_readers = [] {
+	const char* value = std::getenv("KYTY_CLOSE_FOR_READERS");
+	return value == nullptr || value[0] != '0';
 }();
 
 } // namespace Libs::Graphics

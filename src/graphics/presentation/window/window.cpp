@@ -788,6 +788,19 @@ void WindowContext::Run() {
 	}
 }
 
+// NVIDIA's driver compresses the data of a VkPipelineCache with a dictionary that only its own cache on
+// the disk keeps, so without that one _PipelineCache/<title>.bin is of little use. By default it is
+// named after the program file and shares 1 GB with all other programs: a renamed emulator starts
+// over, and nothing is added once the room is used up. This gives the emulator one of its own beside
+// the .bin. The driver reads the variables when it is loaded; those the user has set stay.
+void WindowContext::KeepDriverDiskCache() {
+	// The driver does not create the folder.
+	Common::File::CreateDirectories("_PipelineCache");
+	SDL_setenv_unsafe("__GL_SHADER_DISK_CACHE_PATH", "_PipelineCache", 0);
+	SDL_setenv_unsafe("__GL_SHADER_DISK_CACHE_APP_NAME", "Kyty", 0);
+	SDL_setenv_unsafe("__GL_SHADER_DISK_CACHE_SIZE", "17179869184", 0); // 16 GB.
+}
+
 static void WindowCreate(WindowContext& context) {
 	EXIT_IF(context.window != nullptr);
 	EXIT_IF(context.graphic_ctx.screen_width == 0);
@@ -834,6 +847,7 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	WindowContext::KeepDriverDiskCache();
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {

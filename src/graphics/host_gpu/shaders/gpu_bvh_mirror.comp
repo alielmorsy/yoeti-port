@@ -47,6 +47,7 @@ struct Pair {
 const uint PAIR_GEOMETRY = 1u; // `geometry` is known.
 const uint PAIR_UPDATED  = 2u; // Built or updated after this dispatch.
 const uint PAIR_REBUILT  = 4u; // Built after this dispatch over the header's records.
+const uint PAIR_HELD     = 8u; // `held` has the hashes instead, without PAIR_GEOMETRY.
 
 const uint STATE_ABSENT    = 1u; // The job met a page no buffer backs.
 const uint STATE_MALFORMED = 2u;
@@ -61,7 +62,7 @@ struct BlasState {
 struct PairState {
 	uint links;
 	uint fail;
-	uint used;
+	uint used; // 1, or 3 where the structure was taken.
 };
 
 layout(buffer_reference, std430) readonly buffer Blases { Blas blases[]; };
@@ -90,8 +91,10 @@ layout(buffer_reference, std430) buffer BlasStates { BlasState states[]; };
 layout(buffer_reference, std430) buffer PairStates { PairState states[]; };
 // {count, first, boxes, links}, or {0, STATE_*, 0, 0}.
 layout(buffer_reference, std430) writeonly buffer WalkResults { uvec4 results[]; };
-// {BLAS low, BLAS high, root, 0} of visible instances without a pair.
+// {BLAS low, BLAS high, root, 0}, {first record, record end, nodes, 0} of visible instances
+// without a pair, up to MISSING_SLOTS. The second is 0 where the BLAS header cannot be read.
 layout(buffer_reference, std430) writeonly buffer Missing { uvec4 keys[]; };
+const uint MISSING_SLOTS = 4096u;
 
 layout(buffer_reference, std430) readonly buffer Parameters {
 	uint64_t    tlas;
@@ -109,6 +112,7 @@ layout(buffer_reference, std430) readonly buffer Parameters {
 	PairStates  pair_states;
 	WalkResults walk_results;
 	Missing     missing;
+	Indices     held; // {BLAS topology at the build, geometry} of each pair's mirror.
 	uint        instance_slots;
 	uint        key_count;
 	uint        page_bits;
@@ -352,6 +356,9 @@ void WriteTriangles() {
 	fail     = subgroupOr(fail | (g_present ? 0u : STATE_ABSENT));
 	topology = subgroupAdd(topology);
 	geometry = subgroupAdd(geometry);
+	if (fail != 0u) {
+		topology += 0x9e3779b9u; // Held hashes of an incomplete BLAS match no complete one.
+	}
 	if (subgroupElect()) {
 		atomicAdd(params.blas_states.states[chunk.x].topology, topology);
 		atomicAdd(params.blas_states.states[chunk.x].geometry, geometry);
@@ -446,20 +453,37 @@ void WriteInstance(uint slot) {
 			entry = atomicAdd(context.visible, 1u);
 			if (mirrored && pair == ~0u) {
 				atomicAdd(context.left_new, 1u);
-				params.missing.keys[atomicAdd(context.missing_count, 1u)] = uvec4(key, 0u);
+				const uint place = atomicAdd(context.missing_count, 1u);
+				if (place < MISSING_SLOTS) {
+					// A header on an absent page leaves only this instance out.
+					const bool       present = g_present;
+					const BlasHeader found   = ReadBlas(blas);
+					const bool       sized   = found.valid && g_present;
+					g_present                = present;
+					params.missing.keys[place * 2u] = uvec4(key, 0u);
+					params.missing.keys[place * 2u + 1u] =
+					    sized ? uvec4(found.begin, found.end, found.nodes, 0u) : uvec4(0u);
+				}
 			} else if (mirrored) {
-				params.pair_states.states[pair].used = 1u;
 				const Pair      known    = params.pairs.pairs[pair];
 				const BlasState state    = params.blas_states.states[known.blas];
 				const PairState rehashed = params.pair_states.states[pair];
-				// A rebuild over the header's records holds them if the header kept their range.
-				const bool rebuilt = (known.flags & PAIR_REBUILT) != 0u;
+				// A rebuild over the header's records holds them if the header kept their range. The
+				// held hashes are those of any range the build met.
+				const bool ranged   = state.begin == known.first &&
+				                      state.end - state.begin == known.count;
+				const bool rebuilt  = (known.flags & PAIR_REBUILT) != 0u;
+				const bool held     = (known.flags & (PAIR_GEOMETRY | PAIR_HELD)) == PAIR_HELD;
+				const uint topology = held ? params.held.indices[pair * 2u] : known.topology;
+				const uint geometry = held ? params.held.indices[pair * 2u + 1u] : known.geometry;
 				ok = known.structure != 0ul && state.fail == 0u && rehashed.fail == 0u &&
-				     (rebuilt ? state.begin == known.first && state.end - state.begin == known.count
-				              : state.topology == known.topology && rehashed.links == known.links &&
+				     (rebuilt ? ranged
+				              : (!held || ranged) && state.topology == topology &&
+				                    rehashed.links == known.links &&
 				                    ((known.flags & PAIR_UPDATED) != 0u ||
-				                     ((known.flags & PAIR_GEOMETRY) != 0u &&
-				                      state.geometry == known.geometry)));
+				                     ((known.flags & (PAIR_GEOMETRY | PAIR_HELD)) != 0u &&
+				                      state.geometry == geometry)));
+				params.pair_states.states[pair].used = ok ? 3u : 1u;
 				if (ok) {
 					// VkTransformMatrixKHR rows from the object-to-world matrix at +64.
 					for (uint row = 0u; row < 3u; ++row) {

@@ -55,6 +55,8 @@ struct ShaderStageRuntime {
 	[[nodiscard]] explicit operator bool() const {
 		return module != nullptr && resources != nullptr;
 	}
+
+	bool operator==(const ShaderStageRuntime&) const = default;
 };
 
 constexpr uint32_t DstSel(uint32_t x, uint32_t y = 0, uint32_t z = 0, uint32_t w = 0) {
@@ -82,6 +84,8 @@ struct ShaderClipSpaceTransform {
 	float offset[2]      = {};
 	float half_extent[2] = {};
 	bool  enabled        = false;
+
+	bool operator==(const ShaderClipSpaceTransform&) const = default;
 };
 
 struct ShaderWorkgroupInputInfo {
@@ -90,6 +94,8 @@ struct ShaderWorkgroupInputInfo {
 	uint32_t scratch_size_dwords = 0;
 	uint32_t host_subgroup_size  = 64;
 	uint32_t wave_size           = 64;
+
+	bool operator==(const ShaderWorkgroupInputInfo&) const = default;
 };
 
 struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
@@ -125,6 +131,8 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	[[nodiscard]] constexpr uint32_t InputVertexCount(uint32_t primitives) const {
 		return primitives == 0u ? 0u : (primitives - 1u) * InputPrimitiveStep() + InputPrimitiveSize();
 	}
+
+	bool operator==(const ShaderMeshInputInfo&) const = default;
 };
 
 struct ShaderTessellationInputInfo {
@@ -137,6 +145,8 @@ struct ShaderTessellationInputInfo {
 	uint32_t domain                = 0;
 	uint32_t partitioning          = 0;
 	uint32_t output_topology       = 0;
+
+	bool operator==(const ShaderTessellationInputInfo&) const = default;
 };
 
 // GS user-data slots an indirect draw packet writes its record's base vertex and first instance
@@ -178,6 +188,8 @@ struct ShaderVertexInputInfo {
 	bool                    indirect_draw       = false;
 	// Attribute-table metadata enables dynamic fetch detection; loads are matched later.
 	bool                    has_dynamic_vertex_fetch = false;
+
+	bool operator==(const ShaderVertexInputInfo&) const = default;
 };
 
 // ShaderComputeInputInfo::dispatch_thread_dimensions of a dispatch whose thread counts only the GPU
@@ -245,6 +257,8 @@ struct ShaderPixelInputInfo {
 	ShaderStageRuntime                             stage;
 
 	bool HasPositionInput() const { return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w; }
+
+	bool operator==(const ShaderPixelInputInfo&) const = default;
 };
 
 union ShaderStageInputInfo {

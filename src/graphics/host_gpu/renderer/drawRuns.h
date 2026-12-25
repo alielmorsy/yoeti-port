@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <stop_token>
@@ -32,6 +33,7 @@ struct NotedDraw {
 	NotedArgs                                 args;
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
+	uint64_t                                  window  = 0; // BufferCache::DrawWindow() of its packet.
 	// Registers of the draw. The context is that of an earlier draw while it does not change.
 	HW::Context*                              context = nullptr;
 	HW::UserConfig                            user_config;
@@ -77,6 +79,8 @@ public:
 	void                CollectCounts();
 
 private:
+	friend struct DrawRunsTestAccess;
+
 	enum class Progress : uint32_t { Waiting, Done };
 	struct alignas(64) Slot {
 		std::atomic<Progress> progress {Progress::Waiting};
@@ -84,8 +88,12 @@ private:
 	};
 
 	void               Work(const std::stop_token& stop, PipelineCache::Finder& finder);
-	void               Prepare(Slot& slot, PipelineCache::Finder& finder) const;
+	// Whether the draw reads by address.
+	[[nodiscard]] bool Prepare(Slot& slot, PipelineCache::Finder& finder) const;
 	void               Describe(NotedDraw& draw) const;
+	// Closes the pages the guest wrote, for the first call of each draw window. It takes locks that the
+	// GPU thread and the guest's faults spin for, so the caller holds none.
+	void               CloseForReaders(uint64_t window);
 	[[nodiscard]] Slot& At(uint64_t draw) const { return m_slots[draw % MaxDraws]; }
 
 	RenderContext&                                      m_context;
@@ -98,10 +106,13 @@ private:
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.
 	bool                                                m_describes = true;
+	// How long a thread without work looks for some before it sleeps.
+	std::chrono::microseconds                           m_spin_time;
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
 	alignas(64) std::atomic<uint32_t> m_wake {0};
 	std::atomic<uint32_t>             m_sleeping {0};
+	std::atomic<uint64_t>             m_closed_window {UINT64_MAX}; // By CloseForReaders.
 	alignas(64) std::vector<std::jthread> m_threads;
 };
 

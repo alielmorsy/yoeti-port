@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -320,7 +321,8 @@ public:
 	// if TableReadAhead::Holds sees that the guest wrote to the tables since. The words that describe
 	// vertex attributes and buffers are not looked at again: nothing between the draws of a run tells
 	// the guest that it may rewrite what they read.
-	[[nodiscard]] bool FinishGraphicsPrograms(DrawTables& tables, const DrawRenderState& state) const;
+	[[nodiscard]] bool FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
+	                                          const DrawRenderState& state);
 	// The same for one stage.
 	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
 	[[nodiscard]] std::shared_mutex& Readers() const { return m_readers; }
@@ -532,9 +534,12 @@ private:
 		uint8_t              thread_dimensions = 0;
 		ProgramEntry*        program           = nullptr; // Null until it is looked up.
 	};
-	std::array<RecentProgram, 256>                                             m_recent_programs;
+	std::array<RecentProgram, 2048>                                            m_recent_programs;
+	[[nodiscard]] size_t RecentProgramSlot(uint64_t address) const {
+		return (address >> 8u) % (g_lookup_tables ? m_recent_programs.size() : 256u);
+	}
 	// Entries of m_compute_pipelines by the module's id.
-	std::array<std::pair<const uint64_t, Pipeline>*, 64>                       m_recent_compute {};
+	std::array<std::pair<const uint64_t, Pipeline>*, 1024>                     m_recent_compute {};
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
@@ -561,6 +566,8 @@ private:
 	template <bool GpuThread, typename GetStageProgram>
 	bool PrepareGraphicsStages(const DrawRegisters& registers, DrawRenderState& state,
 	                           LastPixel& last_pixel, GetStageProgram&& program);
+	// KYTY_WORKER_READS=2: counts a draw that differs though none of the stages is outdated.
+	void CheckDraw(bool same, const DrawTables::Stage* vertex, const DrawTables::Stage* pixel) const;
 	template <typename InputInfo>
 	const ShaderModule* FindProgram(const ShaderParams& params, InputInfo& input_info,
 	                                ShaderRecompiler::IR::PushData::Window& push_data,

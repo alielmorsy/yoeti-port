@@ -54,6 +54,9 @@ private:
 
 	static constexpr uint32_t Areas       = 8;
 	static constexpr uint32_t EvictFrames = 64;
+	// A new BLAS is updated every call until this many readbacks saw it, as it may be animated. A
+	// frame has two calls, so they span more than one frame.
+	static constexpr uint32_t SettleReadbacks = 4;
 
 	struct Structure {
 		std::unique_ptr<Buffer>      buffer;
@@ -76,6 +79,8 @@ private:
 		bool                    known    = false;
 		bool                    dynamic  = false; // Its geometry changed: updated every call.
 		bool                    reshaped = false; // Its records changed: rebuilt every call.
+		uint32_t                seen     = 0; // Complete readbacks, counted up to SettleReadbacks.
+		bool                    listed   = false; // Its listing gave the records: built before known.
 	};
 
 	struct Pair {
@@ -93,10 +98,12 @@ private:
 		uint32_t topology       = 0;
 		uint32_t geometry       = 0; // BLAS geometry at the last build or update.
 		uint64_t update_serial  = 0;
+		uint64_t build_serial   = 0;
 		bool     built          = false; // The structure holds the range.
 		bool     walked         = false;
 		bool     walking        = false;
 		bool     geometry_known = false;
+		bool     held           = false; // m_held has the hashes of its structure.
 		bool     used           = true; // Since the last eviction pass.
 	};
 
@@ -106,6 +113,17 @@ private:
 		uint32_t                instance_slots = 64; // Of the guest.
 		uint32_t                capacity       = 64; // Visible instances the structure takes.
 		bool                    used           = true; // Since the last eviction pass.
+	};
+
+	// What a pair at the BLAS root must agree with: the BLAS's range where the job took the
+	// structure, and m_held with the hashes read back, once they are.
+	struct Check {
+		uint32_t pair;
+		uint32_t first;
+		uint32_t count;
+		uint32_t topology;
+		uint32_t geometry;
+		bool     held;
 	};
 
 	// A dispatch's readback.
@@ -119,11 +137,13 @@ private:
 		std::vector<uint32_t>   walks;    // Pair per walk result.
 		std::vector<uint32_t>   verified; // Pairs whose boxes were hashed again.
 		std::vector<uint32_t>   covered;  // Records hashed per BLAS.
+		std::vector<Check>      checks;   // KYTY_RT_EARLY=2.
 	};
 
 	void Collect();
 	void Apply(Area& area);
-	void AddPair(uint64_t blas, uint32_t root);
+	void AddPair(uint64_t blas, uint32_t root, uint32_t begin, uint32_t end, uint32_t nodes);
+	void ForgetHeld(Pair& pair);
 	void Retire(std::unique_ptr<Buffer>& buffer);
 	void Retire(Structure& structure);
 	void Create(Structure& structure, const vk::AccelerationStructureGeometryKHR& geometry,
@@ -143,6 +163,7 @@ private:
 	uint64_t                                          m_scratch_alignment = 0;
 	uint64_t                                          m_max_instances     = 0;
 	size_t                                            m_held_back = 0; // Tests: pairs not used.
+	uint32_t                                          m_early     = 1; // KYTY_RT_EARLY.
 	std::vector<Blas>                                 m_blases;
 	std::map<uint64_t, uint32_t>                      m_blas_index;
 	std::vector<Pair>                                 m_pairs;
@@ -151,6 +172,8 @@ private:
 	std::map<uint64_t, Tlas>                          m_tlases;
 	std::unique_ptr<Buffer>                           m_state;
 	std::unique_ptr<Buffer>                           m_scratch;
+	// Per pair the BLAS topology its structure was built from and the geometry it has.
+	std::unique_ptr<Buffer>                           m_held;
 	std::array<Area, Areas>                           m_areas;
 	uint32_t                                          m_next_area = 0;
 	uint64_t                                          m_serial    = 0;

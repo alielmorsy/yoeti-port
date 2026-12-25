@@ -220,8 +220,10 @@
           if (native) {
             const auto left = RayTracingTestAccess::Left(*context.GetRayTracing());
             std::printf("[gpu]     last readbacks: traced %llu, partly %llu, walked %llu, instances left "
-                        "%llu\n", (unsigned long long)left[0], (unsigned long long)left[1],
-                        (unsigned long long)left[2], (unsigned long long)left[3]);
+                        "%llu, new %llu, changed %llu\n", (unsigned long long)left[0],
+                        (unsigned long long)left[1], (unsigned long long)left[2],
+                        (unsigned long long)left[3], (unsigned long long)left[4],
+                        (unsigned long long)left[5]);
             RayTracingTestAccess::HoldBack(*context.GetRayTracing(), 0);
           }
           if (native && d.hash == 0xd32c993b8a2f732eull) {

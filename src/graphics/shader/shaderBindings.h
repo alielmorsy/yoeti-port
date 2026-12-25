@@ -65,6 +65,8 @@ struct ShaderBufferResource {
 	}
 	[[nodiscard]] uint8_t OutOfBounds() const { return (fields[3] >> 28u) & 0x3u; }
 	[[nodiscard]] uint8_t Type() const { return (fields[3] >> 30u) & 0x3u; }
+
+	bool operator==(const ShaderBufferResource&) const = default;
 };
 
 struct ShaderTextureResource {
@@ -172,6 +174,8 @@ struct ShaderVertexInputBuffer {
 	uint32_t stride;
 	uint32_t num_records;
 	uint32_t fetch_index;
+
+	bool operator==(const ShaderVertexInputBuffer&) const = default;
 };
 
 struct ShaderVertexDestination {
@@ -180,6 +184,8 @@ struct ShaderVertexDestination {
 	int      attr_id;
 	uint32_t fetch_index;
 	int      buffer_index;
+
+	bool operator==(const ShaderVertexDestination&) const = default;
 };
 
 enum class ShaderStorageUsage {

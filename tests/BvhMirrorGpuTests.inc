@@ -110,16 +110,16 @@
     void *mapped = nullptr;
     bool allocated =
         LibKernel::Memory::KernelAllocateDirectMemory(
-            0, LibKernel::Memory::KernelGetDirectMemorySize(), 2 * page, page, 0, &direct) == 0;
+            0, LibKernel::Memory::KernelGetDirectMemorySize(), 3 * page, page, 0, &direct) == 0;
     if (allocated) {
       allocated =
-          LibKernel::Memory::KernelMapDirectMemory(&mapped, 2 * page, 0x3, 0, direct, page) == 0;
+          LibKernel::Memory::KernelMapDirectMemory(&mapped, 3 * page, 0x3, 0, direct, page) == 0;
     }
     Require(name, "allocation", allocated, "guest allocation failed");
     const auto blas = reinterpret_cast<uint64_t>(mapped);
     const auto tlas = blas + page;
     auto *words = static_cast<u32 *>(mapped);
-    std::fill_n(words, 2 * page / sizeof(u32), 0u);
+    std::fill_n(words, 3 * page / sizeof(u32), 0u);
     const G bottom{words, format};
     WriteFanBlas(bottom);
     const G top{words + page / sizeof(u32), format};
@@ -138,7 +138,7 @@
     HW::UserConfig user_config{};
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
-    context.MapMemory(blas, 2 * page);
+    context.MapMemory(blas, 3 * page);
     {
       RayTracing mirror(context);
       constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
@@ -304,6 +304,81 @@
       RayTracingTestAccess::Evict(mirror);
       Require(name, "eviction", counts({0, 0, 0, 0}), "an eviction pass kept an unused mirror");
 
+      // Pairs at the BLAS root: traced from the call after the one that listed them, also before
+      // the readback of their build arrives, unless the BLAS changed since.
+      if (RayTracingTestAccess::Early(mirror) != 0) {
+        const auto rewrite = [&](auto &&change) {
+          cache.InvalidateMemory(blas, 2 * page);
+          change();
+        };
+        rewrite([&] { top.Instance(0x100, blas, G::Link(4, 5), 0xff01, identity); });
+        const std::array<Hit, 4> twice{{{{4.5f, 2.5f}, 98, 0, 5.0f, 0.625f, 0.25f},
+                                        {{3.2f, 1.0f}, 99, 0, 5.0f, 0.7f, 0.2f},
+                                        {{14.5f, 2.5f}, 98, 1, 5.0f, 0.625f, 0.25f},
+                                        {{13.2f, 1.0f}, 99, 1, 5.0f, 0.7f, 0.2f}}};
+        const auto once = std::span(twice).first(2);
+        Require(name, "early", trace(once)[0] == 0, "an unlisted BLAS was traced");
+        for (u32 call = 0; call < 8; ++call) expect("early", trace(once), once);
+
+        const auto second = [&] {
+          top.Instance(0x180, blas, G::Link(4, 4), 0xff02, {1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0});
+        };
+        const auto build = [&] {
+          rewrite(second);
+          Require(name, "held", trace(twice)[0] == 0, "an unlisted pair was traced");
+          context.PrepareBda();
+          (void)mirror.Prepare(tlas);
+        };
+        build();
+        expect("held", trace(twice), twice);
+        // Drops the second pair and keeps the BLAS.
+        rewrite([&] { top.Instance(0x180, blas, G::Empty, 0xff02, identity); });
+        RayTracingTestAccess::Evict(mirror);
+        expect("held", trace(once), once);
+        trace(once);
+        RayTracingTestAccess::Evict(mirror);
+        Require(name, "held", counts({1, 1, 1, 0}), "an eviction pass kept the second pair");
+        build();
+        rewrite([&] { bottom.Node(10)[2] = std::bit_cast<u32>(8.0f); });
+        settle("held refit", twice);
+
+        // The guest puts a BLAS with fewer records in the place of the one just listed. The call
+        // that builds the old range must not be trusted by the next one.
+        const auto relist = [&](const char *step) {
+          RayTracingTestAccess::Evict(mirror);
+          RayTracingTestAccess::Evict(mirror);
+          Require(name, step, counts({0, 0, 0, 0}), "an eviction pass kept an unused mirror");
+          Require(name, step, trace({})[0] == 0, "an unlisted BLAS was traced");
+        };
+        rewrite([&] { top.Instance(0x180, blas, G::Empty, 0xff02, identity); });
+        relist("range");
+        rewrite([&] { bottom.Records(12, 96, 98); });
+        context.PrepareBda();
+        (void)mirror.Prepare(tlas);
+        const std::array<Hit, 2> fewer{{{{0.9f, 0.6f}, 97, 0, 5.0f, 0.4f, 0.5f}, {{4.5f, 2.5f}}}};
+        settle("range", fewer);
+
+        // Vertices on a page that gets its buffer between the build and the next call.
+        const u32 distant = 2 * page / 64;
+        rewrite([&] {
+          bottom.Header(0x40, 3 * page);
+          bottom.Records(distant + 1, 96, 100);
+          bottom.Record(98, distant, 2, true);
+          bottom.Record(99, distant, 3, true);
+          std::copy_n(bottom.Node(11), 16, bottom.Node(distant));
+        });
+        relist("absent page");
+        context.PrepareBda();
+        (void)mirror.Prepare(tlas);
+        cache.KeepForAddressReads(blas + 2 * page, 1);
+        settle("absent page", once);
+        Require(name, "held", PerfDiag::GetStats().rays_held_wrong.load() == 0,
+                "a held hash differs from the one read back");
+        Require(name, "held",
+                RayTracingTestAccess::Early(mirror) != 2 || PerfDiag::GetStats().rays_held.load() != 0,
+                "the check mode compared nothing");
+      }
+
       // A format 10 TLAS in the Trinity layout is not mirrored, even once its page is synchronized.
       if (format == 10) {
         cache.InvalidateMemory(tlas, page);
@@ -319,11 +394,11 @@
       m_device.destroyPipeline(pipeline, nullptr);
       m_device.destroyPipelineLayout(layout, nullptr);
     }
-    context.UnmapMemory(blas, 2 * page);
+    context.UnmapMemory(blas, 3 * page);
     scheduler.Finish();
-    bool released = LibKernel::Memory::KernelMunmap(blas, 2 * page) == 0;
+    bool released = LibKernel::Memory::KernelMunmap(blas, 3 * page) == 0;
     if (released) {
-      released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 2 * page) == 0;
+      released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0;
     }
     Require(name, "release", released, "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);

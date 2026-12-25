@@ -1064,7 +1064,9 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			const auto first     = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 			const auto last      = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 			const auto requested = PendingWriteTick(first, last - first);
-			for (auto window = DownloadWindowSize / 2; tick != requested; window /= 2) {
+			// Another thread can note these writes as finished meanwhile, so the ticks may never be equal.
+			for (auto window = DownloadWindowSize / 2; tick > requested && window >= TRACKER_PAGE_SIZE;
+			     window /= 2) {
 				start = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
 				end   = std::min(std::max(start + window, last), buffer_end);
 				if (window <= TRACKER_PAGE_SIZE) {

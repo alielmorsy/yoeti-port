@@ -996,9 +996,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	m_context.GetImageHeap().BeginDraw();
 	auto& pipelines = m_context.GetPipelineCache();
 	auto* tables    = noted != nullptr ? &noted->tables : nullptr;
+	PerfDiag::GetStats().draws_noted.fetch_add(noted != nullptr ? 1u : 0u, std::memory_order_relaxed);
 	if (noted == nullptr || !noted->ready) {
 		pipelines.GetGraphicsPrograms(buffer, state, tables);
-	} else if (!pipelines.FinishGraphicsPrograms(*tables, state)) [[unlikely]] {
+	} else if (pipelines.FinishGraphicsPrograms(buffer, *tables, state)) [[likely]] {
+		PerfDiag::GetStats().draws_prepared.fetch_add(1, std::memory_order_relaxed);
+	} else {
 		state = {.topology                 = state.topology,
 		         .primitive_restart_enable = state.primitive_restart_enable};
 		pipelines.GetGraphicsPrograms(buffer, state, tables);

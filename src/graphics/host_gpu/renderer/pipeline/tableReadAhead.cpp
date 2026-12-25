@@ -295,6 +295,13 @@ struct TableReadAhead::Log {
 	}
 };
 
+struct TableReadAhead::Reader {
+	explicit Reader(const Memory& memory): log(memory) {}
+
+	Log    log;
+	Result result;
+};
+
 TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers)
     : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
@@ -521,6 +528,68 @@ bool TableReadAhead::TakeAhead(const Place& place, Taker& taker, const ResourceP
 	       TakeResult<false>(place, taker, plan, runtime, resources, specialization, &read, hash);
 }
 
+bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtRuntime& runtime,
+                              Snapshot& resources, Specialization& specialization, Origin& read,
+                              uint64_t* hash) {
+	// The GPU thread owns the image heaps.
+	if (m_check || plan.info.uses_image_heap) [[unlikely]] {
+		return false;
+	}
+	auto* shader = FindShader(runtime.shader_base, false);
+	if (shader == nullptr || shader->plan.load(std::memory_order_acquire) == nullptr ||
+	    runtime.user_data.size() > std::size(Result {}.user_data)) [[unlikely]] {
+		return false;
+	}
+	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++taker.skips % RetryInterval != 0)
+	    [[unlikely]] {
+		return false;
+	}
+	if (taker.reader == nullptr) [[unlikely]] {
+		taker.reader = std::make_shared<Reader>(m_memory);
+	}
+	auto& [log, result] = *taker.reader;
+	result.plan         = &plan;
+	result.shader_base  = runtime.shader_base;
+	std::ranges::copy(runtime.user_data, result.user_data.begin());
+	result.user_data_count = static_cast<uint32_t>(runtime.user_data.size());
+
+	// As the helper's thread has them for good.
+	const auto last_plan    = std::exchange(IR::t_scratch_plan, &log.scratch);
+	const auto last_missing = std::exchange(IR::t_srt_readbacks.missing, &log.missing);
+	const auto last_log     = std::exchange(Log::t_current, &log);
+	const bool good         = Materialize(log, result, runtime);
+	Log::t_current              = last_log;
+	IR::t_srt_readbacks.missing = last_missing;
+	IR::t_scratch_plan          = last_plan;
+	if (!good || !result.heaps.empty()) [[unlikely]] {
+		shader->Missed();
+		return false;
+	}
+
+	read.Clear();
+	read.mappings    = result.mappings;
+	read.shader_base = runtime.shader_base;
+	std::span<const uint32_t> words {result.words};
+	for (const auto& range: result.ranges) {
+		// Only the GPU thread knows which bytes the GPU wrote, and a stamp says that there are none.
+		if (range.stamp != 0) [[likely]] {
+			read.held.push_back(range);
+		} else {
+			read.open.push_back(range);
+			read.open_words.insert(read.open_words.end(), words.begin(), words.begin() + range.count);
+		}
+		words = words.subspan(range.count);
+	}
+	std::swap(resources, result.resources);
+	std::swap(specialization, result.specialization);
+	if (hash != nullptr) {
+		*hash = result.specialization_hash;
+	}
+	IR::SetLastWalk(plan);
+	taker.counts.read_here++;
+	return true;
+}
+
 bool TableReadAhead::Holds(const Origin& read) const {
 	if (read.mappings != m_memory.mappings() || !std::ranges::all_of(read.held, [&](const Range& range) {
 		    return m_memory.holds(range.address, range.stamp);
@@ -533,6 +602,16 @@ bool TableReadAhead::Holds(const Origin& read) const {
 		words           = words.subspan(range.count);
 		return m_memory.compare(range.address, part) == Words::Same;
 	});
+}
+
+void TableReadAhead::NoteUse(Origin& read, bool used) {
+	const auto base = std::exchange(read.shader_base, 0);
+	if (base == 0) [[likely]] {
+		return; // The helper's, which TakeResult counted.
+	}
+	if (auto* shader = FindShader(base, false); shader != nullptr) [[likely]] {
+		used ? shader->Hit() : shader->Missed();
+	}
 }
 
 template <bool GpuThread>
@@ -723,6 +802,7 @@ void TableReadAhead::AddCounts(Taker& taker) {
 	const auto from = std::exchange(taker.counts, {});
 	auto&      to   = m_taker.counts;
 	to.used += from.used;
+	to.read_here += from.read_here;
 	to.words += from.words;
 	to.words_held += from.words_held;
 	to.compare_ns += from.compare_ns;
@@ -768,6 +848,8 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             share(c.unread), share(c.other_program), share(c.other_inputs), share(c.changed),
 	             share(c.gpu_written), share(c.other_heap), n(c.wrong), m_check ? "" : " (not checked)", n(c.words), n(c.words_held),
 	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
+	std::fprintf(out, "    read by the draw threads themselves: %.0f stages/s\n",
+	             static_cast<double>(c.read_here) / seconds);
 	std::fprintf(out,
 	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
 	             "%llu, no program %llu, registers unknown %llu, skipped %llu, given up %llu (failed "
@@ -1129,7 +1211,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	std::ranges::copy(dispatch.workgroup_counts, result->workgroup_counts.begin());
 	result->indirect_args_address = dispatch.indirect_args_address;
 
-	const bool good = Materialize(*result, dispatch);
+	const bool good = Materialize(*m_log, *result, dispatch);
 	if (!good) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
 		shader->Missed();
@@ -1138,7 +1220,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	m_keys[slot].store(good ? key : 0u, std::memory_order_release);
 }
 
-bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
+bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dispatch) {
 	// The GPU thread owns the resident heaps; it checks what is assumed here.
 	struct ExpectedHeaps final: IR::ImageHeapSource {
 		ExpectedHeaps(TableReadAhead& read_ahead, Result& stage): owner(read_ahead), result(stage) {}
@@ -1176,10 +1258,10 @@ bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
 	result.words.clear();
 	result.ranges.clear();
 	result.heaps.clear();
-	m_log->result = &result;
-	m_log->failed = m_log->check_failed = false;
-	m_log->missing.clear();
-	auto&       scratch = m_log->scratch;
+	log.result = &result;
+	log.failed = log.check_failed = false;
+	log.missing.clear();
+	auto&       scratch = log.scratch;
 	const auto& plan    = *result.plan;
 	const SrtRuntime runtime {
 	    .user_data                  = std::span(result.user_data).first(result.user_data_count),
@@ -1197,8 +1279,8 @@ bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
 		scratch.selector_keys.resize(std::max(scratch.selector_keys.size(), plan.selector_keys.size()));
 		const bool good = IR::MaterializeResources(plan, runtime, result.resources, result.specialization);
 		result.specialization_hash = good ? IR::HashSpecialization(result.specialization) : 0u;
-		Count(FailedChecks, m_log->check_failed ? 1u : 0u);
-		return good && !m_log->failed;
+		Count(FailedChecks, log.check_failed ? 1u : 0u);
+		return good && !log.failed;
 	} catch (const Common::CheckFailed&) {
 		Count(FailedChecks);
 	} catch (const GiveUp&) {

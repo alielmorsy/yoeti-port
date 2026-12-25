@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 
@@ -29,7 +30,17 @@ namespace {
 constexpr uint64_t DrawsAtOnce = 4;
 // Waking a thread takes about as long as recording two draws.
 constexpr uint64_t WorthWaking = 8;
-constexpr auto     SpinTime    = std::chrono::microseconds(30);
+// A thread that sleeps between two runs is late for the next one: the GPU thread has done the short ones
+// by itself before it wakes. So the threads stay awake while the GPU thread is at a frame.
+// KYTY_DRAW_SPIN=<us>, 0 for the 30 us of before.
+constexpr long     DefaultSpin = 1000;
+constexpr auto     ShortWait   = std::chrono::microseconds(30);
+
+std::chrono::microseconds SpinTime() {
+	const char* env  = std::getenv("KYTY_DRAW_SPIN");
+	const auto  time = env != nullptr ? std::clamp(std::atol(env), 0l, 100000l) : DefaultSpin;
+	return time != 0 ? std::chrono::microseconds(time) : ShortWait;
+}
 
 void Pause() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -42,7 +53,7 @@ void Pause() {
 } // namespace
 
 DrawRuns::DrawRuns(RenderContext& context, uint32_t threads)
-    : m_context(context), m_slots(std::make_unique<Slot[]>(MaxDraws)) {
+    : m_context(context), m_slots(std::make_unique<Slot[]>(MaxDraws)), m_spin_time(SpinTime()) {
 	if (const char* env = std::getenv("KYTY_DRAW_RANGES"); env != nullptr) {
 		m_describes = std::strcmp(env, "0") != 0;
 	}
@@ -81,6 +92,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.args        = args;
 	draw.place       = place;
 	draw.opcode      = opcode;
+	draw.window      = m_context.GetBufferCache().DrawWindow();
 	draw.user_config = registers.user_config;
 	draw.shaders     = registers.shaders;
 	if (context_changed || Empty()) {
@@ -124,9 +136,28 @@ void DrawRuns::CollectCounts() {
 	}
 }
 
-void DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
+void DrawRuns::CloseForReaders(uint64_t window) {
+	// As often as the GPU thread uploads for them. More often would only make the guest's stores fault
+	// again.
+	if (m_closed_window.exchange(window, std::memory_order_relaxed) == window) {
+		return;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Off its core this thread would keep the others waiting for its locks.
+	if (Common::Thread::SetCurrentPriorityHighest()) [[likely]] {
+		m_context.CloseWrittenPages();
+		Common::Thread::SetCurrentPriorityNormal();
+	}
+#else
+	m_context.CloseWrittenPages();
+#endif
+}
+
+bool DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 	auto& draw               = slot.draw;
 	draw.state.vertex_ranges = nullptr;
+	bool       by_address    = false;
+	const auto reads         = [](const ShaderStageRuntime& stage) { return stage.module->info.info.uses_dma; };
 	try {
 		if (const auto* dispatch = std::get_if<DispatchArgs>(&draw.args)) {
 			const auto& regs           = draw.shaders.GetCs();
@@ -135,24 +166,28 @@ void DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 			SetDispatchCounts(draw.compute, regs, dispatch->groups, dispatch->mode);
 			draw.ready = m_context.GetPipelineCache().FindComputeProgram(regs, draw.place, finder,
 			                                                             draw.tables, draw.compute);
+			by_address = draw.ready && reads(draw.compute.stage);
 			if (draw.ready && m_describes) {
 				auto&                     stage = draw.compute.stage;
 				const ShaderStageRuntime* only  = &stage;
 				DescribeBuffers(m_context.GetGraphics(), {&only, 1u}, stage, draw.vertex_stage_buffers);
 				stage.buffer_ranges = &draw.vertex_stage_buffers;
 			}
-			slot.progress.store(Progress::Done, std::memory_order_release);
-			return;
+		} else {
+			const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
+			    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
+			    draw.state);
+			by_address = found && (reads(draw.state.vertex_info[0].stage) ||
+			                       (draw.state.ps_active && reads(draw.state.ps_input_info.stage)));
+			if (found && m_describes) Describe(draw);
+			draw.ready = found;
 		}
-		const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
-		    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
-		    draw.state);
-		if (found && m_describes) Describe(draw);
-		draw.ready = found;
 	} catch (const Common::CheckFailed&) {
 		draw.ready = false; // The GPU thread comes to the same check.
 	}
+	// From here on the GPU thread may give the slot to another draw.
 	slot.progress.store(Progress::Done, std::memory_order_release);
+	return by_address;
 }
 
 // The sizes depend on the memory map, whose changes FinishGraphicsPrograms notices.
@@ -187,16 +222,26 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 		if (first < end) {
 			const auto last = std::min(end, first + DrawsAtOnce);
 			if (m_claimed.compare_exchange_weak(first, last, std::memory_order_acquire)) {
-				const std::shared_lock lock {readers};
-				for (auto draw = first; draw < last; ++draw) {
-					Prepare(At(draw), finder);
+				std::optional<uint64_t> window; // Of a draw that reads by address.
+				{
+					const std::shared_lock lock {readers};
+					for (auto draw = first; draw < last; ++draw) {
+						auto&      slot = At(draw);
+						const auto now  = slot.draw.window;
+						if (Prepare(slot, finder)) window = now;
+					}
 				}
+				if (window && g_close_for_readers) CloseForReaders(*window);
 				idle = std::chrono::steady_clock::now();
 			}
 			continue;
 		}
-		if (std::chrono::steady_clock::now() - idle < SpinTime) {
-			for (int i = 0; i < 16; ++i) Pause();
+		if (const auto waited = std::chrono::steady_clock::now() - idle; waited < m_spin_time) {
+			if (waited < ShortWait) {
+				for (int i = 0; i < 16; ++i) Pause();
+			} else {
+				std::this_thread::yield(); // The game's threads come first.
+			}
 			continue;
 		}
 		const auto wake = m_wake.load();

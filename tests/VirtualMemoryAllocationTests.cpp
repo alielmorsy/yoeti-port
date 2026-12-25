@@ -6574,6 +6574,37 @@ void TestTimeStampCounterPatches() {
 	const auto exhausted = patch(16, multiplier);
 	Check(test, exhausted.found == 2 && exhausted.Skipped() == 2 && unchanged(),
 	      "RDTSC without trampoline space was not left unpatched");
+
+	// Behind a jump the loader cannot follow, the joined read is rewritten and the other one traps:
+	// a read left alone would be ahead of the rest by all paused time.
+	static Common::GuestPause::GuestClock trap_clock;
+	std::memset(reinterpret_cast<void*>(mapping), 0xcc, code_size);
+	Xbyak::CodeGenerator hidden(code_size, reinterpret_cast<void*>(mapping));
+	Xbyak::Label         target;
+	hidden.lea(hidden.rax, hidden.ptr[hidden.rip + target]);
+	hidden.jmp(hidden.rax);
+	hidden.L(target);
+	for (const uint8_t byte: {0x0f, 0x31, 0x89, 0xc0, 0x48, 0xc1, 0xe2, 0x20}) {
+		hidden.db(byte); // RDTSC; MOV EAX, EAX; SHL RDX, 32 as compilers encode it.
+	}
+	hidden.or_(hidden.rax, hidden.rdx);
+	hidden.mov(hidden.qword[hidden.rdi], hidden.rax);
+	hidden.rdtsc();
+	hidden.mov(hidden.qword[hidden.rdi + 8], hidden.rax);
+	hidden.mov(hidden.qword[hidden.rdi + 16], hidden.rdx);
+	hidden.ret();
+	const auto behind_jump = patch(code_size, 0, &trap_clock);
+	Check(test, behind_jump.found == 2 && behind_jump.native == 1 && behind_jump.trapped == 1,
+	      "RDTSC behind an unresolved jump was left at the host counter");
+	restore.InstallHandler(test);
+	Loader::X64InstructionEmulator::SetCounterReader(
+	    [] { return trap_clock.Read(Common::GuestPause::HostTsc); });
+	trap_clock.Hold(host);
+	const auto paused = trap_clock.Read(host);
+	reinterpret_cast<GuestFunction>(mapping)(output.data());
+	Loader::X64InstructionEmulator::SetCounterReader(nullptr);
+	Check(test, output[0] == paused && (output[1] | (output[2] << 32u)) == paused,
+	      "RDTSC behind an unresolved jump does not read the guest clock");
 	options.guest_tsc_enabled = false;
 	Config::Load(options);
 	std::printf("[host]    %-48s ok\n", test);

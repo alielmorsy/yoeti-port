@@ -2,8 +2,14 @@
 
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <algorithm>
 #include <cstring>
+#include <span>
 #include <type_traits>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -100,21 +106,31 @@ void ResolveCache::SetDepth(const HW::DepthRenderTarget& z, const TextureCache::
 	m_depth.image_id = id;
 }
 
-size_t ResolveCache::TextureSlot(const ShaderRecompiler::IR::ImageResource&   resource,
-                                 const ShaderRecompiler::IR::DescriptorValue& value) {
+size_t ResolveCache::TexturePlace(const ShaderRecompiler::IR::ImageResource&   resource,
+                                  const ShaderRecompiler::IR::DescriptorValue& value) const {
 	const auto& words = value.dwords;
 	const auto  low   = words[0] | (uint64_t {words[1]} << 32u);
 	const auto  high  = (words[2] ^ words[3]) | (uint64_t {resource.first_use_pc ^ (resource.source << 16u)} << 32u);
-	return ((low * 0x9e3779b97f4a7c15ull) ^ (high * 0xc2b2ae3d27d4eb4full)) >> (64u - TextureBits);
+	return (((low * 0x9e3779b97f4a7c15ull) ^ (high * 0xc2b2ae3d27d4eb4full)) >> (64u - m_texture_bits)) *
+	       m_texture_ways;
+}
+
+ResolveCache::Texture* ResolveCache::KeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                                 const ShaderRecompiler::IR::DescriptorValue& value) {
+	const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
+	const auto found = std::ranges::find_if(
+	    place, [&](const auto& kept) { return kept.value == value && kept.resource == resource; });
+	return found != place.end() ? &*found : nullptr;
 }
 
 const TextureBinding* ResolveCache::FindTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                                 const ShaderRecompiler::IR::DescriptorValue& value) {
-	const auto& last = m_textures[TextureSlot(resource, value)];
-	return last.value == value && last.resource == resource &&
-	               Reuse(last.binding.image_id, last.binding.desc.stamp)
-	           ? &last.binding
-	           : nullptr;
+	auto* kept = KeptTexture(resource, value);
+	if (kept == nullptr || !Reuse(kept->binding.image_id, kept->binding.desc.stamp)) {
+		return nullptr;
+	}
+	kept->used = ++m_texture_uses;
+	return &kept->binding;
 }
 
 void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resource,
@@ -122,16 +138,35 @@ void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resou
                               const TextureBinding&                        binding) {
 	// Without a stamp the result is never reusable.
 	if (binding.desc.stamp.epoch != 0) {
-		m_textures[TextureSlot(resource, value)] = {resource, value, binding};
+		auto* kept = KeptTexture(resource, value);
+		if (kept == nullptr) {
+			const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
+			kept             = &*std::ranges::min_element(place, {}, &Texture::used);
+		}
+		*kept = {resource, value, binding, ++m_texture_uses};
 	}
+}
+
+void ResolveCache::PrefetchTexture([[maybe_unused]] const ShaderRecompiler::IR::ImageResource&   resource,
+                                   [[maybe_unused]] const ShaderRecompiler::IR::DescriptorValue& value) const {
+#if defined(__x86_64__) || defined(_M_X64)
+	const auto* place = &m_textures[TexturePlace(resource, value)];
+	for (size_t line = 0; line < 4u; ++line) {
+		_mm_prefetch(reinterpret_cast<const char*>(place) + line * 64u, _MM_HINT_T0);
+	}
+	_mm_prefetch(reinterpret_cast<const char*>(&place->binding.desc.stamp), _MM_HINT_T0);
+	// Of the others only what tells them apart. Copying the binding reads the rest in order.
+	for (uint32_t way = 1; way < m_texture_ways; ++way) {
+		_mm_prefetch(reinterpret_cast<const char*>(&place[way].value), _MM_HINT_T0);
+	}
+#endif
 }
 
 void ResolveCache::SetTextureView(const ShaderRecompiler::IR::ImageResource&   resource,
                                   const ShaderRecompiler::IR::DescriptorValue& value, ImageId id,
                                   vk::ImageView view) {
-	auto& last = m_textures[TextureSlot(resource, value)];
-	if (last.binding.image_id == id && last.value == value && last.resource == resource) {
-		last.binding.image_view = view;
+	if (auto* kept = KeptTexture(resource, value); kept != nullptr && kept->binding.image_id == id) {
+		kept->binding.image_view = view;
 	}
 }
 

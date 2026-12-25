@@ -26,6 +26,12 @@
 
 namespace Loader::X64InstructionEmulator {
 
+static CounterReader g_counter_reader = nullptr; // Set before guest code runs.
+
+void SetCounterReader(CounterReader reader) {
+	g_counter_reader = reader;
+}
+
 static uint64_t ExtractBitField(uint64_t value, uint32_t length, uint32_t index) {
 	length &= 0x3fu;
 	index &= 0x3fu;
@@ -747,6 +753,20 @@ static bool TryEmulateCpuExtensions(Context& context) {
 	return true;
 }
 
+static bool TryEmulateCounterTrap(Context& context) {
+	if (g_counter_reader == nullptr ||
+	    std::memcmp(reinterpret_cast<const void*>(context.Rip()), CounterTrap.data(),
+	                CounterTrap.size()) != 0) {
+		return false;
+	}
+	const uint64_t counter = g_counter_reader();
+	context.Gpr(0)         = static_cast<uint32_t>(counter);
+	context.Gpr(2)         = counter >> 32u;
+	LogFirstTrap(context, ZYDIS_MNEMONIC_RDTSC);
+	context.Advance(CounterTrap.size());
+	return true;
+}
+
 static bool TryEmulateMonitorxMwaitx(Context& context) {
 	const auto* rip = reinterpret_cast<const uint8_t*>(context.Rip());
 	if (rip[0] != 0x0f || rip[1] != 0x01 || (rip[2] != 0xfa && rip[2] != 0xfb)) {
@@ -1215,7 +1235,8 @@ bool TryEmulate(void* native_context) {
 #else
 	Context context {static_cast<ucontext_t*>(native_context)};
 #endif
-	return TryEmulateReciprocalSquareRoot(context) || TryEmulateMonitorxMwaitx(context) ||
+	return TryEmulateCounterTrap(context) || TryEmulateReciprocalSquareRoot(context) ||
+	       TryEmulateMonitorxMwaitx(context) ||
 	       TryEmulateSse4a(context) ||
 #if !defined(__APPLE__)
 	       TryEmulateShaNi(context) ||

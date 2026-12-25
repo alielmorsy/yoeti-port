@@ -30,6 +30,8 @@ bool SetCurrentPriorityHighest();
 // For work the emulator can do without: guest threads get the core first. Does nothing elsewhere
 // than on Windows.
 void SetCurrentPriorityBelowNormal();
+// Back from either. Does nothing elsewhere than on Windows.
+void SetCurrentPriorityNormal();
 // Keeps short waits short for this process, also while no display shows its window, and the PC and
 // its display awake as long as the calling thread lives. KYTY_TIMER_REQUEST=0 leaves both to Windows.
 // Does nothing elsewhere. Returns what was done, for the log.

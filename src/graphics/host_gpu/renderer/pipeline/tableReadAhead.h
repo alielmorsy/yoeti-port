@@ -56,6 +56,7 @@ public:
 		uint64_t used = 0, overtaken = 0, unread = 0, other_program = 0, other_inputs = 0,
 		         changed = 0, gpu_written = 0, other_heap = 0, wrong = 0;
 		uint64_t used_heaps = 0; // Of the used ones.
+		uint64_t read_here  = 0; // Stages read by ReadHere.
 		uint64_t words = 0, words_held = 0, compare_ns = 0; // Compared, and not because of a stamp.
 		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
 		// Helper, by stage: read, and why not.
@@ -68,6 +69,7 @@ public:
 	static constexpr uint32_t QueueCount = 57;
 
 	class List;
+	struct Reader;
 
 	// Where a draw or dispatch stands in the lists, which with the stage names its results.
 	struct Place {
@@ -85,6 +87,8 @@ public:
 		uint32_t            taken      = 0;
 		const ResourcePlan* known_plan = nullptr; // Of the last result used, whose shader is known.
 		uint64_t            known_base = 0;
+		std::shared_ptr<Reader> reader; // Scratch of ReadHere, from its first call on.
+		uint32_t                skips = 0; // Of ReadHere, for shaders with many misses.
 	};
 
 	// check: the GPU thread also does the work itself and compares. Other threads that take results
@@ -127,11 +131,13 @@ public:
 		std::vector<Range>    open;
 		std::vector<uint32_t> open_words;
 		uint32_t              mappings = 0; // As the stamps need it.
+		uint64_t              shader_base = 0; // After ReadHere, until NoteUse.
 
 		void Clear() {
 			held.clear();
 			open.clear();
 			open_words.clear();
+			shader_base = 0;
 		}
 	};
 	// The same on any thread, for stages without image heaps. Without a result it could use, it
@@ -139,8 +145,17 @@ public:
 	bool TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
 	               const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
 	               Origin& read, uint64_t* hash = nullptr);
+	// Any thread but the GPU thread and the helper: reads the stage itself, for one that the helper
+	// passed or has not come to. The rest is as for TakeAhead. False also for shaders that the
+	// helper does not know yet, as only the GPU thread can tell it about them (Learn).
+	bool ReadHere(Taker& taker, const ResourcePlan& plan, const SrtRuntime& runtime,
+	              Snapshot& resources, Specialization& specialization, Origin& read,
+	              uint64_t* hash = nullptr);
 	// GPU thread: false if what was read has changed since.
 	[[nodiscard]] bool Holds(const Origin& read) const;
+	// GPU thread: whether the result could be used. Other threads read shaders whose results mostly
+	// cannot only now and then.
+	void NoteUse(Origin& read, bool used);
 	// The source to put between a materialization and the resident heaps, so that the helper learns
 	// what they are.
 	ShaderRecompiler::IR::ImageHeapSource* Observe(ShaderRecompiler::IR::ImageHeapSource* heaps) {
@@ -205,7 +220,7 @@ private:
 	void    ReadStage(List& list, const Registers& registers, const uint32_t* packet,
 	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
 	                  const SrtRuntime& dispatch);
-	bool    Materialize(Result& result, const SrtRuntime& dispatch);
+	bool    Materialize(Log& log, Result& result, const SrtRuntime& dispatch);
 	bool    AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
 	Shader* FindShader(uint64_t base, bool insert);
 	void    PrefetchAfter(uint32_t slot) const;

@@ -110,6 +110,7 @@ struct Stats {
 	// all walked; the instances left and why instances had no structure.
 	std::atomic<uint64_t> rays_traced {0}, rays_partly {0}, rays_walked {0}, rays_left {0};
 	std::atomic<uint64_t> rays_new {0}, rays_changed {0}, rays_other {0};
+	std::atomic<uint64_t> rays_held {0}, rays_held_wrong {0}; // KYTY_RT_EARLY=2.
 	std::atomic<uint64_t>                           ordered_append_groups {0};
 	// Write faults on pages with GPU-written bytes, by what became of them.
 	std::atomic<uint64_t>                           host_store_faults {0};
@@ -164,6 +165,11 @@ struct Stats {
 	std::atomic<uint64_t>                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	std::atomic<uint64_t>                           dispatches_prepared {0};
 	std::atomic<uint64_t>                           dispatches_wrong {0};
+	std::atomic<uint64_t>                           textures_kept {0}; // Found in ResolveCache's table.
+	std::atomic<uint64_t>                           textures_resolved {0};
+	std::atomic<uint64_t>                           draws_noted {0}; // See KYTY_WORKER_READS.
+	std::atomic<uint64_t>                           draws_prepared {0};
+	std::atomic<uint64_t>                           draws_wrong {0};
 	std::atomic<uint64_t>                           plain_reads {0}; // KYTY_PLAIN_TABLE_READS=2.
 	std::atomic<uint64_t>                           plain_reads_wrong {0};
 	std::atomic<uint64_t>                           gpu_closes {0}; // See RecordGpuClose.
@@ -620,6 +626,11 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 			             calls, 100.0 * traced / calls, 100.0 * partly / calls,
 			             partly != 0 ? static_cast<double>(left) / partly : 0.0, 100.0 * walked / calls,
 			             fresh / calls, change / calls, other / calls);
+			if (const auto held = s.rays_held.exchange(0, std::memory_order_relaxed); held != 0) {
+				std::fprintf(out, "    structures checked: %llu, wrong %llu\n",
+				             static_cast<unsigned long long>(held),
+				             static_cast<unsigned long long>(s.rays_held_wrong.exchange(0)));
+			}
 		}
 		std::vector<std::pair<uint32_t, uint64_t>> top;
 		for (const auto& [block, count]: HostStoreSites()) {
@@ -764,6 +775,14 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.dispatches_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.dispatches_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out, "  TEXTURE_LOOKUPS per frame: kept from an earlier draw %.1f, done %.1f\n",
+	             s.textures_kept.exchange(0, std::memory_order_relaxed) / frames,
+	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out,
+	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu\n",
+	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
+	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out,
 	             "  GPU_CLOSES per frame: %.1f ranges closed for GPU writes, %.1f if each submission "
 	             "closed its own at once | PLAIN_READS: %.1f, wrong %llu\n",

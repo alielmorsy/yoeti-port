@@ -62,6 +62,14 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
           "a vertex buffer range is wrong");
 }
 
+} // namespace
+
+struct DrawRunsTestAccess {
+  static void Close(DrawRuns &runs, uint64_t window) { runs.CloseForReaders(window); }
+};
+
+namespace {
+
 // Draws that other threads prepare. The packets change the scissor of some draws and the color
 // table of all, a write in the middle changes tables that draws on both sides of it use, and there
 // are more draws than one run holds. Every pixel must show the last draw over it.
@@ -219,7 +227,8 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       Require(name, "run end", runs->Empty(), "a list ended with draws that were not recorded");
       (void)ahead->TakeCounts();
       runs->CollectCounts();
-      by_threads += ahead->TakeCounts().used;
+      const auto taken = ahead->TakeCounts();
+      by_threads += taken.used + taken.read_here;
 
       RenderColorInfo resolved{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(
@@ -245,15 +254,37 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
       auto &pipelines = context.GetPipelineCache();
+      const auto &buffer = context.GetCommandScheduler().Current();
       for (u32 i = 0; i < noted; ++i) {
         auto &draw = runs->Next();
-        Require(name, "own place", draw.ready == (i == 0), "a draw took the tables of another one");
+        // The others find nothing of theirs at their place, so the thread reads their table itself.
+        const auto &user_data = draw.tables.pixel.resources.user_data;
+        Require(name, "own place",
+                draw.ready == (i == 0 || g_worker_reads != 0) &&
+                    (!draw.ready || (user_data.size() == 2 && user_data[0] == static_cast<u32>(tables))),
+                "a draw took the tables of another one");
+        if (i == 0 && g_worker_reads == 2) {
+          // The check notices a wrong register, attribute or word.
+          auto &wrong = PerfDiag::GetStats().draws_wrong;
+          const auto noticed = [&](auto &value) {
+            const auto right = std::exchange(value, value ^ 1u);
+            const auto earlier = wrong.load();
+            (void)pipelines.FinishGraphicsPrograms(buffer, draw.tables, draw.state);
+            value = right;
+            return wrong.exchange(earlier) == earlier + 1;
+          };
+          Require(name, "check of the check",
+                  noticed(draw.state.mrt_mask) && noticed(draw.state.vertex_info[0].buffers[0].stride) &&
+                      noticed(draw.state.ps_input_info.input_num) &&
+                      noticed(draw.tables.pixel.resources.flattened_srt.at(0)),
+                  "a wrong result went unnoticed");
+        }
         if (i == 0) {
-          const bool before = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          const bool before = pipelines.FinishGraphicsPrograms(buffer, draw.tables, draw.state);
           *reinterpret_cast<u32 *>(tables + 0x3000) = 1; // Beside what the draw read.
-          const bool beside = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          const bool beside = pipelines.FinishGraphicsPrograms(buffer, draw.tables, draw.state);
           *reinterpret_cast<u32 *>(tables + 4) = 1;
-          const bool after = pipelines.FinishGraphicsPrograms(draw.tables, draw.state);
+          const bool after = pipelines.FinishGraphicsPrograms(buffer, draw.tables, draw.state);
           Require(name, "current", before && beside, "a draw was outdated though nothing it read changed");
           Require(name, "outdated", !after,
                   "a table written after a draw was prepared from it was not noticed");
@@ -266,6 +297,21 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
         runs->Done();
       }
       ahead->End(true);
+
+      // The first reader by address of a draw window closes the pages the guest wrote, once.
+      if (g_close_for_readers) {
+        const bool closes = std::exchange(context.closes_pages_ahead, true);
+        const auto open_after = [&](uint64_t window) {
+          (void)context.HandleFault(PageFaultAccess::Write, tables + 0x3000);
+          DrawRunsTestAccess::Close(*runs, window);
+          return (context.GetPageManager().Stamp(tables + 0x3000) & 1u) == 0;
+        };
+        constexpr uint64_t window = uint64_t{1} << 40u;
+        Require(name, "closed for a reader",
+                !open_after(window) && open_after(window) && !open_after(window + 1),
+                "the pages were not closed exactly once per draw window");
+        context.closes_pages_ahead = closes;
+      }
 
       // Indices that the GPU wrote right before the draw, on a page whose close still waits, and that
       // the GPU thread reads itself: 8-bit ones, and those it searches for an unusual restart index.
@@ -312,6 +358,8 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   std::printf("%s: other threads prepared %llu of %u stages\n", name,
               static_cast<unsigned long long>(by_threads), rounds * count * 2);
   Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
+  Require(name, "check mode", PerfDiag::GetStats().draws_wrong == 0,
+          "other threads found something else than the GPU thread");
 
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
@@ -462,4 +510,17 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   unsetenv("KYTY_READ_AHEAD");
 #endif
   std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Both, also with the GPU thread checking what the others found.
+void CheckRuns(VulkanHarness &vulkan) {
+  const auto reads = g_worker_reads, dispatches = g_dispatch_runs;
+  CheckDrawRuns(vulkan);
+  CheckDispatchRuns(vulkan);
+  if (reads == 1 && dispatches == 1) {
+    g_worker_reads = g_dispatch_runs = 2;
+    CheckDrawRuns(vulkan);
+    CheckDispatchRuns(vulkan);
+    g_worker_reads = g_dispatch_runs = 1;
+  }
 }

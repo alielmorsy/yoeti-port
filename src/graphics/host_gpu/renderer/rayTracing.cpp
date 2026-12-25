@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 
 #include "common/alignment.h"
+#include "common/logging/log.h"
 #include "gpu_blit_shaders/gpu_bvh_mirror_spv.h"
 #include "gpu_blit_shaders/gpu_bvh_walk_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 
@@ -26,11 +28,15 @@ enum Mode : uint32_t { Walk, Triangles, Boxes, Instances };
 constexpr uint32_t PairGeometry = 1; // The geometry hash of its last build or update is known.
 constexpr uint32_t PairUpdated  = 2;
 constexpr uint32_t PairRebuilt  = 4;
+constexpr uint32_t PairHeld     = 8; // The held buffer has its hashes.
 // The BLAS root link: node 4, the first after the header, as an FP16 or FP32 box (kind 4 or 5).
 constexpr uint32_t RootLink     = 4u << 3 | 4u;
 constexpr uint32_t StateAbsent  = 1; // The job met a page no buffer backs.
 constexpr uint32_t GroupSize    = 64;
 constexpr uint64_t TriangleSize = 36;
+constexpr uint32_t HeldSize     = 8;
+constexpr uint32_t MaxListed    = 1u << 22; // Records; the count comes from the header alone.
+constexpr uint32_t MissingSlots = 4096; // As in the shader; later calls list the rest.
 
 constexpr auto BuildInput = vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR;
 constexpr auto BlasFlags  = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
@@ -52,12 +58,13 @@ struct Parameters {
 	vk::DeviceAddress pair_states;
 	vk::DeviceAddress walk_results;
 	vk::DeviceAddress missing;
+	vk::DeviceAddress held;
 	uint32_t          instance_slots;
 	uint32_t          key_count;
 	uint32_t          page_bits;
 	uint32_t          instance_capacity;
 };
-static_assert(sizeof(Parameters) == 136);
+static_assert(sizeof(Parameters) == 144);
 
 struct Push {
 	vk::DeviceAddress parameters;
@@ -99,7 +106,7 @@ struct BlasState {
 struct PairState {
 	uint32_t links;
 	uint32_t fail;
-	uint32_t used; // A visible instance named the pair.
+	uint32_t used; // A visible instance named the pair: 1, or 3 where the structure was taken.
 };
 
 // The BLAS states follow it, at the 16-byte alignment of a buffer reference.
@@ -119,8 +126,8 @@ struct alignas(16) Context {
 static_assert(sizeof(Context) == 176);
 
 // The job's state, copied to a readback area: the context, a BlasState per BLAS, a PairState per
-// pair, a {count, first, boxes, links} per walk, and the {BLAS low, BLAS high, root, 0} per
-// visible instance without a pair.
+// pair, a {count, first, boxes, links} per walk, and the {BLAS low, BLAS high, root, 0, first
+// record, record end, nodes, 0} per visible instance without a pair.
 struct StateLayout {
 	uint64_t pair_states;
 	uint64_t walk_results;
@@ -132,7 +139,8 @@ StateLayout Layout(size_t blases, size_t pairs, size_t walks, uint32_t instance_
 	const auto pair_states  = Common::AlignUp(sizeof(Context) + sizeof(BlasState) * blases, 16);
 	const auto walk_results = Common::AlignUp(pair_states + sizeof(PairState) * pairs, 16);
 	const auto missing      = walk_results + 16 * walks;
-	return {pair_states, walk_results, missing, missing + 16ull * instance_slots};
+	return {pair_states, walk_results, missing,
+	        missing + 32ull * std::min(instance_slots, MissingSlots)};
 }
 
 // Each step consumes what the one before wrote, the last one on the host.
@@ -174,6 +182,9 @@ vk::AccelerationStructureGeometryKHR InstanceGeometry(vk::DeviceAddress instance
 RayTracing::RayTracing(RenderContext& context)
     : m_graphics(context.GetGraphics()), m_scheduler(context.GetCommandScheduler()),
       m_buffer_cache(context.GetBufferCache()), m_context(context) {
+	if (const char* value = std::getenv("KYTY_RT_EARLY"); value != nullptr) {
+		m_early = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+	}
 	vk::PhysicalDeviceAccelerationStructurePropertiesKHR limits {};
 	vk::PhysicalDeviceProperties2                        properties {};
 	properties.pNext = &limits;
@@ -278,15 +289,30 @@ void RayTracing::Retire(Structure& structure) {
 	}
 }
 
-void RayTracing::AddPair(uint64_t blas, uint32_t root) {
+void RayTracing::AddPair(uint64_t blas, uint32_t root, uint32_t begin, uint32_t end,
+                         uint32_t nodes) {
 	if (!m_pair_index.try_emplace({blas, root}, static_cast<uint32_t>(m_pairs.size())).second) {
 		return;
 	}
 	const auto [it, added] = m_blas_index.try_emplace(blas, static_cast<uint32_t>(m_blases.size()));
 	if (added) {
 		m_blases.push_back({.address = blas});
+		if (m_early != 0 && end > begin && end - begin <= MaxListed) {
+			m_blases.back().begin  = begin;
+			m_blases.back().end    = end;
+			m_blases.back().nodes  = nodes;
+			m_blases.back().listed = true;
+		}
 	}
 	m_pairs.push_back({.blas = it->second, .root = root});
+}
+
+// Without its hashes a structure whose readback is still to come is built again.
+void RayTracing::ForgetHeld(Pair& pair) {
+	if (pair.held && !pair.geometry_known) {
+		pair.built = false;
+	}
+	pair.held = false;
 }
 
 void RayTracing::Collect() {
@@ -307,7 +333,7 @@ void RayTracing::Apply(Area& area) {
 	m_applied = area.serial;
 	const auto layout =
 	    Layout(area.covered.size(), area.pairs, area.walks.size(), area.instance_slots);
-	area.buffer->Invalidate(0, layout.size);
+	area.buffer->Invalidate(0, layout.size + (area.checks.empty() ? 0 : HeldSize * area.pairs));
 	const auto* data = area.buffer->Mapped().data();
 	Context     context {};
 	std::memcpy(&context, data, sizeof(context));
@@ -331,14 +357,33 @@ void RayTracing::Apply(Area& area) {
 		it->second.capacity = static_cast<uint32_t>(std::min(
 		    std::bit_ceil(uint64_t {context.visible} + context.visible / 4), m_max_instances));
 	}
-	for (uint32_t i = 0; i < std::min(context.missing_count, area.instance_slots); ++i) {
-		std::array<uint32_t, 4> key {};
+	for (uint32_t i = 0;
+	     i < std::min({context.missing_count, area.instance_slots, MissingSlots}); ++i) {
+		std::array<uint32_t, 8> key {};
 		std::memcpy(key.data(), data + layout.missing + sizeof(key) * i, sizeof(key));
-		AddPair(key[0] | uint64_t {key[1]} << 32, key[2]);
+		AddPair(key[0] | uint64_t {key[1]} << 32, key[2], key[4], key[5], key[6]);
 	}
 
 	std::vector<BlasState> states(area.covered.size());
 	std::memcpy(states.data(), data + sizeof(Context), sizeof(BlasState) * states.size());
+	for (const auto& check: area.checks) {
+		std::array<uint32_t, 2> held {};
+		PairState               state {};
+		std::memcpy(held.data(), data + layout.size + HeldSize * check.pair, sizeof(held));
+		std::memcpy(&state, data + layout.pair_states + sizeof(state) * check.pair, sizeof(state));
+		const auto& blas  = states[m_pairs[check.pair].blas];
+		const bool  taken = (state.used & 2u) != 0;
+		const bool  range = blas.begin == check.first && blas.end - blas.begin == check.count;
+		stats.rays_held.fetch_add(1, std::memory_order_relaxed);
+		if ((taken && (!range || blas.fail != 0)) ||
+		    (check.held && (held[0] != check.topology || held[1] != check.geometry))) [[unlikely]] {
+			stats.rays_held_wrong.fetch_add(1, std::memory_order_relaxed);
+			LOGF("RayTracing: pair %u taken %d over records %u + %u, now %u + %u; held 0x%08x 0x%08x, "
+			     "read back 0x%08x 0x%08x\n",
+			     check.pair, taken ? 1 : 0, check.first, check.count, blas.begin,
+			     blas.end - blas.begin, held[0], held[1], check.topology, check.geometry);
+		}
+	}
 	// Hashes cover a BLAS once every record of it was hashed.
 	const auto complete = [&](uint32_t index) {
 		return states[index].fail == 0 &&
@@ -362,6 +407,7 @@ void RayTracing::Apply(Area& area) {
 		blas.topology = state.topology;
 		blas.geometry = state.geometry;
 		blas.known    = true;
+		blas.seen     = std::min(blas.seen + 1, SettleReadbacks);
 	}
 	// Links that changed under the same records need a new walk.
 	for (const auto index: area.verified) {
@@ -379,6 +425,12 @@ void RayTracing::Apply(Area& area) {
 		}
 	}
 	for (auto& pair: m_pairs) {
+		// Built before all of the BLAS was there: an update cannot repair that, and the next build
+		// of a new one waits for its hashes.
+		if (m_early != 0 && pair.build_serial == area.serial && !complete(pair.blas)) [[unlikely]] {
+			pair.built                 = false;
+			m_blases[pair.blas].listed = false;
+		}
 		if (pair.update_serial == area.serial) {
 			pair.geometry       = states[pair.blas].geometry;
 			pair.geometry_known = complete(pair.blas);
@@ -463,6 +515,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	// they changed. Other pairs without a walk under the BLAS topology last seen get one. Walked
 	// ranges get a mirror, updated every call once the BLAS geometry changed, and their visited
 	// boxes hashed again.
+	// The listing of a new BLAS brings its records along, so a pair at its root is built at once.
+	// The hashes of what a mirror was built from stay on the GPU, so that later calls use it before
+	// the readback of that build arrives.
 	// Builds take scratch offsets relative to the scratch buffer until it is sized.
 	std::vector<vk::AccelerationStructureGeometryKHR>              geometries;
 	std::vector<vk::AccelerationStructureBuildGeometryInfoKHR>     builds;
@@ -473,19 +528,32 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	uint64_t                             scratch_size = 0;
 	std::vector<GpuPair>                 pairs(m_pairs.size());
 	std::vector<std::array<uint32_t, 2>> box_chunks;
+	std::vector<vk::BufferCopy>          held;
+	if (m_early != 0 && (!m_held || m_held->Size() < HeldSize * m_pairs.size())) {
+		Reserve(m_held,
+		        vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc,
+		        HeldSize * std::max<size_t>(m_pairs.size(), 4096));
+		std::ranges::for_each(m_pairs, [&](Pair& pair) { ForgetHeld(pair); });
+	}
+	area.checks.clear();
 	area.walks.clear();
 	area.verified.clear();
 	for (uint32_t index = 0; index < m_pairs.size(); ++index) {
 		auto&       pair  = m_pairs[index];
 		const auto& blas  = m_blases[pair.blas];
 		const bool  whole = (pair.root & ~1u) == RootLink;
-		if (whole && blas.known) {
+		const bool  early = whole && m_early != 0;
+		// A build before the hashes are known needs its own readback to confirm it.
+		const bool  sized = whole && (blas.known || (blas.listed && blas.end > blas.begin &&
+		                                             (readback || pair.built)));
+		if (sized) {
 			if (pair.count != blas.end - blas.begin || pair.first != blas.begin) pair.built = false;
 			pair.count    = blas.end - blas.begin;
 			pair.first    = blas.begin;
 			pair.topology = blas.topology;
 		}
-		const bool current = (whole || pair.walked) && blas.known && pair.topology == blas.topology;
+		const bool current =
+		    sized || (pair.walked && blas.known && pair.topology == blas.topology);
 		if (!whole && !current && !pair.walking && blas.end > blas.begin) {
 			Reserve(pair.boxes, {}, 4ull * std::max(blas.nodes, 1u));
 			pair.box_capacity = static_cast<uint32_t>(pair.boxes->Size() / 4);
@@ -498,7 +566,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		const bool rebuild = ready && (!pair.built || (whole && blas.reshaped));
 		const bool update =
 		    ready && !rebuild &&
-		    (blas.dynamic || (!pair.geometry_known && m_applied >= pair.update_serial));
+		    (blas.dynamic || (early && blas.seen < SettleReadbacks) ||
+		     (!pair.geometry_known && m_applied >= pair.update_serial));
+		const bool was_held = pair.held;
 		if (rebuild && pair.structure.capacity < pair.count) {
 			Create(pair.structure, TriangleGeometry(0, pair.count),
 			       vk::AccelerationStructureTypeKHR::eBottomLevel, BlasFlags, pair.count);
@@ -506,7 +576,16 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		if (rebuild || update) {
 			pair.built                  = true;
 			pair.update_serial          = serial;
+			pair.build_serial           = rebuild ? serial : pair.build_serial;
 			pair.geometry_known         = false;
+			// An animated one is updated every call and needs no hash. An update keeps the topology
+			// of the build, whose triangles decide which ones it can move.
+			pair.held = early && !blas.dynamic && (rebuild || was_held);
+			if (pair.held) {
+				const uint32_t skipped = rebuild ? 0 : 4;
+				held.push_back({sizeof(Context) + sizeof(BlasState) * pair.blas + skipped,
+				                HeldSize * uint64_t {index} + skipped, HeldSize - skipped});
+			}
 			blases[pair.blas].triangles = blas.triangles->BufferDeviceAddress();
 			geometries.push_back(TriangleGeometry(blases[pair.blas].triangles +
 			                                          TriangleSize * (pair.first - blas.begin),
@@ -528,6 +607,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			ranges.push_back({pair.count, 0, 0, 0});
 			range_pointers.push_back(&ranges.back());
 		}
+		if (m_early == 2 && whole && ready && readback) [[unlikely]] {
+			area.checks.push_back({index, pair.first, pair.count, pair.topology, pair.geometry,
+			                       pair.held && pair.geometry_known});
+		}
 		if (ready) {
 			area.verified.push_back(index);
 		}
@@ -548,7 +631,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		    .geometry     = pair.geometry,
 		    .flags        = (pair.geometry_known ? PairGeometry : 0) |
 			                ((rebuild || update) ? PairUpdated : 0) |
-			                ((whole && rebuild) ? PairRebuilt : 0),
+			                ((whole && rebuild) ? PairRebuilt : 0) |
+			                (was_held ? PairHeld : 0),
 		};
 	}
 
@@ -602,6 +686,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	    .pair_states     = state + layout.pair_states,
 	    .walk_results    = state + layout.walk_results,
 	    .missing         = state + layout.missing,
+	    .held            = m_held ? m_held->BufferDeviceAddress() : 0,
 	    .instance_slots  = top.instance_slots,
 	    .key_count       = static_cast<uint32_t>(m_keys.size()),
 	    .page_bits       = BufferCache::CACHING_PAGEBITS,
@@ -666,6 +751,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		                                       range_pointers.data());
 	}
 	Barrier(command);
+	if (!held.empty()) {
+		command.copyBuffer(m_state->Handle(), m_held->Handle(), static_cast<uint32_t>(held.size()),
+		                   held.data());
+	}
 
 	const auto instances = InstanceGeometry(parameters.instances);
 	vk::AccelerationStructureBuildGeometryInfoKHR info {};
@@ -682,8 +771,13 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	Barrier(command);
 
 	if (readback) {
-		Reserve(area.buffer, vk::BufferUsageFlagBits::eTransferDst, layout.size,
+		const auto held_size = area.checks.empty() ? 0 : HeldSize * m_pairs.size();
+		Reserve(area.buffer, vk::BufferUsageFlagBits::eTransferDst, layout.size + held_size,
 		        MemoryUsage::Download);
+		if (held_size != 0) [[unlikely]] {
+			const vk::BufferCopy hashes {0, layout.size, held_size};
+			command.copyBuffer(m_held->Handle(), area.buffer->Handle(), 1, &hashes);
+		}
 		const vk::BufferCopy copy {0, 0, layout.size};
 		command.copyBuffer(m_state->Handle(), area.buffer->Handle(), 1, &copy);
 		Barrier(command);
@@ -750,6 +844,7 @@ void RayTracing::RunGarbageCollector() {
 		auto& pair   = m_pairs[index];
 		pair.blas    = remap[pair.blas];
 		pair.walking = false;
+		ForgetHeld(pair); // Its place in m_held changed.
 		m_pair_index.emplace(std::pair {m_blases[pair.blas].address, pair.root}, index);
 	}
 	m_keys.clear();

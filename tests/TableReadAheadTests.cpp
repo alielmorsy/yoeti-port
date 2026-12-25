@@ -944,6 +944,69 @@ void TestTakenWithoutStamp() {
 	}
 }
 
+// A thread reads a stage itself that the helper has no result for, and notices what changes later.
+void TestReadHere() {
+	constexpr uint64_t stamped = OtherAt + 0x100u, plain = OtherAt + 0x1100u;
+	Guest::Reset();
+	Guest::StampOf(stamped) = 1u;
+	const std::array descriptor {0x1000u, 0u, 16u, 0u};
+	Guest::Write(stamped, descriptor);
+	Guest::Write(plain, descriptor);
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(StampedMemory, false), checked(StampedMemory, true);
+	constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+	TableReadAhead::Taker             taker;
+	TableReadAhead::Origin            read;
+	Taken                             taken, own;
+	const auto here = [&](TableReadAhead& from, uint64_t table, uint64_t* hash) {
+		const std::array user_data {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u)};
+		auto             runtime = DirectRuntime(user_data, ShaderA);
+		runtime.workgroup_counts = groups;
+		return from.ReadHere(taker, plan, runtime, taken.resources, taken.specialization, read, hash) &&
+		       IR::MaterializeResources(plan, runtime, own.resources, own.specialization);
+	};
+	uint64_t hash = 0;
+	Check(!here(ahead, stamped, &hash), "a shader the helper does not know was not left to the GPU thread");
+	Learn(ahead, plan, ShaderA);
+	Learn(checked, plan, ShaderA);
+	Check(!here(checked, stamped, &hash), "a stage was read unchecked in check mode");
+	for (const uint64_t table: {stamped, plain, stamped}) {
+		Check(here(ahead, table, &hash) && taken.resources.buffers == own.resources.buffers &&
+		          taken.resources.user_data == own.resources.user_data &&
+		          taken.specialization == own.specialization &&
+		          hash == IR::HashSpecialization(own.specialization),
+		      "a thread read something else than the GPU thread");
+		Check(read.held.empty() == (table == plain) && read.open.empty() == (table == stamped),
+		      "what tells of a change is wrong");
+		Check(ahead.Holds(read), "an unchanged table did not hold");
+	}
+	Guest::StampOf(stamped) += 2u;
+	Check(!ahead.Holds(read), "a change on a page with a stamp was not noticed");
+	Check(here(ahead, plain, &hash), "the table was not read again");
+	Guest::gpu_written = plain + 4u;
+	Check(!ahead.Holds(read), "words the GPU wrote were used");
+	Guest::gpu_written = 0;
+	Guest::Write(plain + 8u, std::array {17u});
+	Check(!ahead.Holds(read), "a change on a page without a stamp was not noticed");
+	Check(!here(ahead, GuestBase + GuestSize, &hash), "a table outside the memory was read");
+	Check(taker.counts.read_here == 4u, "the stages read were not counted");
+
+	// A shader whose results are never used is only tried now and then, until one is used.
+	Guest::Write(plain + 8u, std::array {16u});
+	const auto tries = [&](bool used) {
+		uint32_t reads = 0;
+		for (uint32_t i = 0; i < 64u; ++i) {
+			if (here(ahead, plain, &hash)) {
+				reads++;
+				ahead.NoteUse(read, used);
+			}
+		}
+		return reads;
+	};
+	Check(tries(false) < 64u && tries(false) == 4u, "a shader whose results are useless was read every time");
+	Check(tries(true) > 40u && tries(true) == 64u, "a shader whose results are used again was not read");
+}
+
 // In a list the GPU thread is already working on, the next few dispatches are left to it.
 void TestLead() {
 	Guest::Reset();
@@ -1227,6 +1290,7 @@ int main() {
 	TestLead();
 	TestTakenAhead();
 	TestTakenWithoutStamp();
+	TestReadHere();
 	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestRoom();

@@ -1498,6 +1498,33 @@ void PipelineCache::AddCounts(Finder& finder) {
 	}
 }
 
+// For the check modes: whether the GPU thread found the same for a stage.
+static bool SameStage(const ShaderModule* module, const ShaderRecompiler::IR::ResourceSnapshot& a,
+                      const ShaderStageRuntime& again) {
+	if (module != again.module) return false;
+	const auto& b = *again.resources;
+	return a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
+	       a.flattened_srt == b.flattened_srt && a.gpu_srt_words == b.gpu_srt_words &&
+	       a.user_data == b.user_data && a.specialization_reads == b.specialization_reads &&
+	       a.uniform_fill == b.uniform_fill;
+}
+
+// The same for all that the registers and the attribute tables gave.
+template <typename InputInfo>
+static bool SameInputs(InputInfo a, const InputInfo& b) {
+	a.stage = b.stage;
+	return a == b;
+}
+
+void PipelineCache::CheckDraw(bool same, const DrawTables::Stage* vertex, const DrawTables::Stage* pixel) const {
+	const auto holds = [&](const auto* stage) { return stage == nullptr || m_read_ahead->Holds(stage->read); };
+	const auto hash  = [](const auto* stage) { return stage != nullptr ? stage->module->info.shader_hash : 0u; };
+	if (!same && holds(vertex) && holds(pixel) &&
+	    PerfDiag::GetStats().draws_wrong.fetch_add(1, std::memory_order_relaxed) < 16) {
+		PipelineCacheLog("KYTY_WORKER_READS: wrong result, shaders 0x{:016x} 0x{:016x}", hash(vertex), hash(pixel));
+	}
+}
+
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
                                         DrawTables* tables) {
 	const DrawRegisters registers {command.GetRegisters(), command.GetUserConfig(),
@@ -1509,6 +1536,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			    if (tables != nullptr && tables->pixel.module != nullptr &&
 			        FinishStage(*tables, tables->pixel)) {
 				    const auto* module = tables->pixel.module;
+				    if (g_worker_reads == 2) [[unlikely]] {
+					    auto again      = input_info;
+					    auto again_data = push_data;
+					    (void)GetProgram(params, again, again_data, nullptr, known);
+					    CheckDraw(SameStage(module, tables->pixel.resources, again.stage), nullptr,
+					              &tables->pixel);
+				    }
 				    input_info.stage   = {.module = module, .resources = &tables->pixel.resources};
 				    module->info.bindings.AdvancePushData(push_data, module->info.stage);
 				    return module;
@@ -1541,16 +1575,38 @@ bool PipelineCache::FindGraphicsPrograms(const DrawRegisters&         registers,
 }
 
 bool PipelineCache::FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const {
-	if (tables.shader_map != ShaderMapVersion() || !m_read_ahead->Holds(stage.read)) [[unlikely]] {
+	if (tables.shader_map != ShaderMapVersion()) [[unlikely]] {
+		return false;
+	}
+	const bool holds = m_read_ahead->Holds(stage.read);
+	m_read_ahead->NoteUse(stage.read, holds);
+	if (!holds) [[unlikely]] {
 		return false;
 	}
 	ReadHostSrtWords(stage.module->info, stage.resources);
 	return true;
 }
 
-bool PipelineCache::FinishGraphicsPrograms(DrawTables& tables, const DrawRenderState& state) const {
-	return (!state.ps_active || FinishStage(tables, tables.pixel)) &&
-	       FinishStage(tables, tables.vertex);
+bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
+                                           const DrawRenderState& state) {
+	if ((state.ps_active && !FinishStage(tables, tables.pixel)) || !FinishStage(tables, tables.vertex))
+	    [[unlikely]] {
+		return false;
+	}
+	if (g_worker_reads == 2) [[unlikely]] {
+		DrawRenderState again {.topology                 = state.topology,
+		                       .primitive_restart_enable = state.primitive_restart_enable};
+		GetGraphicsPrograms(command, again);
+		const bool same =
+		    again.ps_active == state.ps_active && again.mrt_mask == state.mrt_mask &&
+		    SameInputs(state.vertex_info[0], again.vertex_info[0]) &&
+		    SameInputs(state.ps_input_info, again.ps_input_info) &&
+		    SameStage(tables.vertex.module, tables.vertex.resources, again.vertex_info[0].stage) &&
+		    (!state.ps_active ||
+		     SameStage(tables.pixel.module, tables.pixel.resources, again.ps_input_info.stage));
+		CheckDraw(same, &tables.vertex, state.ps_active ? &tables.pixel : nullptr);
+	}
+	return true;
 }
 
 template <typename InputInfo>
@@ -1584,7 +1640,10 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	}
 	uint64_t hash = 0;
 	if (!m_read_ahead->TakeAhead(place, finder.taker, program.resource_plan, runtime,
-	                             tables.resources, tables.specialization, tables.read, &hash)) {
+	                             tables.resources, tables.specialization, tables.read, &hash) &&
+	    (g_worker_reads == 0 ||
+	     !m_read_ahead->ReadHere(finder.taker, program.resource_plan, runtime, tables.resources,
+	                             tables.specialization, tables.read, &hash))) {
 		return nullptr;
 	}
 	auto& last = finder.last[(reinterpret_cast<uintptr_t>(&program) >> 6u) % finder.last.size()];
@@ -1623,14 +1682,9 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 		return false;
 	}
 	if (g_dispatch_runs == 2) [[unlikely]] {
-		auto        again  = input_info;
-		const auto* module = GetComputeProgram(regs, again);
-		const auto& a      = stage.resources;
-		const auto* b      = module != nullptr ? again.stage.resources : nullptr;
-		if ((module != stage.module || a.buffers != b->buffers || a.images != b->images ||
-		     a.samplers != b->samplers || a.flattened_srt != b->flattened_srt ||
-		     a.gpu_srt_words != b->gpu_srt_words || a.user_data != b->user_data ||
-		     a.specialization_reads != b->specialization_reads || a.uniform_fill != b->uniform_fill) &&
+		auto again = input_info;
+		if ((GetComputeProgram(regs, again) == nullptr ||
+		     !SameStage(stage.module, stage.resources, again.stage)) &&
 		    m_read_ahead->Holds(stage.read)) {
 			if (PerfDiag::GetStats().dispatches_wrong.fetch_add(1, std::memory_order_relaxed) < 16) {
 				PipelineCacheLog("KYTY_DISPATCH_RUNS: wrong result, shader 0x{:016x}",
@@ -1644,7 +1698,7 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 }
 
 bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const {
-	const auto& recent = m_recent_programs[(regs.cs_regs.data_addr >> 8u) % m_recent_programs.size()];
+	const auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
 	return recent.program != nullptr && recent.shader_map == ShaderMapVersion() &&
 	       recent.thread_dimensions == uint8_t {thread_dimensions} &&
 	       SameBytes(recent.registers, regs.cs_regs) && !recent.program->second.needs_readbacks &&
@@ -1830,7 +1884,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	ProgramEntry**                         known = nullptr;
 	if (g_dispatch_fast) [[likely]] {
 		// The program follows from these and the mapped shaders alone.
-		auto& recent = m_recent_programs[(regs.cs_regs.data_addr >> 8u) % m_recent_programs.size()];
+		auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
 		if (recent.shader_map != shader_map ||
 		    recent.thread_dimensions != input_info.dispatch_thread_dimensions ||
 		    !SameBytes(recent.registers, regs.cs_regs)) {
@@ -2144,7 +2198,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
 		StoreBuilt();
 	}
-	auto*& recent = m_recent_compute[module.id % m_recent_compute.size()];
+	auto*& recent = m_recent_compute[module.id % (g_lookup_tables ? m_recent_compute.size() : 64u)];
 	if (recent != nullptr && recent->first == module.id && module.module == nullptr &&
 	    g_dispatch_fast) [[likely]] {
 		return recent->second;

@@ -1842,6 +1842,10 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			    "Guest instruction patches: {} not applied (function boundaries unavailable)\n",
 			    module_name));
 		}
+		if (tsc_multiplier != 0 || tsc_clock != nullptr) {
+			X64InstructionEmulator::SetCounterReader(
+			    [] { return Libs::LibKernel::KernelReadTsc(); });
+		}
 		GuestInstructionPatchResult totals {};
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
 			const auto result = PatchGuestInstructions(
@@ -1870,8 +1874,9 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		}
 		if (totals.rdtsc.found != 0) {
 			Log::WriteToConsoleAndLog(
-			    fmt::format("Guest TSC: {} (RDTSC/RDTSCP: native={}, skipped={})\n", module_name,
-			                totals.rdtsc.native, totals.rdtsc.Skipped()));
+			    fmt::format("Guest TSC: {} (RDTSC/RDTSCP: native={}, trapped={}, skipped={})\n",
+			                module_name, totals.rdtsc.native, totals.rdtsc.trapped,
+			                totals.rdtsc.Skipped()));
 		}
 		if (emulate_amd && have_function_starts) {
 			InstructionPatchCounts combined {};

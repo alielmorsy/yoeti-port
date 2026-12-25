@@ -76,6 +76,7 @@
 #include "libs/network.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
+#include "loader/systemContent.h"
 #include "spirv-tools/libspirv.hpp"
 #include "SrtWalkerTestMemory.h"
 
@@ -370,13 +371,16 @@ struct RayTracingTestAccess {
     return {mirror.m_tlases.size(), mirror.m_pairs.size(),
             mirror.m_blases.size(), static_cast<size_t>(busy)};
   }
+  static uint32_t Early(const RayTracing &mirror) { return mirror.m_early; }
   // The first `pairs` are left to the walks, as if they had no structure yet.
   static void HoldBack(RayTracing &mirror, size_t pairs) { mirror.m_held_back = pairs; }
-  // Dispatches traced, partly traced and walked since the last call, and the instances left.
-  static std::array<uint64_t, 4> Left(const RayTracing &) {
+  // Dispatches traced, partly traced and walked since the last call, the instances left to partly
+  // traced ones, and all instances new and changed.
+  static std::array<uint64_t, 6> Left(const RayTracing &) {
     auto &stats = PerfDiag::GetStats();
     return {stats.rays_traced.exchange(0), stats.rays_partly.exchange(0),
-            stats.rays_walked.exchange(0), stats.rays_left.exchange(0)};
+            stats.rays_walked.exchange(0), stats.rays_left.exchange(0),
+            stats.rays_new.exchange(0), stats.rays_changed.exchange(0)};
   }
   // Bytes of the triangles, BLASes, TLASes, instances and scratch.
   static std::array<uint64_t, 5> Bytes(const RayTracing &mirror) {
@@ -2901,6 +2905,24 @@ public:
       for (uint32_t i = 0; i < 21; i++) {
         commit();
       }
+      // No set comes back before the GPU is done with it, and then those already there do.
+      scheduler.Finish();
+      const char *setting = std::getenv("KYTY_REUSE_SETS");
+      const bool reuses = setting == nullptr || setting[0] != '0';
+      std::set<VkDescriptorSet> all;
+      for (uint32_t round = 0; round < 4; round++) {
+        std::set<VkDescriptorSet> sets;
+        for (uint32_t i = 0; i < 40; i++) {
+          sets.insert(static_cast<VkDescriptorSet>(context.GetDescriptorHeap().Commit(layout)));
+        }
+        Require("DescriptorHeapLargeSet", "own sets", sets.size() == 40,
+                "a set was given out twice before the GPU was done with it");
+        all.insert(sets.begin(), sets.end());
+        commit(); // Finish waits only for recorded work.
+        scheduler.Finish();
+      }
+      Require("DescriptorHeapLargeSet", "reuse", !reuses || all.size() <= 100,
+              "sets the GPU was done with were not used again");
     }
 
     m_device.destroyPipelineLayout(pipeline_layout, nullptr);
@@ -28823,6 +28845,7 @@ private:
     device_features13.pNext = &barycentric;
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
+    device_features13.subgroupSizeControl = s_replay && available_features13.subgroupSizeControl;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = true;
@@ -56868,6 +56891,35 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// A start of the emulator in the current folder, a copy of a game's with _PipelineCache/<title>.bin and
+// .shaders: builds the pipelines of the store. The line "Shader cache: loaded" has the time, which a
+// second start has to cut to seconds.
+void WarmStart(const char *title) {
+  const auto param = std::filesystem::temp_directory_path() / "kyty_warm_start.json";
+  std::ofstream(param) << fmt::format(R"({{"titleId":"{}"}})", title);
+  Loader::SystemContentLoadParamSfo(param);
+  std::filesystem::remove(param);
+  WindowContext::KeepDriverDiskCache();
+  VulkanHarness::s_replay = true; // Before the device is made.
+  VulkanHarness vulkan;
+  auto &graphics = vulkan.RuntimeContext();
+  // What the emulator finds on the device, for the same SPIR-V and pipelines.
+  vk::PhysicalDevicePushDescriptorProperties push_descriptors{};
+  vk::PhysicalDeviceSubgroupSizeControlProperties subgroups{.pNext = &push_descriptors};
+  vk::PhysicalDeviceProperties2 properties{.pNext = &subgroups};
+  graphics.physical_device.getProperties2(&properties);
+  graphics.max_push_descriptors = push_descriptors.maxPushDescriptors;
+  graphics.robust_buffer_access_enabled = true;
+  graphics.device_clock_period_ps =
+      static_cast<uint32_t>(properties.properties.limits.timestampPeriod * 1000.0f + 0.5f);
+  graphics.min_subgroup_size = subgroups.minSubgroupSize;
+  graphics.max_subgroup_size = subgroups.maxSubgroupSize;
+  graphics.compute_subgroup_size_control_enabled =
+      subgroups.minSubgroupSize <= 64 && subgroups.maxSubgroupSize >= 64;
+  RenderContext context(graphics, fmt::format("_PipelineCache/{}.shaders", title));
+  context.GetPipelineCache().Save();
+}
+
 void CheckPs5GameExampleImageClearRuntimeShape() {
   const auto MakeCode = [] {
     std::vector<u32> code;
@@ -63692,8 +63744,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;
-    CheckDrawRuns(vulkan);
-    CheckDispatchRuns(vulkan);
+    CheckRuns(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
@@ -64691,6 +64742,10 @@ int main(int argc, char **argv) {
     vulkan.ReplayDispatches(argv[2]);
     return 0;
   }
+  if (argc == 3 && std::strcmp(argv[1], "--warm-start") == 0) {
+    WarmStart(argv[2]);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bvh-mirror-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBvhMirror();
@@ -65156,8 +65211,7 @@ int main(int argc, char **argv) {
   CheckGraphicsPushDataModules(vulkan);
   CheckSharedGraphicsModules(vulkan);
   CheckDrawState(vulkan);
-  CheckDrawRuns(vulkan);
-  CheckDispatchRuns(vulkan);
+  CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   vulkan.CheckOrderedDispatch();

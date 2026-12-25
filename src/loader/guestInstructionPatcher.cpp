@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/virtualMemory.h"
+#include "loader/x64InstructionEmulator.h"
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
@@ -508,15 +509,16 @@ ResolveBoundedJumpTable(const DecodedFunction& function, uintptr_t branch_addres
 	return resolved_targets;
 }
 
+// sweep_gaps also decodes code that only an unresolved indirect branch reaches.
 DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
-                               uintptr_t segment_start, uintptr_t segment_end) {
+                               uintptr_t segment_start, uintptr_t segment_end, bool sweep_gaps) {
 	DecodedFunction               function;
 	std::vector<uintptr_t>        blocks {function_start};
 	std::unordered_set<uintptr_t> visited;
 	std::set<uintptr_t>           indirect_branches;
 	std::set<uintptr_t>           resolved_indirect_branches;
 
-	while (true) {
+	const auto decode_blocks = [&] {
 		while (!blocks.empty()) {
 			uintptr_t address = blocks.back();
 			blocks.pop_back();
@@ -558,6 +560,10 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 				address = next_address;
 			}
 		}
+	};
+
+	while (true) {
+		decode_blocks();
 
 		bool discovered_block = false;
 		for (const uintptr_t branch_address: indirect_branches) {
@@ -583,6 +589,17 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 		}
 	}
 	function.has_indirect_branch = indirect_branches.size() != resolved_indirect_branches.size();
+	if (sweep_gaps && function.has_indirect_branch) {
+		for (uintptr_t address = function_start; address < function_end;) {
+			blocks.push_back(address);
+			decode_blocks();
+			const auto decoded = function.instructions.find(address);
+			if (decoded == function.instructions.end()) {
+				break; // Not code.
+			}
+			address += decoded->second.instruction.length;
+		}
+	}
 	return function;
 }
 
@@ -1064,6 +1081,14 @@ bool MayReadTimeStampCounter(uintptr_t start, uintptr_t end) {
 	return !std::ranges::search(code, Rdtsc).empty() || !std::ranges::search(code, Rdtscp).empty();
 }
 
+// Whether the code is RDTSC; MOV EAX, EAX; SHL RDX, 32. A jump into it would lose the counter, so
+// only its first instruction can be the target of an unresolved indirect branch.
+bool IsJoinedCounterRead(uintptr_t address, size_t size) {
+	constexpr std::array<u8, 8> Code {0x0f, 0x31, 0x89, 0xc0, 0x48, 0xc1, 0xe2, 0x20};
+	return size == Code.size() &&
+	       std::memcmp(reinterpret_cast<const void*>(address), Code.data(), Code.size()) == 0;
+}
+
 void MarkInstructionTrap(u8* code, const ZydisDecodedInstruction& instruction,
                          InstructionReplacement replacement) {
 	if (replacement == InstructionReplacement::ReciprocalSquareRoot) {
@@ -1108,11 +1133,22 @@ void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunctio
                                  GuestInstructionPatchResult&                   result) {
 	for (const auto& [address, rewrite]: rewrite_sites) {
 		if (rewrite.replacement == InstructionReplacement::None ||
-		    rewrite.replacement == InstructionReplacement::ReadTimeStampCounter ||
 		    module.patched.contains(reinterpret_cast<u8*>(address))) {
 			continue;
 		}
 		const auto& decoded = function.instructions.at(address);
+		if (rewrite.replacement == InstructionReplacement::ReadTimeStampCounter) {
+			// A counter read left alone runs ahead of the patched ones by all paused time.
+			// shortcut: RDTSCP stays unpatched here, trap it once a game has one behind a jump table.
+			if (function.has_indirect_branch && !function.uses_red_zone &&
+			    decoded.instruction.mnemonic == ZYDIS_MNEMONIC_RDTSC) {
+				std::memcpy(reinterpret_cast<void*>(address),
+				            X64InstructionEmulator::CounterTrap.data(),
+				            X64InstructionEmulator::CounterTrap.size());
+				++result.rdtsc.trapped;
+			}
+			continue;
+		}
 		if (rewrite.replacement == InstructionReplacement::MonitorWait) {
 			RewriteMonitorWait(reinterpret_cast<u8*>(address), decoded.instruction.mnemonic);
 			++result.monitor_wait.native;
@@ -1324,9 +1360,13 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 		std::optional<size_t>         trampoline_offset;
 		const auto&                   site_instruction       = function.instructions.at(site);
 		const bool                    can_relocate_neighbors = !function.has_indirect_branch;
-		if (can_relocate_neighbors || site_instruction.instruction.length >= NearJumpSize) {
+		const bool is_counter =
+		    site_it->second.replacement == InstructionReplacement::ReadTimeStampCounter;
+		if (can_relocate_neighbors || is_counter ||
+		    site_instruction.instruction.length >= NearJumpSize) {
 			auto forward_span = collect_forward_span();
-			if (forward_span) {
+			if (forward_span && (can_relocate_neighbors || !is_counter ||
+			                     IsJoinedCounterRead(site, forward_span->patch_size))) {
 				trampoline_offset = emit_span(*forward_span);
 				if (trampoline_offset) {
 					selected_span = std::move(forward_span);
@@ -1674,13 +1714,17 @@ GuestInstructionPatchResult PatchGuestInstructions(
 		const uintptr_t function_start = starts[function_index];
 		const uintptr_t function_end =
 		    function_index + 1 < starts.size() ? starts[function_index + 1] : segment_end;
-		if (function_end <= function_start ||
-		    (tsc_only && !MayReadTimeStampCounter(function_start, function_end))) {
+		if (function_end <= function_start) {
+			continue;
+		}
+		const bool may_read_tsc = patch_tsc && MayReadTimeStampCounter(function_start, function_end);
+		if (tsc_only && !may_read_tsc) {
 			continue;
 		}
 
 		++result.function_count;
-		auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+		auto function =
+		    DecodeFunction(function_start, function_end, segment_addr, segment_end, may_read_tsc);
 		if (analyze_red_zone) {
 			AnalyzeRedZoneLiveness(function);
 		}

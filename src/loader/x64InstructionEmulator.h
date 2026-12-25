@@ -1,12 +1,19 @@
 #ifndef KYTY_LOADER_X64_INSTRUCTION_EMULATOR_H_
 #define KYTY_LOADER_X64_INSTRUCTION_EMULATOR_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace Loader::X64InstructionEmulator {
 
 [[nodiscard]] bool TryEmulate(void* native_context);
+
+// UD1: takes the place of an RDTSC the loader cannot relocate. TryEmulate() then returns what the
+// reader does.
+inline constexpr std::array<uint8_t, 2> CounterTrap {0x0f, 0xb9};
+using CounterReader = uint64_t (*)();
+void SetCounterReader(CounterReader reader);
 // Completes a faulting load into EAX, or the 32-bit register with that number, with `value` and
 // resumes after it.
 void CompleteLoad(void* native_context, size_t length, uint32_t value, uint8_t gpr = 0);

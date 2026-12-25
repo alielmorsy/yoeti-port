@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLVECACHE_H_
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -49,6 +50,9 @@ public:
 	                                                const ShaderRecompiler::IR::DescriptorValue& value);
 	void SetTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                const ShaderRecompiler::IR::DescriptorValue& value, const TextureBinding& binding);
+	// Fetches what FindTexture will look at.
+	void PrefetchTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	                     const ShaderRecompiler::IR::DescriptorValue& value) const;
 	// Adds the view that FindTexture gave for a kept texture.
 	void SetTextureView(const ShaderRecompiler::IR::ImageResource&   resource,
 	                    const ShaderRecompiler::IR::DescriptorValue& value, ImageId id,
@@ -70,11 +74,17 @@ private:
 		ShaderRecompiler::IR::ImageResource   resource;
 		ShaderRecompiler::IR::DescriptorValue value;
 		TextureBinding                        binding;
+		uint64_t                              used = 0; // m_texture_uses at its last use.
 	};
-	static constexpr uint32_t TextureBits = 12;
+	// Each place holds TextureWays textures. A scene binds several thousand per frame.
+	static constexpr uint32_t TextureBits = 14;
+	static constexpr uint32_t TextureWays = 2;
 
-	[[nodiscard]] static size_t TextureSlot(const ShaderRecompiler::IR::ImageResource&   resource,
-	                                        const ShaderRecompiler::IR::DescriptorValue& value);
+	[[nodiscard]] size_t   TexturePlace(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                    const ShaderRecompiler::IR::DescriptorValue& value) const;
+	// The kept texture, whether it is still right or not, or null.
+	[[nodiscard]] Texture* KeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                   const ShaderRecompiler::IR::DescriptorValue& value);
 
 	RenderContext&                                  m_context;
 	uint64_t                                        m_epoch          = 1;
@@ -86,7 +96,10 @@ private:
 	std::vector<uint64_t>                           m_pages = std::vector<uint64_t>(PageSlots);
 	std::array<Color, RENDER_COLOR_ATTACHMENTS_MAX> m_colors;
 	Depth                                           m_depth;
-	std::vector<Texture>                            m_textures = std::vector<Texture>(size_t {1} << TextureBits);
+	const uint32_t       m_texture_bits = g_lookup_tables ? TextureBits : 12u;
+	const uint32_t       m_texture_ways = g_lookup_tables ? TextureWays : 1u;
+	uint64_t             m_texture_uses = 0;
+	std::vector<Texture> m_textures = std::vector<Texture>(m_texture_ways * (size_t {1} << m_texture_bits));
 };
 
 } // namespace Libs::Graphics
