@@ -73,12 +73,13 @@ inline const bool g_one_barrier = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
-// Dispatches that read by address look for uploads once per draw window, also if copies or draws come in
-// between, unless a buffer was made or freed since. KYTY_KEEP_BDA_WINDOW=0 looks again after every other
-// command, 2 does so too and counts how often pages waited that would have been left to the next window.
+// With KYTY_KEEP_BDA_WINDOW=1, dispatches that read by address look for uploads once per draw window, also if
+// copies or draws come in between, unless a buffer was made or freed since. Off by default, which looks again
+// after every other command: suspected of leaving old data in the picture. 2 looks again too and counts how
+// often pages waited that would have been left to the next window.
 inline const int g_keep_bda_window = [] {
 	const char* value = std::getenv("KYTY_KEEP_BDA_WINDOW");
-	return value == nullptr ? 1 : std::atoi(value);
+	return value == nullptr ? 0 : std::atoi(value);
 }();
 
 // The group counts made on the GPU of thread counts (above) go to two places in turn, so making them only

@@ -1448,8 +1448,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
 		uint8_t code = 0;
-		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
+		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) [[unlikely]] {
+			// A stale descriptor can name metadata the game has unmapped. It holds no clear then.
+			static std::atomic<uint32_t> reports {0};
+			if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "TextureCache: color metadata at 0x{:x} size 0x{:x} is not mapped, no clear\n",
+				    address, mip.size));
+			}
+			continue;
 		}
 		vk::ClearValue clear {};
 		if (!DecodeColorClear(desc, code, clear.color)) {
@@ -1461,10 +1468,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		bool uniform = true;
 		for (uint64_t offset = 0; uniform && offset < mip.size; offset += block.size()) {
 			const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
-			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
-				EXIT("TextureCache: failed to read color metadata slice\n");
-			}
-			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
+			uniform = LibKernel::Memory::TryReadBacking(address + offset, block.data(), size) &&
+			          std::memcmp(block.data(), codes.data(), size) == 0;
 		}
 		if (!uniform) {
 			continue;
