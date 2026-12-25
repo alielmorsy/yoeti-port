@@ -370,9 +370,12 @@ inline constexpr uint32_t FirstStorageImageBinding    = 29u;
 inline constexpr uint32_t ImageBindingCount           = 50u;
 // Resident image heaps share one sampled-image array at binding 0 of this set. A heap slot
 // word is kind << ImageHeapKindShift | element; element 0 is the null descriptor.
+// Ghost of Yotei's tables hold 40,000 images. Replaced ones keep their elements until the GPU is done
+// with them, so several sets have to fit. Modules contain the capacity.
 inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
+inline constexpr uint32_t ImageHeapCapacity           = 262144u;
 inline constexpr uint32_t ImageHeapKindShift          = 20u;
+static_assert(ImageHeapCapacity <= 1u << ImageHeapKindShift);
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

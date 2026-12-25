@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -196,9 +197,61 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// Ghost of Yotei builds trees on the GPU. Their shaders bind the whole header of a tree, one record of
+// this size, to store a few of its words at constant offsets. Noted as written, the pointers beside
+// them, which only the CPU writes, had the GPU thread wait for the card some 27 times per frame.
+// From the guest's code: every store of the shader through such a descriptor is listed here.
+// KYTY_WRITTEN_PARTS=0 at start notes the whole header again.
+static bool WrittenPartsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WRITTEN_PARTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+static std::span<const BufferCache::Part> WrittenParts(uint64_t shader, uint64_t size) {
+	using Part = BufferCache::Part;
+	static constexpr std::array bounds {Part {152, 24}};
+	static constexpr std::array counts {Part {16, 8}, Part {104, 4}, Part {120, 8}};
+	static constexpr std::array parent {Part {132, 4}, Part {192, 16}};
+	static constexpr std::array nodes {Part {124, 8}};
+	static constexpr std::array flags {Part {24, 8}};
+	if (size != 0x100u && size != 0x118u && size != 0xe0u) [[likely]] {
+		return {};
+	}
+	if (!WrittenPartsEnabled()) {
+		return {};
+	}
+	switch (shader) {
+		case 0xd8f318ab0fa4bb9full:
+		case 0xdbfe2d78e6143839ull:
+		case 0x980b280761ddee24ull: return size == 0x100u ? std::span<const Part> {bounds} : std::span<const Part> {};
+		case 0xb46a2e5cad0b6753ull:
+			return size == 0x100u   ? std::span<const Part> {counts}
+			       : size == 0x118u ? std::span<const Part> {parent}
+			                        : std::span<const Part> {};
+		case 0x3bd89d7409e3497bull: return size == 0xe0u ? std::span<const Part> {nodes} : std::span<const Part> {};
+		case 0xc5d1ad4c1b4f1362ull: return size == 0x100u ? std::span<const Part> {flags} : std::span<const Part> {};
+		default: return {};
+	}
+}
+
+// The same shader also binds the 64-byte nodes of a tree from the header's address on. The first four
+// records are the header, which no store of a node reaches: it would destroy the pointers.
+static bool IsTreeWithHeader(uint64_t shader, uint32_t stride, uint64_t address, uint64_t size) {
+	if (shader != 0xd8f318ab0fa4bb9full || stride != 0x40u || size <= 0x100u) [[likely]] {
+		return false;
+	}
+	constexpr std::array<uint32_t, 2> magic {0x5f525350u, 0x4c485642u}; // "PSR_BVHL"
+	std::array<uint32_t, 2>           words {};
+	return LibKernel::Memory::TryReadBacking(address, words.data(), sizeof(words)) && words == magic;
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
-                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
+                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
+                    std::span<const BufferCache::Part> written_parts) {
 	buffer_offset = 0;
 
 	const auto& [address, size, id] = source;
@@ -213,7 +266,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, written_parts);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -993,6 +1046,26 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
+// Shaders load whole descriptors, also those they do not use for this draw or dispatch, so a slot
+// the game never filled may hold anything.
+static void ReportBadBuffer(const ShaderStageRuntime& stage, uint32_t resource, uint64_t address,
+                            uint64_t size) {
+	static std::atomic<uint32_t> log_count {0};
+	if (log_count.fetch_add(1, std::memory_order_relaxed) >= 32) {
+		return;
+	}
+	const auto& program  = stage.module->info;
+	const auto& metadata = program.info.buffers[resource];
+	const auto& words    = stage.resources->buffers[resource].dwords;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "GPU: shader 0x{:016x} (stage {}) has a buffer outside guest memory, bound as null: buffer={} "
+	    "source={} address=0x{:012x} size=0x{:x} written={} descriptor={:08x},{:08x},{:08x},{:08x} "
+	    "user_data={:08x}\n",
+	    program.shader_hash, static_cast<uint32_t>(program.stage), resource, metadata.source, address,
+	    size, metadata.written, words[0], words[1], words[2], words[3],
+	    fmt::join(stage.resources->user_data, ",")));
+}
+
 void DescribeBuffers(const GraphicContext&                      graphics,
                      std::span<const ShaderStageRuntime* const> stages,
                      const ShaderStageRuntime& stage, std::vector<ShaderBufferRange>& ranges) {
@@ -1011,6 +1084,7 @@ void DescribeBuffers(const GraphicContext&                      graphics,
 		if (address == 0 || size == 0) {
 			continue;
 		}
+		const auto described_size = size;
 		if (descriptor.NumRecords() == UINT32_MAX) {
 			if (metadata.written) {
 				// Sentinel write ranges end before tables captured by any bound stage.
@@ -1036,6 +1110,10 @@ void DescribeBuffers(const GraphicContext&                      graphics,
 			// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
 			// in pieces, so they end at their last committed range.
 			size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+		}
+		if (!GuestRange {address, size}.Valid()) [[unlikely]] {
+			ReportBadBuffer(stage, resource, address, described_size);
+			continue;
 		}
 		ranges[metadata.descriptor_index] = {address, size};
 	}
@@ -1095,8 +1173,25 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			    DecodeNativeDescriptor<ShaderBufferResource>(descriptor).Stride();
 		}
 		uint32_t buffer_offset = 0;
+		std::span<const BufferCache::Part> written_parts;
+		BufferCache::Part                  nodes;
+		if (resource.written) {
+			// One record of the size the shader gives its header, not an array that happens to be as
+			// large.
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(
+			    snapshot.buffers[static_cast<size_t>(&resource - program.info.buffers.data())]);
+			if (descriptor.NumRecords() == 1u && descriptor.Stride() == prepared.buffer_sources[index].size) {
+				written_parts = WrittenParts(program.shader_hash, descriptor.Stride());
+			} else if (const auto& source = prepared.buffer_sources[index];
+			           WrittenPartsEnabled() &&
+			           IsTreeWithHeader(program.shader_hash, descriptor.Stride(), source.address, source.size))
+			    [[unlikely]] {
+				nodes         = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
+				written_parts = {&nodes, 1};
+			}
+		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
+		                                              resource, buffer_offset, written_parts);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =

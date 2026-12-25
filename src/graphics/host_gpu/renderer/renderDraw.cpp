@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -688,8 +689,13 @@ void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRan
 	}
 	for (auto& range: std::span(ranges).first(merged_count)) {
 		// PPSA20298
-		range.end = range.begin + Libs::LibKernel::Memory::ClampRangeSize(range.begin,
-		                                                                  range.end - range.begin);
+		const auto size =
+		    Libs::LibKernel::Memory::ClampRangeSize(range.begin, range.end - range.begin);
+		if (size == 0) {
+			EXIT("vertex buffer is not mapped: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+			     range.begin, range.end - range.begin);
+		}
+		range.end = range.begin + size;
 	}
 	vertices.count = merged_count;
 }
@@ -1211,6 +1217,149 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+static void RecordDrawStatsCold(const CommandBuffer& buffer, RenderContext& context,
+                                const DrawCallInfo& draw, const DrawRenderState& state,
+                                const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                                const PipelineCache::Pipeline&     pipeline,
+                                const RenderState&                 rendering,
+                                const DynamicState&                dynamic_state,
+                                std::span<PreparedBindings* const> stages,
+                                const PreparedVertexBuffers&       vertex_bindings,
+                                const PreparedIndexBuffer&         index_binding,
+                                vk::DeviceAddress mesh_indices, vk::DeviceAddress task_params,
+                                bool mesh_active, bool mesh_task,
+                                vk::PipelineStageFlags shader_write_stages,
+                                uint64_t pass_before_stats, bool ended_for_stats) {
+	using namespace DrawStats;
+	auto&      collector = DrawStats::Get();
+	const auto open_pass = buffer.OpenPass();
+	uint64_t   logical_pass = open_pass;
+	if (ended_for_stats && pass_before_stats != 0 && pass_before_stats == collector.last_open_pass) {
+		logical_pass = collector.last_logical_pass;
+	}
+	collector.last_open_pass    = open_pass;
+	collector.last_logical_pass = logical_pass;
+
+	DrawRecord rec {};
+	rec.pass_id       = logical_pass;
+	rec.pipeline_id   = reinterpret_cast<uintptr_t>(&pipeline);
+	rec.vs_hash       = state.vertex_info[0].stage.module->info.shader_hash;
+	rec.ps_hash       = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
+	rec.targets_hash  = HashRenderState(rendering);
+	rec.dynamic_hash  = HashDynamicState(dynamic_state);
+	rec.shader_writes = static_cast<bool>(shader_write_stages);
+
+	if (mesh_task) {
+		rec.kind = DrawKind::MeshTask;
+	} else if (mesh_active) {
+		rec.kind = DrawKind::MeshDirect;
+	} else if (emit.instance_count_address != 0) {
+		rec.kind = DrawKind::InstanceAddrIndirect;
+	} else if (emit.indirect.address != 0) {
+		rec.kind = emit.indirect.count_address != 0 ? DrawKind::IndirectCount : DrawKind::Indirect;
+	} else {
+		rec.kind = DrawKind::Direct;
+	}
+
+	uint64_t h_img = 0x5001ULL, h_smp = 0x5002ULL, h_buf = 0x5003ULL, h_srt = 0x5004ULL;
+	uint64_t h_push = 0x5005ULL;
+	for (const auto* stage: stages) {
+		HashCombine(h_img, stage->images.size());
+		for (const auto& tb: stage->images) {
+			HashCombine(h_img, reinterpret_cast<uintptr_t>(static_cast<VkImageView>(tb.image_view)));
+			HashCombine(h_img, static_cast<uint64_t>(tb.layout));
+		}
+		HashCombine(h_smp, stage->samplers.size());
+		for (const auto& s: stage->samplers) {
+			HashCombine(h_smp, reinterpret_cast<uintptr_t>(static_cast<VkSampler>(s)));
+		}
+		HashCombine(h_buf, stage->buffers.size());
+		for (const auto& b: stage->buffers) {
+			HashBufferInfo(h_buf, b);
+		}
+		HashBufferInfo(h_buf, stage->gds);
+		HashBufferInfo(h_buf, stage->shared_memory);
+		HashBufferInfo(h_srt, stage->flattened_srt);
+		HashBufferInfo(h_srt, stage->flattened_srt_uniform);
+		// User data / push data (kept separate from bindings so user-data changes don't double-count as B).
+		HashCombine(h_push, stage->shader_data.size());
+		for (uint32_t w: stage->shader_data) {
+			HashCombine(h_push, w);
+		}
+	}
+	rec.images_hash   = h_img;
+	rec.samplers_hash = h_smp;
+	rec.buffers_hash  = h_buf;
+	rec.srt_hash      = h_srt;
+	uint64_t h_bind   = 0x5006ULL;
+	HashCombine(h_bind, h_img);
+	HashCombine(h_bind, h_smp);
+	HashCombine(h_bind, h_buf);
+	HashCombine(h_bind, h_srt);
+	rec.bindings_hash = h_bind;
+
+	if (mesh_active) {
+		if (mesh_task) {
+			HashCombine(h_push, static_cast<uint64_t>(task_params));
+		} else {
+			HashCombine(h_push, draw.index_count);
+			HashCombine(h_push, static_cast<uint32_t>(emit.vertex_offset));
+			HashCombine(h_push, index_source.guest_element_size);
+			HashCombine(h_push, static_cast<uint64_t>(mesh_indices));
+		}
+	}
+	if (state.ps_input_info.object_primitive_id) {
+		HashCombine(h_push, buffer.GetUserConfig().GetObjectId());
+	}
+	const auto vertex_stages = state.VertexStages();
+	if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
+		const auto& clip = buffer.GetRegisters().GetUserClipPlanes();
+		const uint32_t words = std::bit_width(planes) * 4u;
+		for (uint32_t i = 0; i < words && i < clip.size(); ++i) {
+			HashCombine(h_push, clip[i]);
+		}
+	}
+	rec.push_hash = h_push;
+
+	uint64_t h_vb = 0x5007ULL;
+	HashCombine(h_vb, draw.indexed ? 1u : 0u);
+	HashCombine(h_vb, mesh_active ? 1u : 0u);
+	if (!mesh_active) {
+		HashCombine(h_vb, vertex_bindings.count);
+		for (uint32_t i = 0; i < vertex_bindings.count; ++i) {
+			HashCombine(h_vb, reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(vertex_bindings.buffers[i])));
+			HashCombine(h_vb, static_cast<uint64_t>(vertex_bindings.offsets[i]));
+			HashCombine(h_vb, static_cast<uint64_t>(vertex_bindings.sizes[i]));
+		}
+		HashCombine(h_vb, reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(index_binding.buffer)));
+		HashCombine(h_vb, static_cast<uint64_t>(index_binding.offset));
+		HashCombine(h_vb, static_cast<uint64_t>(index_binding.type));
+	} else if (draw.indexed) {
+		HashCombine(h_vb, static_cast<uint64_t>(mesh_indices));
+		HashCombine(h_vb, index_source.guest_element_size);
+	}
+	rec.vbib_hash = h_vb;
+
+	uint64_t h_dp = 0x5008ULL;
+	HashCombine(h_dp, static_cast<uint64_t>(rec.kind));
+	HashCombine(h_dp, draw.indexed ? 1u : 0u);
+	HashCombine(h_dp, draw.index_count);
+	HashCombine(h_dp, draw.instance_count);
+	HashCombine(h_dp, static_cast<uint32_t>(emit.vertex_offset));
+	HashCombine(h_dp, emit.first_instance);
+	HashCombine(h_dp, emit.indirect.count);
+	HashCombine(h_dp, emit.indirect.stride);
+	rec.draw_params_hash = h_dp;
+
+	collector.RecordDraw(rec);
+	if (emit.indirect.address != 0 || emit.instance_count_address != 0) {
+		collector.RecordIndirect(context.GetBufferCache(), emit.indirect.address,
+		                         emit.indirect.count, emit.indirect.stride,
+		                         emit.indirect.count_address, emit.instance_count_address,
+		                         draw.indexed);
+	}
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1405,7 +1554,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
+	uint64_t pass_before_stats = 0;
+	bool     ended_for_stats   = false;
+	if (DrawStats::Enabled()) [[unlikely]] {
+		pass_before_stats = buffer.OpenPass();
+		if (emit.indirect.address != 0 || emit.instance_count_address != 0) {
+			ended_for_stats = DrawStats::Get().QueueGpuIndirectCopy(
+			    buffer, m_context.GetBufferCache(), m_context.GetGraphics(),
+			    m_context.GetCommandScheduler(), emit.indirect.address, emit.indirect.count,
+			    emit.indirect.stride, emit.indirect.count_address, emit.instance_count_address,
+			    draw.indexed, args_buffer, count_buffer);
+		}
+	}
 	buffer.BeginRendering(rendering);
+	if (DrawStats::Enabled()) [[unlikely]] {
+		RecordDrawStatsCold(buffer, m_context, draw, state, emit, index_source, pipeline,
+		                    rendering, dynamic_state, stages, vertex_bindings, index_binding,
+		                    mesh_indices, task_params, mesh_active, mesh_task, shader_write_stages,
+		                    pass_before_stats, ended_for_stats);
+	}
 	m_pass.number = m_pass.plain ? buffer.OpenPass() : 0;
 	m_pass.epoch  = m_context.GetResolveCache().Epoch();
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eGraphics);
@@ -1534,6 +1701,91 @@ static DrawRenderState& DrawState(NotedDraw* noted, std::optional<DrawRenderStat
 	                                    .indirect_draw    = indirect.address != 0});
 }
 
+// Draws that run as host copies or clears, or as one host draw per quad, take their instance count
+// from the host: with zero instances they must do nothing.
+static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
+	const auto& hw       = buffer.GetRegisters();
+	const auto  mode     = hw.GetColorControl().mode;
+	const auto& override = hw.GetDepthRenderOverride();
+	return (mode != static_cast<uint8_t>(CbColorMode::Disable) &&
+	        mode != static_cast<uint8_t>(CbColorMode::Normal)) ||
+	       override.force_z_dirty || override.force_stencil_dirty ||
+	       hw.GetRenderControl().copy_depth_to_color ||
+	       buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy;
+}
+
+static bool HasOnlyEmptyRecords(BufferCache& cache, const DrawIndirectArgs& records, bool indexed) {
+	const auto size = uint64_t {records.count - 1u} * records.stride +
+	                  (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand));
+	if (records.count == 0 || cache.HasGpuDirtyBytes(records.address, size)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < records.count; i++) {
+		// Both kinds of records begin with the index or vertex count and the instance count.
+		std::array<uint32_t, 2> counts {};
+		if (!LibKernel::Memory::TryReadBacking(records.address + uint64_t {i} * records.stride,
+		                                       counts.data(), sizeof(counts)) ||
+		    (counts[0] != 0 && counts[1] != 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
+                                  bool indexed) {
+	// KYTY_SKIP_EMPTY_DRAWS=0 records these draws like all others.
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SKIP_EMPTY_DRAWS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled || records.count_address != 0 ||
+	    !HasOnlyEmptyRecords(m_context.GetBufferCache(), records, indexed)) {
+		return false;
+	}
+	const auto& hw      = buffer.GetRegisters();
+	const auto& shaders = buffer.GetShaders();
+	const auto& control = hw.GetRenderControl();
+	// The pass clears depth and stencil even if nothing is drawn. Tessellation and mesh draws can
+	// need the CPU, which then also patches the user SGPRs.
+	if (DrawNeedsHostInstanceCount(buffer) || control.depth_clear_enable ||
+	    control.stencil_clear_enable || hw.HasObjectPrimitiveIdOutput() ||
+	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch ||
+	    (hw.GetShaderStages() & 0x20u) != 0 || shaders.GetVs().gs_regs.rsrc2.lds_size != 0) {
+		return false;
+	}
+	// The first draw to a target finds or creates its image and applies its pending clears.
+	const auto mrt_mask   = m_target_registers.mrt_mask;
+	const auto write_mask = shaders.GetPs().ps_regs.data_addr != 0
+	                            ? hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask
+	                            : 0u;
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if (render_target_mask_slot(write_mask, slot) != 0 && (mrt_mask & (1u << slot)) == 0 &&
+		    hw.GetRenderTarget(slot).base.addr != 0) {
+			return false;
+		}
+	}
+	const bool kept = KeepTargets(hw, mrt_mask);
+	ResetBindings();
+	if (!kept) {
+		return false;
+	}
+	if (const auto& depth = m_targets.depth;
+	    depth.image_id && depth.desc.info.metadata.kind == ImageMetadataKind::Htile) {
+		const auto& view = depth.desc.view_info;
+		for (uint32_t layer = 0; layer < view.layer_count; layer++) {
+			if (m_context.GetTextureCache().IsMetaCleared(depth.desc.info.metadata.range.address,
+			                                              view.base_layer + layer)) {
+				return false;
+			}
+		}
+	}
+	if (DrawStats::Enabled()) [[unlikely]] {
+		DrawStats::RecordIndirectCpuFallbackZero();
+	}
+	return true;
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
                                NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
@@ -1545,6 +1797,10 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
+		if (DrawStats::Enabled() && args.offset_source == DrawOffsetSource::IndirectArgs &&
+		    args.instance_count == 0) [[unlikely]] {
+			DrawStats::RecordIndirectCpuFallbackZero();
+		}
 		return true;
 	}
 
@@ -1555,6 +1811,10 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		return true;
+	}
+
+	if (args.indirect.address != 0 && DrawsNothing(buffer, args.indirect, true)) {
 		return true;
 	}
 
@@ -1596,6 +1856,14 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
 	}
 	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
+	// Read here with plain loads, which get GPU-written bytes only from a page that is closed.
+	if (index_source.guest_element_size == 1 || (ucfg.GetPrimitiveResetControl() & 1u) != 0)
+	    [[unlikely]] {
+		auto& pages = m_context.GetPageManager();
+		if (pages.AwaitsClose(index_source.address, index_source.size)) {
+			pages.FinishCloses();
+		}
+	}
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
 	std::vector<uint16_t> expanded_indices;
@@ -1628,19 +1896,6 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	return emit.has_value();
 }
 
-// Draws that run as host copies or clears, or as one host draw per quad, take their instance count
-// from the host: with zero instances they must do nothing.
-static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
-	const auto& hw       = buffer.GetRegisters();
-	const auto  mode     = hw.GetColorControl().mode;
-	const auto& override = hw.GetDepthRenderOverride();
-	return (mode != static_cast<uint8_t>(CbColorMode::Disable) &&
-	        mode != static_cast<uint8_t>(CbColorMode::Normal)) ||
-	       override.force_z_dirty || override.force_stencil_dirty ||
-	       hw.GetRenderControl().copy_depth_to_color ||
-	       buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy;
-}
-
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
                               NotedDraw* noted) {
@@ -1655,6 +1910,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	if (args.indirect.address == 0 &&
 	    (args.vertex_count == 0 ||
 	     (args.instance_count == 0 && args.instance_count_address == 0))) {
+		if (DrawStats::Enabled() && args.offset_source == DrawOffsetSource::IndirectArgs &&
+		    args.instance_count == 0) [[unlikely]] {
+			DrawStats::RecordIndirectCpuFallbackZero();
+		}
 		return true;
 	}
 	if (args.instance_count_address != 0 && DrawNeedsHostInstanceCount(buffer)) {
@@ -1668,6 +1927,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		return true;
+	}
+
+	if (args.indirect.address != 0 && DrawsNothing(buffer, args.indirect, false)) {
 		return true;
 	}
 

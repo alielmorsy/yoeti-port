@@ -142,6 +142,7 @@ private:
 	void     Repoint();
 	void     TakeChanges();
 	ImageId  CurrentImage(const Image::HeapChange& change);
+	void     Reclaim(bool wait);
 	uint32_t Allocate();
 	void     Resize(Memory& memory, uint64_t base, uint64_t size);
 	void     WriteDescriptors();
@@ -153,6 +154,7 @@ private:
 	std::vector<View*>                   m_active; // Acquired since the last commit.
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
+	uint32_t                                          m_capacity = ShaderRecompiler::IR::ImageHeapCapacity;
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::unordered_multimap<uint64_t, uint32_t>       m_by_serial; // Selected elements with images.

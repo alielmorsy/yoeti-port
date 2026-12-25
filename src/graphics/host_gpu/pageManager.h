@@ -4,6 +4,8 @@
 #include "common/common.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <cstdint>
+#include <cstdio>
 #include <memory>
 
 namespace Libs::Graphics {
@@ -34,6 +36,37 @@ public:
 	// The range was written past its protection, or may be writable whatever the watchers say.
 	void NoteWrite(uint64_t vaddr, uint64_t size) const noexcept;
 	void ForgetStamps(uint64_t vaddr, uint64_t size) const noexcept;
+
+	// Late closing: a thread that called CloseLateHere leaves it to another one to take a page's read
+	// access away after UpdatePageWatchersForRegion<true, true>. The watchers and stamps change at
+	// once, only the host's protection does later, for neighbours together. Only pages already closed
+	// to stores wait like this, so stores trap as before. Until then guest reads get the bytes from
+	// before the GPU's writes. That is right as long as nothing told the guest of them, so FinishCloses
+	// comes before anything the guest may take for a signal, and before their submission reaches the
+	// GPU. A guest that polls the bytes themselves reads old ones a moment longer. All other read
+	// watchers close their pages at once, also those that wait for it.
+	//
+	// KYTY_LATE_CLOSES=0 turns it off, 2 also checks the protections and counts what is wrong.
+	void StartLateCloses();
+	// The calling thread, for this manager. Without StartLateCloses it changes nothing.
+	void CloseLateHere(bool late) const noexcept;
+	// Any thread: what FinishCloses takes to wait only for what was asked for up to now.
+	[[nodiscard]] uint64_t Closes() const noexcept;
+	// Any thread without the locks of a page's trackers: afterwards those closes are made.
+	void                   FinishCloses(uint64_t closes = UINT64_MAX) noexcept;
+	// Whether a page of the range still has to be closed.
+	[[nodiscard]] bool     AwaitsClose(uint64_t vaddr, uint64_t size) const noexcept;
+	// For the check: the calling thread, one that closes late, is about to signal the guest.
+	void                   NoteSignal() noexcept;
+	void                   PrintLateCloses(std::FILE* out, uint64_t frames);
+
+	struct LateCloseCounts {
+		uint64_t asked = 0, made = 0, made_by_thread = 0, waits = 0, wrong = 0;
+	};
+	// Since the last call; wrong since the start.
+	[[nodiscard]] LateCloseCounts TakeLateCloseCounts() noexcept;
+	// Tests: while it is set, only FinishCloses closes pages.
+	void                          HoldLateCloses(bool hold) noexcept;
 
 private:
 	struct Impl;

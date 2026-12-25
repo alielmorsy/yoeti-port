@@ -30,6 +30,8 @@ struct Profile {
 	bool ray_query = false;
 	// Vulkan memory model with device scope: loads can name who must see a store.
 	bool vulkan_memory_model = false;
+
+	bool operator==(const Profile& other) const = default;
 };
 
 inline constexpr Profile DefaultProfile {};
@@ -37,6 +39,15 @@ inline constexpr Profile DefaultProfile {};
 // Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
 // keeps both halves in one thread; the shader store has a file for each setting.
 bool SplitsWaves();
+// Whether f16 maths may run in f16. KYTY_NATIVE_F16=0 keeps it in f32, with its own store file too.
+bool AllowsNativeF16();
+
+// These place particles on a mesh. Their EXEC at entry is (srt[1] + id < srt[0]) && (id < srt[2]) and
+// never grows; then every lane walks the mesh's triangles four times to find its own.
+constexpr bool PlacesMeshParticles(uint64_t shader_hash) {
+	return shader_hash == 0x9ef8d7490c3c2086ull || shader_hash == 0x2c38c3b24c35f102ull ||
+	       shader_hash == 0xc5423e10d3225ce2ull || shader_hash == 0x3c1ecbf1eaf43cf7ull;
+}
 
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,

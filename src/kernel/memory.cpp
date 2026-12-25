@@ -1,6 +1,7 @@
 #include "kernel/memory.h"
 
 #include "common/assert.h"
+#include "common/emitterCount.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -849,6 +850,18 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool TryReadHost([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] void* data,
+                 [[maybe_unused]] uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SIZE_T copied = 0;
+	return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(vaddr), data, size,
+	                         &copied) != 0 &&
+	       copied == size;
+#else
+	return false;
+#endif
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -899,6 +912,11 @@ static bool ReadsTrap(uint64_t vaddr, uint64_t size, bool* outside) {
 	return false;
 }
 
+bool MayNeedGpuReadback(uint64_t vaddr, uint64_t size) {
+	bool outside = false;
+	return ReadsTrap(vaddr, size, &outside) || outside;
+}
+
 TableWords CompareTableWords(uint64_t vaddr, std::span<const uint32_t> words) {
 	using enum TableWords;
 	const auto size    = words.size_bytes();
@@ -929,6 +947,7 @@ uint64_t KYTY_SYSV_ABI ServeSrtWalkerLoad(uint64_t rip, uint64_t vaddr) {
 			return 1; // Nonzero, as the walker requires of a value left to the GPU.
 		}
 		if (IR::MissSrtRead(vaddr, sizeof(value))) {
+			IR::t_srt_readbacks.uses |= IR::SrtWalkerLoadUses(rip);
 			return 0;
 		}
 		Graphics::PerfDiag::g_reader = {IR::LastWalkedShader(), IR::SrtWalkerLoadUses(rip)};
@@ -1016,17 +1035,15 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	}
 
 	std::shared_lock state(g_memory_state_mutex);
-	const auto       clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
-	state.unlock();
-	if (clamped_size == 0) {
-		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
-		     "\n",
-		     vaddr, size);
-	}
-	return clamped_size;
+	return g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
 }
 
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	if (EmitterCount::Enabled()) [[unlikely]] {
+		EmitterCount::CheckLanding(vaddr, data, size, [](uint64_t at, uint32_t& value) {
+			return TryReadBacking(at, &value, sizeof(value));
+		});
+	}
 	if (!TryWriteBacking(vaddr, data, size)) {
 		EXIT("Memory: required direct-backing write failed, addr=0x%016" PRIx64
 		     " size=0x%016" PRIx64 "\n",
@@ -1056,6 +1073,16 @@ bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
 
 bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	return g_gpu_resources != nullptr && g_gpu_resources->StoreInPlace(vaddr, data, size);
+}
+
+bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept {
+	return g_gpu_resources != nullptr &&
+	       g_gpu_resources->GetBufferCache().IsRegionGpuModified(vaddr, size);
+}
+
+LoopStore PrepareLoopStore(uint64_t vaddr, uint64_t& end) noexcept {
+	return g_gpu_resources != nullptr ? g_gpu_resources->PrepareLoopStore(vaddr, end)
+	                                  : LoopStore::None;
 }
 
 struct PrtAperture {

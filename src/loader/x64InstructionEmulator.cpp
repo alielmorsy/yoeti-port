@@ -5,6 +5,7 @@
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -1058,6 +1059,145 @@ bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter wri
 		             static_cast<unsigned long long>(context.Rip()));
 	}
 	return false;
+}
+
+namespace {
+
+// A loop that stores 16 bytes at a time to RDI, from RSI or, for a fill, XMM0. Each round ends with
+// the pointers moved and RCX counted down. What follows it needs no register but these.
+struct StoreLoop {
+	uint32_t length; // Of its code, the branch back included.
+	uint32_t first;  // Offset of the first store.
+	uint32_t stores;
+	bool     copy;
+	uint64_t hash; // FNV-1a of its code.
+
+	[[nodiscard]] uint64_t RoundBytes() const { return uint64_t {stores} * 16u; }
+};
+constexpr std::array StoreLoops {
+    StoreLoop {0xe5, 0x67, 16, true, 0xcb7de90afedf4d56},   // memcpy
+    StoreLoop {0x111, 0x93, 16, true, 0xa65e0a2f510779ad},  // memcpy, large and aligned
+    StoreLoop {0xe5, 0x67, 16, true, 0x29475aede6ea6f86},   // memcpy, large
+    StoreLoop {0x1c, 0x00, 4, false, 0x5e2bfd49585beeaa},   // memset
+    StoreLoop {0x0d, 0x00, 1, false, 0x53ece4ece65d4ce9},   // memset, large
+};
+// The stores grow with their displacement and with the register's number.
+constexpr std::array<uint8_t, 16> StoreOffsets {0x00, 0x04, 0x09, 0x0e, 0x13, 0x18, 0x1d, 0x22,
+                                                0x27, 0x2f, 0x37, 0x3f, 0x47, 0x4f, 0x57, 0x5f};
+
+struct FoundLoop {
+	const StoreLoop* loop = nullptr;
+	uint64_t         head = 0;
+};
+
+FoundLoop FindStoreLoop(uint64_t pc, RangeCheck readable) {
+	// VMOVDQA or VMOVNTDQ of an XMM register to [RDI + displacement].
+	const auto* code = reinterpret_cast<const uint8_t*>(pc);
+	if (code[0] != 0xc5 || (code[2] != 0x7f && code[2] != 0xe7) || (code[3] & 7u) != 7u) [[likely]] {
+		return {};
+	}
+	uint32_t   displacement = 0;
+	const auto mode         = code[3] >> 6u;
+	if (mode == 1) {
+		displacement = code[4];
+	} else if (mode == 2) {
+		std::memcpy(&displacement, code + 4, sizeof(displacement));
+	}
+	const auto index = displacement / 16u;
+	if (mode == 3 || displacement % 16u != 0 || index >= StoreOffsets.size()) {
+		return {};
+	}
+	// Stores that look alike but are in no known loop, so that they are not checked at every fault.
+	static std::array<std::atomic<uint64_t>, 256> others {};
+	auto& other = others[(pc ^ (pc >> 8u)) % others.size()];
+	if (other.load(std::memory_order_relaxed) == pc) {
+		return {};
+	}
+	for (const auto& loop: StoreLoops) {
+		const auto head = pc - loop.first - StoreOffsets[index];
+		if (index >= loop.stores || !readable(head, loop.length)) {
+			continue;
+		}
+		uint64_t hash = 0xcbf29ce484222325;
+		for (uint32_t i = 0; i < loop.length; ++i) {
+			hash = (hash ^ reinterpret_cast<const uint8_t*>(head)[i]) * 0x100000001b3;
+		}
+		if (hash == loop.hash) {
+			return {&loop, head};
+		}
+	}
+	other.store(pc, std::memory_order_relaxed);
+	return {};
+}
+
+} // namespace
+
+uint64_t LoopStoreEnd(void* native_context, uint64_t fault_vaddr, RangeCheck readable) {
+	Context    context {static_cast<decltype(Context::native)>(native_context)};
+	const auto found = FindStoreLoop(context.Rip(), readable);
+	if (found.loop == nullptr) [[likely]] {
+		return 0;
+	}
+	const auto         target    = static_cast<uint64_t>(context.Gpr(7));
+	const auto         rounds    = static_cast<uint64_t>(context.Gpr(1));
+	constexpr uint64_t MaxRounds = 1u << 26u;
+	if (rounds == 0 || rounds > MaxRounds || fault_vaddr < target ||
+	    fault_vaddr - target >= found.loop->RoundBytes()) {
+		return 0;
+	}
+	return target + rounds * found.loop->RoundBytes();
+}
+
+bool TryEmulateLoop(void* native_context, uint64_t end, RangeCheck readable, StoreWriter write) {
+	Context    context {static_cast<decltype(Context::native)>(native_context)};
+	const auto pc    = context.Rip();
+	const auto found = FindStoreLoop(pc, readable);
+	if (found.loop == nullptr) {
+		return false;
+	}
+	auto&          rcx         = context.Gpr(1);
+	auto&          rsi         = context.Gpr(6);
+	auto&          rdi         = context.Gpr(7);
+	const auto     target      = static_cast<uint64_t>(rdi);
+	const auto     source      = static_cast<uint64_t>(rsi);
+	const auto     rounds      = static_cast<uint64_t>(rcx);
+	const uint64_t round_bytes = found.loop->RoundBytes();
+	const auto     total       = rounds * round_bytes;
+	if (end <= target ||
+	    (found.loop->copy && source < target + total && target < source + total)) {
+		return false; // With an overlap, later rounds would read what earlier ones stored.
+	}
+	// The round at hand starts over, which stores the same bytes again.
+	const auto          wanted = std::min(rounds, (end - target + round_bytes - 1u) / round_bytes);
+	alignas(16) uint8_t data[4096];
+	if (!found.loop->copy) {
+		for (size_t at = 0; at < sizeof(data); at += 16) {
+			std::memcpy(data + at, context.Xmm(0), 16);
+		}
+	}
+	uint64_t done = 0;
+	while (done < wanted) {
+		const auto count = std::min<uint64_t>(wanted - done, sizeof(data) / round_bytes);
+		const auto at    = done * round_bytes;
+		if (found.loop->copy) {
+			std::memcpy(data, reinterpret_cast<const void*>(source + at), count * round_bytes);
+		}
+		if (!write(target + at, data, count * round_bytes)) {
+			break;
+		}
+		done += count;
+	}
+	if (done == 0) {
+		return false;
+	}
+	rdi += done * round_bytes;
+	if (found.loop->copy) {
+		rsi += done * round_bytes;
+	}
+	rcx -= done;
+	// Back to the start of a round, which loads its registers again, or past the loop.
+	context.Advance(found.head + (done == rounds ? found.loop->length : 0u) - pc);
+	return true;
 }
 
 bool TryEmulate(void* native_context) {

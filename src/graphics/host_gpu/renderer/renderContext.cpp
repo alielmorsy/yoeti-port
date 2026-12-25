@@ -1,10 +1,12 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/emitterCount.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
@@ -55,6 +57,9 @@ static uint32_t DrawThreads() {
 
 RenderContext::~RenderContext() {
 	ShutdownGpu();
+	if (DrawStats::Enabled()) [[unlikely]] {
+		DrawStats::Shutdown();
+	}
 	m_command_scheduler.Shutdown();
 }
 
@@ -64,6 +69,9 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr &&
 	                                        !m_command_scheduler.ParallelCpEnabled()) {
 		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
+	}
+	if (!m_command_scheduler.ParallelCpEnabled()) {
+		m_page_manager.StartLateCloses();
 	}
 	m_gpu = std::make_unique<GuestGpu>(*this);
 }
@@ -121,17 +129,25 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	return true;
 }
 
-// Stores to pages with GPU-written bytes, as in KytyPS5 25ff9635 by Jetsku and KytyPS5-GT7
-// 21246d78a by usa-ratt (GPL-2.0), but without a round trip to the GPU thread.
-bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
+static bool StoresInPlace() noexcept {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_STORE_IN_PLACE");
 		return value == nullptr || value[0] != '0';
 	}();
-	if (!enabled || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
-	    !IsMapped(fault_vaddr, 1) ||
-	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1)) {
+	return enabled;
+}
+
+// Stores to pages with GPU-written bytes, as in KytyPS5 25ff9635 by Jetsku and KytyPS5-GT7
+// 21246d78a by usa-ratt (GPL-2.0), but without a round trip to the GPU thread.
+bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
+	if (!StoresInPlace() || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
+	    !IsMapped(fault_vaddr, 1)) {
 		return false;
+	}
+	if (!m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1)) {
+		thread_local RepeatedFaults::Thread faults;
+		return FindsRepeatedFaults() && !GuestGpu::IsGpuThread() &&
+		       RepeatedFaults::StorePast(faults, pc, fault_vaddr, RepeatedFaults::Clock::now());
 	}
 	static StoreLimit               limit;
 	thread_local StoreLimit::Thread thread;
@@ -153,7 +169,78 @@ bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept 
 	return false;
 }
 
+LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
+                                                             uint64_t& end) noexcept {
+	using enum LibKernel::Memory::LoopStore;
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_COPY_LOOPS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
+	    GuestGpu::IsGpuThread() || !IsMapped(vaddr, 1)) {
+		return None;
+	}
+	// A draw may upload the open pages before the loop gets to them, so not too many of them.
+	constexpr uint64_t MaxOpen    = 64 * 1024;
+	constexpr uint64_t MaxInPlace = 1024 * 1024;
+	const auto         page       = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const bool         written    = m_buffer_cache.IsRegionGpuModified(vaddr, 1);
+	auto               last       = std::min(end, page + (written ? MaxInPlace : MaxOpen));
+	for (auto next = page + TRACKER_PAGE_SIZE; next < last; next += TRACKER_PAGE_SIZE) {
+		if (m_buffer_cache.IsRegionGpuModified(next, 1) != written) {
+			last = next;
+		}
+	}
+	if (last <= vaddr || !IsMapped(vaddr, last - vaddr) ||
+	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0) {
+		return None;
+	}
+	// Draws can close open pages again before the loop goes on, as RepeatedFaults describes.
+	thread_local uint64_t                      last_vaddr = 0;
+	thread_local RepeatedFaults::Clock::time_point last_time;
+	const auto now      = RepeatedFaults::Clock::now();
+	const bool repeated = last_vaddr == vaddr && now - last_time <= RepeatedFaults::Repeat;
+	last_vaddr          = vaddr;
+	last_time           = now;
+	auto& stats         = PerfDiag::GetStats();
+	if (written || repeated) {
+		if (!StoresInPlace()) {
+			return None;
+		}
+		stats.loops_in_place.fetch_add(1, std::memory_order_relaxed);
+		end = last;
+		return InPlace;
+	}
+	if (last <= page + TRACKER_PAGE_SIZE) {
+		return None;
+	}
+	stats.loops_opened.fetch_add(1, std::memory_order_relaxed);
+	m_buffer_cache.HandleWriteFault(vaddr, last - vaddr);
+	m_texture_cache.InvalidateMemory(vaddr, last - vaddr);
+	m_image_heap.InvalidateMemory(vaddr, last - vaddr);
+	return Opened;
+}
+
+bool RenderContext::FindsRepeatedFaults() noexcept {
+	static const bool finds = [] {
+		const char* value = std::getenv("KYTY_REPEATED_FAULTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return finds;
+}
+
 bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	// Not on a page with GPU-written bytes: see CanStoreInPlace. The bytes first, then the note, as
+	// a draw between the two would else upload the old ones and take the page for unchanged.
+	if (FindsRepeatedFaults() && !m_buffer_cache.IsRegionGpuModified(vaddr, size) &&
+	    m_texture_cache.WriteBackTick(vaddr, size) == 0 && IsMapped(vaddr, size) &&
+	    LibKernel::Memory::TryWriteBacking(vaddr, data, size) &&
+	    m_buffer_cache.NoteStorePast(vaddr, size)) {
+		m_texture_cache.InvalidateMemory(vaddr, size);
+		m_image_heap.InvalidateMemory(vaddr, size);
+		PerfDiag::GetStats().stores_past.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
 	if (m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
 	    !m_buffer_cache.StoreInPlace(vaddr, data, size)) {
 		return false;
@@ -197,6 +284,10 @@ bool RenderContext::ClosesPagesAhead() {
 }
 
 void RenderContext::StoreOwn(uint64_t vaddr, const void* data, uint64_t size) {
+	// The labels of an earlier submission come at any time. Its closes were made before it.
+	if (!CommandScheduler::InDeferredOperation()) {
+		m_page_manager.NoteSignal();
+	}
 	// An odd stamp: stores to the page trap, and none of its bytes are GPU-written.
 	const bool closed = ((m_page_manager.Stamp(vaddr) | m_page_manager.Stamp(vaddr + size - 1u)) & 1u) != 0;
 	if (!closes_pages_ahead || !closed || !IsMapped(vaddr, size) || m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
@@ -259,13 +350,25 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
-		if (m_command_scheduler.Active() &&
-		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+		// KYTY_UNMAP_FAST=1 waits only for the image downloads into the range. Buffers wait for their
+		// own readbacks below, freed objects live until the GPU is done with them, and interrupts and
+		// flips touch no guest range; query results do. A game that streams unmaps in bursts, and
+		// the full wait stops this thread for 2 to 66 ms each time. Off until it is reviewed: tests
+		// demand the full wait.
+		static const bool fast = [] {
+			const char* value = std::getenv("KYTY_UNMAP_FAST");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (m_command_scheduler.Active()) {
+			if (fast && !m_occlusion_queries.Enabled()) {
+				m_texture_cache.WaitImageDownloads(vaddr, size);
+			} else if (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+			           m_texture_cache.IsRegionRegistered(vaddr, size) ||
+			           m_command_scheduler.HasPendingPriorityOperations()) {
+				const auto tick = m_command_scheduler.CurrentTick();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+			}
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_buffer_cache.ForgetAddressReads(vaddr, size);
@@ -311,12 +414,26 @@ void RenderContext::RunGarbageCollector() {
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}
+	if (DrawStats::Enabled()) [[unlikely]] {
+		DrawStats::OnFrameEnd(m_command_scheduler);
+	}
 	double diag_sec = 0.0;
+	if (EmitterCount::Enabled()) [[unlikely]] {
+		EmitterCount::EndFrame();
+	}
 	if (PerfDiag::TakePrintInterval(diag_sec)) {
+		m_page_manager.PrintLateCloses(stderr, PerfDiag::GetStats().gc_calls.load());
+		if (EmitterCount::Enabled()) [[unlikely]] {
+			EmitterCount::Print(stderr);
+		}
 		if (m_draw_runs) m_draw_runs->CollectCounts();
-		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
-		CommandRecorder::Print(stderr, diag_sec, PerfDiag::GetStats().gc_calls.load());
+		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
+		m_command_scheduler.GetGpuTimer().Print(stderr, diag_sec, diag_frames);
+		CommandRecorder::Print(stderr, diag_sec, diag_frames);
 		PerfDiag::PrintWaitAndDownloadStats(stderr, diag_sec);
+		if (DrawStats::Enabled()) [[unlikely]] {
+			DrawStats::Print(stderr, diag_sec, diag_frames);
+		}
 		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
 		const uint32_t heap_count = m_graphics.GetHeapUsage(heaps);
 		for (uint32_t i = 0; i < heap_count; ++i) {
@@ -372,6 +489,9 @@ void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, in
 }
 
 void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
+	if (!CommandScheduler::InDeferredOperation()) {
+		m_page_manager.NoteSignal();
+	}
 	std::vector<InterruptEqRegistration> registrations;
 	{
 		Common::LockGuard lock(m_interrupt_mutex);

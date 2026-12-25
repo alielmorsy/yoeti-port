@@ -226,13 +226,42 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	return LoadTranslatedDword(ctx, GetBdaPointer(ctx.state, address), coherent);
 }
 
-uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
-                 bool coherent = false) {
-	auto& state = ctx.state;
+// get_bda_pointer for the dword at `address`, which lies `offset` bytes after the base of `load`. The
+// entry read at the base gives the same pointer in the same page. It never stands for a missing page:
+// then the lookup runs as always and records the fault.
+uint32_t LookUpNearBase(ValueEmitContext& ctx, const IR::Inst& load, uint32_t address,
+                        uint32_t offset) {
+	auto&      state = ctx.state;
+	const auto found = state.page_base_of_load.find(&load);
+	if (found == state.page_base_of_load.end()) return GetBdaPointer(state, address);
+	const auto& base  = state.page_bases[found->second];
+	const auto  entry = base.entry[ctx.half];
+	if (entry == 0u) return GetBdaPointer(state, address);
+	const auto u32     = TypeU32(state);
+	const auto u64     = TypeU64(state);
+	const auto in_page = EmitAddU32(state, base.offset[ctx.half], ConstantU32(state, offset));
+	const auto known   = AndCondition(
+	    state,
+	    Binary(state, spv::OpULessThan, TypeBool(state), in_page,
+	           ConstantU32(state, static_cast<uint32_t>(BufferCache::CACHING_PAGESIZE))),
+	    Binary(state, spv::OpINotEqual, TypeBool(state), entry, ConstantU64(state, 0)));
+	const auto pointer = Binary(
+	    state, spv::OpIAdd, u64, entry,
+	    Unary(state, spv::OpUConvert, u64,
+	          Binary(state, spv::OpBitwiseAnd, u32, in_page, ConstantU32(state, ~3u))));
+	return EmitValueOrDefaultIfCondition(state, EmitLogicalNotBool(state, known), u64, pointer,
+	                                     [&]() { return GetBdaPointer(state, address); });
+}
+
+uint32_t LoadBda(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, uint32_t active,
+                 uint32_t bits, bool coherent) {
+	auto&      state  = ctx.state;
+	const auto offset = ctx.Memory(inst).offset;
 	return EmitValueOrZeroIfCondition(state, active, [&]() {
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address,
 		                            ConstantU64(state, ~uint64_t {3}));
-		const auto first   = LoadBdaDword(ctx, aligned, coherent);
+		const auto first =
+		    LoadTranslatedDword(ctx, LookUpNearBase(ctx, inst, aligned, offset), coherent);
 		const auto byte =
 		    Binary(state, spv::OpBitwiseAnd, TypeU32(state),
 		           Unary(state, spv::OpUConvert, TypeU32(state), address), ConstantU32(state, 3));
@@ -241,8 +270,10 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 		               : Binary(state, bits == 16u ? spv::OpUGreaterThan : spv::OpINotEqual,
 		                        TypeBool(state), byte, ConstantU32(state, bits == 16u ? 2u : 0u));
 		const auto second = EmitValueOrZeroIfCondition(state, crosses, [&]() {
-			return LoadBdaDword(ctx, Binary(state, spv::OpIAdd, TypeU64(state), aligned,
-			                                ConstantU64(state, sizeof(uint32_t))), coherent);
+			const auto next = Binary(state, spv::OpIAdd, TypeU64(state), aligned,
+			                         ConstantU64(state, sizeof(uint32_t)));
+			return LoadTranslatedDword(
+			    ctx, LookUpNearBase(ctx, inst, next, offset + 4u), coherent);
 		});
 		const auto shift =
 		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte, ConstantU32(state, 3));
@@ -938,6 +969,27 @@ void StoreFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
 	});
 }
 
+// The address a scalar load through a run-time V# reads, `offset` being its 64-bit byte offset.
+uint32_t IndirectScalarAddress(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t offset) {
+	auto&       state  = ctx.state;
+	const auto& handle = *inst.Arg(0).ResolveInstruction();
+	const auto  base   = PackU64(state,
+	                             Binary(state, spv::OpBitwiseAnd, TypeU32(state), ctx.Arg(handle, 0),
+	                                    ConstantU32(state, ~3u)),
+	                             Binary(state, spv::OpBitwiseAnd, TypeU32(state), ctx.Arg(handle, 1),
+	                                    ConstantU32(state, 0xffffu)));
+	return Binary(state, spv::OpIAdd, TypeU64(state), base, offset);
+}
+
+uint32_t IndirectScalarOffset(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t constant) {
+	auto& state = ctx.state;
+	return Binary(state, spv::OpIAdd, TypeU64(state),
+	              Unary(state, spv::OpUConvert, TypeU64(state),
+	                    Binary(state, spv::OpBitwiseAnd, TypeU32(state), ctx.Arg(inst, 1),
+	                           ConstantU32(state, ~3u))),
+	              ConstantU64(state, constant));
+}
+
 uint32_t LoadIndirectScalarBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&       state  = ctx.state;
 	const auto& handle = *inst.Arg(0).ResolveInstruction();
@@ -948,21 +1000,14 @@ uint32_t LoadIndirectScalarBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                            Unary(state, spv::OpUConvert, TypeU64(state),
 	                                  EmitUMax32(state, stride, ConstantU32(state, 1))),
 	                            Unary(state, spv::OpUConvert, TypeU64(state), ctx.Arg(handle, 2)));
-	const auto  offset = Binary(state, spv::OpIAdd, TypeU64(state),
-	                            Unary(state, spv::OpUConvert, TypeU64(state),
-	                                  Binary(state, spv::OpBitwiseAnd, TypeU32(state),
-	                                         ctx.Arg(inst, 1), ConstantU32(state, ~3u))),
-	                            ConstantU64(state, ctx.Memory(inst).offset & ~3u));
+	const auto  constant = ctx.Memory(inst).offset & ~3u;
+	const auto  offset   = IndirectScalarOffset(ctx, inst, constant);
 	const auto  end =
 	    Binary(state, spv::OpIAdd, TypeU64(state), offset, ConstantU64(state, sizeof(uint32_t)));
 	return EmitValueOrZeroIfCondition(
 	    state, Binary(state, spv::OpULessThanEqual, TypeBool(state), end, size), [&]() {
-		    const auto base = PackU64(state,
-		                              Binary(state, spv::OpBitwiseAnd, TypeU32(state),
-		                                     ctx.Arg(handle, 0), ConstantU32(state, ~3u)),
-		                              Binary(state, spv::OpBitwiseAnd, TypeU32(state), word1,
-		                                     ConstantU32(state, 0xffffu)));
-		    return LoadBdaDword(ctx, Binary(state, spv::OpIAdd, TypeU64(state), base, offset));
+		    const auto address = IndirectScalarAddress(ctx, inst, offset);
+		    return LoadTranslatedDword(ctx, LookUpNearBase(ctx, inst, address, constant), false);
 	    });
 }
 
@@ -1631,6 +1676,7 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {
 	const auto result = state.builder.AllocateId();
+	state.bda_pointer_calls++;
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), result,
 	                          state.bda_pointer_function, address);
 	return result;
@@ -1721,6 +1767,153 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	}
 }
 
+// The page of a guest address and its page table entry, 0 where no buffer backs it.
+static std::pair<uint32_t, uint32_t> LoadPageEntry(EmitterState& state, uint32_t address) {
+	const auto type     = TypeU64(state);
+	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
+	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
+	const auto packed   = Select(
+	    state, type, extended,
+	    Binary(state, spv::OpISub, type, address,
+	           ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase - LOWER_ADDRESS_SIZE)),
+	    address);
+	const auto page64        = Binary(state, spv::OpShiftRightLogical, type, packed,
+	                                  ConstantU32(state, BufferCache::CACHING_PAGEBITS));
+	const auto page          = Unary(state, spv::OpUConvert, TypeU32(state), page64);
+	const auto entry_pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),
+	                          entry_pointer, state.bda_pagetable_variable, ConstantU32(state, 0),
+	                          page);
+	const auto entry = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+	return {page, entry};
+}
+
+void FindPageBases(ValueEmitContext& ctx) {
+	auto&       state   = ctx.state;
+	const auto& program = state.program;
+	// An inactive lane may hold any address, and only robust access bounds the page table then.
+	if (!program.info.uses_dma || !state.profile.robust_buffer_access || program.dispatcher_fallback) {
+		return;
+	}
+	// The values an address is made of, without the constant of the load.
+	const auto parts = [](const IR::MemoryInfo& mem, const IR::Inst& load) {
+		std::array<IR::Value, 3> values {load.Arg(1).Resolve(), IR::Value(0u), IR::Value(0u)};
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+			const auto& handle = *load.Arg(0).ResolveInstruction();
+			values[1]          = handle.Arg(0).Resolve();
+			values[2]          = handle.Arg(1).Resolve();
+		} else if (mem.address_is_full) {
+			values[1] = load.Arg(2).Resolve();
+		} else {
+			const auto* handle = load.Arg(0).Resolve().TryInstruction();
+			if (handle != nullptr && handle->GetOpcode() == IR::ValueOpcode::GetAddressResource &&
+			    handle->NumArgs() == 2) {
+				values[1] = handle->Arg(0).Resolve();
+				values[2] = handle->Arg(1).Resolve();
+			}
+		}
+		return values;
+	};
+	// The inner loops of the cloth solver, which has hundreds of loads, read by scalar loads and
+	// through run-time V#s, and many addresses serve one load. The ray traversal
+	// 0xd32c993b8a2f732e, with few loads, got 6 % slower with entries for one load.
+	size_t loads = 0;
+	for (const auto* block: program.blocks) {
+		loads += std::ranges::count_if(*block, [](const auto& inst) {
+			return IR::AddressOpcodeInfoOf(inst.GetOpcode()).access == IR::AddressAccess::Read;
+		});
+	}
+	const bool many = loads > 32u && !program.info.bvh;
+	struct Group {
+		std::array<IR::Value, 3>     values;
+		bool                         full;
+		IR::ResourceKind             kind; // Global for Flat too.
+		std::vector<const IR::Inst*> loads;
+	};
+	std::vector<Group>                            groups;
+	std::unordered_map<const IR::Inst*, uint32_t> order;
+	std::unordered_map<const IR::Block*, const IR::Inst*> first_of_block; // Behind the phis.
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			order.emplace(&inst, static_cast<uint32_t>(order.size()));
+			if (inst.GetOpcode() != IR::ValueOpcode::Phi) first_of_block.emplace(block, &inst);
+			const bool by_buffer = inst.GetOpcode() == IR::ValueOpcode::ReadConstBuffer;
+			if (!by_buffer &&
+			    IR::AddressOpcodeInfoOf(inst.GetOpcode()).access != IR::AddressAccess::Read) {
+				continue;
+			}
+			const auto& mem  = ctx.Memory(inst);
+			const auto  kind = mem.kind == IR::ResourceKind::Flat ? IR::ResourceKind::Global : mem.kind;
+			const bool  scalar = kind == (by_buffer ? IR::ResourceKind::IndirectBuffer
+			                                        : IR::ResourceKind::ScalarAddress);
+			if ((scalar ? !many || mem.planning_only : by_buffer || kind != IR::ResourceKind::Global) ||
+			    mem.offset >= BufferCache::CACHING_PAGESIZE) {
+				continue; // Offsets are signed, so this leaves out negative ones too.
+			}
+			const auto values = parts(mem, inst);
+			auto group = std::ranges::find_if(groups, [&](const Group& other) {
+				return other.full == mem.address_is_full && other.kind == kind &&
+				       other.values == values;
+			});
+			if (group == groups.end()) {
+				group = groups.insert(
+				    group, Group {.values = values, .full = mem.address_is_full, .kind = kind});
+			}
+			group->loads.push_back(&inst);
+		}
+	}
+	for (const auto& group: groups) {
+		if (group.loads.size() < 2u && !many) continue;
+		// Every value dominates the loads, so the last one emitted is dominated by the others.
+		const IR::Inst* last = nullptr;
+		for (const auto& value: group.values) {
+			const auto* inst = value.TryInstruction();
+			if (inst == nullptr) continue;
+			if (!order.contains(inst)) {
+				last = nullptr;
+				break;
+			}
+			if (last == nullptr || order.at(inst) > order.at(last)) last = inst;
+		}
+		if (last == nullptr) continue;
+		size_t after = 1;
+		if (last->GetOpcode() == IR::ValueOpcode::Phi) {
+			const auto first = first_of_block.find(last->Parent());
+			if (first == first_of_block.end()) continue;
+			last  = first->second;
+			after = 0;
+		}
+		const auto index = static_cast<uint32_t>(state.page_bases.size());
+		state.page_bases.push_back({.load = group.loads.front()});
+		state.page_bases_at[after][last].push_back(index);
+		for (const auto* load: group.loads) state.page_base_of_load.emplace(load, index);
+	}
+}
+
+void EmitPageEntries(ValueEmitContext& ctx, const IR::Inst& inst, size_t after) {
+	auto&       state = ctx.state;
+	const auto& bases = state.page_bases_at[after];
+	if (bases.empty()) return;
+	const auto found = bases.find(&inst);
+	if (found == bases.end()) return;
+	for (const auto index: found->second) {
+		auto& base = state.page_bases[index];
+		auto  mem  = ctx.Memory(*base.load);
+		mem.offset = 0;
+		const auto address =
+		    mem.kind == IR::ResourceKind::IndirectBuffer
+		        ? IndirectScalarAddress(ctx, *base.load, IndirectScalarOffset(ctx, *base.load, 0u))
+		        : GuestAddress(ctx, *base.load, mem);
+		base.entry[ctx.half]  = LoadPageEntry(state, address).second;
+		base.offset[ctx.half] = Binary(
+		    state, spv::OpBitwiseAnd, TypeU32(state),
+		    Unary(state, spv::OpUConvert, TypeU32(state), address),
+		    ConstantU32(state, static_cast<uint32_t>(BufferCache::CACHING_PAGESIZE - 1u)));
+		state.builder.AddName(base.entry[ctx.half], "page_entry");
+	}
+}
+
 void DefineGetBdaPointer(EmitterState& state) {
 	if (!state.program.info.uses_dma) {
 		return;
@@ -1745,22 +1938,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
 	EmitLabel(state, entry_label);
 
-	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
-	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
-	const auto packed   = Select(
-	    state, type, extended,
-	    Binary(state, spv::OpISub, type, address,
-	           ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase - LOWER_ADDRESS_SIZE)),
-	    address);
-	const auto page64        = Binary(state, spv::OpShiftRightLogical, type, packed,
-	                                  ConstantU32(state, BufferCache::CACHING_PAGEBITS));
-	const auto page          = Unary(state, spv::OpUConvert, TypeU32(state), page64);
-	const auto entry_pointer = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),
-	                          entry_pointer, state.bda_pagetable_variable, ConstantU32(state, 0),
-	                          page);
-	const auto entry = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+	const auto [page, entry] = LoadPageEntry(state, address);
 	const auto unbacked =
 	    Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
 	const auto fault_label = state.builder.AllocateId();
@@ -2044,10 +2222,11 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	else if (shared_components > 1u)
 		value = LoadWideShared(ctx, inst, shared_components);
 	else if (mem.kind == IR::ResourceKind::ScalarAddress)
-		value = LoadBdaDword(ctx, GuestAddress(ctx, inst, mem));
+		value = LoadTranslatedDword(
+		    ctx, LookUpNearBase(ctx, inst, GuestAddress(ctx, inst, mem), mem.offset & ~3u), false);
 	else if (address_info.access == IR::AddressAccess::Read &&
 	         mem.kind != IR::ResourceKind::Scratch)
-		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
+		value = LoadBda(ctx, inst, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
 		                address_info.data_bits, mem.coherent);
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
@@ -2163,13 +2342,28 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
 }
 
+// Whether `ready` holds for the count and for everything the descriptors of a walk's loads need.
+template <class Ready>
+static bool MeshWalkInputs(ValueEmitContext& ctx, const MeshWalk& walk, const Ready& ready) {
+	const auto descriptor_ready = [&](const IR::Inst* load) {
+		const auto& mem    = ctx.Memory(*load);
+		const auto& handle = *load->Arg(0).ResolveInstruction();
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+			return ready(handle.Arg(0)) && ready(handle.Arg(1)) && ready(handle.Arg(2)) &&
+			       ready(handle.Arg(3));
+		}
+		return ctx.state.program.info.buffers[mem.resource].indirect_root != mem.resource ||
+		       ready(handle.Arg(0));
+	};
+	return ready(walk.bound->Arg(1)) && std::ranges::all_of(walk.indices, descriptor_ready) &&
+	       std::ranges::all_of(walk.vertices, descriptor_ready);
+}
+
 void FindMeshWalks(ValueEmitContext& ctx) {
 	using Op            = IR::ValueOpcode;
 	auto&       state   = ctx.state;
 	const auto& program = state.program;
-	if (program.shader_hash != 0x9ef8d7490c3c2086ull && program.shader_hash != 0x2c38c3b24c35f102ull) {
-		return;
-	}
+	if (!PlacesMeshParticles(program.shader_hash)) return;
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, state.input_info);
 	if (workgroup == nullptr || program.dispatcher_fallback ||
 	    InputVariableForKind(state, IR::StageInputKind::LocalInvocationIndex) == 0u) {
@@ -2272,7 +2466,21 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 		       walk.preheader->terminator.loop_header ||
 		       walk.preheader->terminator.kind != CFG::TerminatorKind::Branch;
 	});
-	if (state.mesh_walks.empty()) return;
+	// All four walks or none: a shader with another shape stays exactly as it was.
+	const auto place = [&](const IR::Block* block) {
+		return std::ranges::find(program.blocks, block) - program.blocks.begin();
+	};
+	const auto known_before_loop = [&](const MeshWalk& walk) {
+		const auto end = place(walk.preheader);
+		return MeshWalkInputs(ctx, walk, [&](IR::Value value) {
+			const auto* inst = instruction(value);
+			return inst == nullptr || place(inst->Parent()) <= end;
+		});
+	};
+	if (state.mesh_walks.size() != 4u || !std::ranges::all_of(state.mesh_walks, known_before_loop)) {
+		state.mesh_walks.clear();
+		return;
+	}
 	state.mesh_walk_table = state.builder.DefineGlobalVariable(
 	    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup,
 	                        state.mesh_walk_capacity * MeshWalkTriangleDwords),
@@ -2287,17 +2495,6 @@ void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block) {
 		value = value.Resolve();
 		return value.IsImmediate() || value.ResolveInstruction()->Definition(0) != 0u;
 	};
-	// What the descriptor of a load needs is known before the loop.
-	const auto descriptor_ready = [&](const IR::Inst* load) {
-		const auto& mem    = ctx.Memory(*load);
-		const auto& handle = *load->Arg(0).ResolveInstruction();
-		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
-			return ready(handle.Arg(0)) && ready(handle.Arg(1)) && ready(handle.Arg(2)) &&
-			       ready(handle.Arg(3));
-		}
-		return state.program.info.buffers[mem.resource].indirect_root != mem.resource ||
-		       ready(handle.Arg(0));
-	};
 	const auto u32     = TypeU32(state);
 	const auto barrier = [&]() {
 		state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
@@ -2306,11 +2503,7 @@ void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block) {
 		                                                 spv::MemorySemanticsWorkgroupMemoryMask));
 	};
 	for (auto& walk: state.mesh_walks) {
-		if (walk.preheader != block || !ready(walk.bound->Arg(1)) ||
-		    !std::ranges::all_of(walk.indices, descriptor_ready) ||
-		    !std::ranges::all_of(walk.vertices, descriptor_ready)) {
-			continue;
-		}
+		if (walk.preheader != block || !MeshWalkInputs(ctx, walk, ready)) continue;
 		auto limit = EmitUMin32(state, ctx.Arg(*walk.bound, 1),
 		                        ConstantU32(state, state.mesh_walk_capacity));
 		const auto drop_if_thread_id = [&](const IR::Inst* load) {

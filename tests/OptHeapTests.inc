@@ -290,6 +290,26 @@
               filtered[32] != other && renewed({filtered[24], filtered[32], idle[24], idle[32]}, {}),
               "a remaining table's slot was not found");
 
+      // A full heap waits for the GPU and uses the elements again that the same table just released.
+      constexpr uint32_t many = 90;
+      bool filled = false;
+      for (const uint32_t first : {50u, 140u, 50u}) {
+        for (uint32_t i = 0; i < many; ++i) write(second_table, 100u + i, descriptor(first + i));
+        Require(name, "full heap", acquire(sampled, second_table), "a table was declined");
+        draw();
+        if (!filled) ImageHeapTestAccess::Fill(heap);
+        filled = true;
+        const auto &slots = ImageHeapTestAccess::Slots(heap, 1u);
+        for (uint32_t i = 0; i < many; ++i) {
+          const auto slot = slots[(100u + i) * 8u];
+          Require(name, "elements used again",
+                  ImageHeapTestAccess::ImageOf(heap, slot) &&
+                      ImageHeapTestAccess::Element(heap, slot).key.value.dwords == descriptor(first + i) &&
+                      ImageHeapTestAccess::ElementCount(heap) <= ImageHeapTestAccess::Capacity(heap),
+                  "a full heap grew, or a slot selects another descriptor's image");
+        }
+      }
+
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       device.destroyPipelineLayout(layout, nullptr);

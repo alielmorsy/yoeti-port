@@ -135,6 +135,12 @@ bool Enabled() {
 	return g_module != nullptr;
 }
 
+bool IsKnownError(const char* vuid, std::string_view message) {
+	return Enabled() && vuid != nullptr &&
+	       std::string_view(vuid) == "VUID-vkCmdDispatch-OpImageWrite-08795" &&
+	       message.find("\"rw_output\"") != std::string_view::npos;
+}
+
 Context* CreateContext(const Creation& creation) {
 	if (ffxApiGetSurfaceFormatVK(creation.format) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
 		Warn(fmt::format("unknown picture format {}", static_cast<int>(creation.format)));

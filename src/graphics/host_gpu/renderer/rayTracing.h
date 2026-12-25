@@ -29,10 +29,14 @@ public:
 	~RayTracing();
 	KYTY_CLASS_NO_COPY(RayTracing);
 
+	// Instances a walk may take over itself while the others are traced.
+	static constexpr uint32_t MaxLeft = 32;
+
 	// Records the mirror of the guest TLAS header at `tlas`. Returns the device address of its
 	// context {u32 valid, u32 guest instance count, u32, u64 TLAS address at +16, u64 guest
-	// instance array at +24}, valid once every visible instance has a mirror of its pair as the
-	// guest holds it at the dispatch. New or changed BVHs get mirrors a few readbacks later; a
+	// instance array at +24, u32 count at +32 and slots at +48 of the instances left to the walk},
+	// valid once every visible instance has a mirror of its pair as the guest holds it at the
+	// dispatch; up to MaxLeft that have none are left to the walks that can take them. New or changed BVHs get mirrors a few readbacks later; a
 	// call made while every readback area is in flight waits for one if none holds its TLAS, and
 	// otherwise reads nothing back. Instance i has custom index i and SBT offset equal to the first
 	// prim record of its range, so a hit's record is that plus the primitive. The context and the
@@ -99,7 +103,8 @@ private:
 	struct Tlas {
 		Structure               structure;
 		std::unique_ptr<Buffer> instances;
-		uint32_t                instance_slots = 64;
+		uint32_t                instance_slots = 64; // Of the guest.
+		uint32_t                capacity       = 64; // Visible instances the structure takes.
 		bool                    used           = true; // Since the last eviction pass.
 	};
 
@@ -137,6 +142,7 @@ private:
 	vk::Pipeline                                      m_pipeline          = nullptr;
 	uint64_t                                          m_scratch_alignment = 0;
 	uint64_t                                          m_max_instances     = 0;
+	size_t                                            m_held_back = 0; // Tests: pairs not used.
 	std::vector<Blas>                                 m_blases;
 	std::map<uint64_t, uint32_t>                      m_blas_index;
 	std::vector<Pair>                                 m_pairs;

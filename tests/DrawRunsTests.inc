@@ -8,15 +8,20 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
     bool written;
   };
   // Finite, null, open until the memory ends, and open until a table that the other stage read.
-  const std::array<Case, 4> cases{{{base + 0x100, 16, 8, true}, {0, 16, 8, false},
-                                   {base + size - 0x1000, 0, all, false}, {base + 0x2000, 0, all, true}}};
+  // Then what a slot the game did not fill may hold: a finite range at an address no guest memory can
+  // have, and an open and an oversized one where nothing is mapped. Those bind nothing.
+  const std::array<Case, 7> cases{{{base + 0x100, 16, 8, true}, {0, 16, 8, false},
+                                   {base + size - 0x1000, 0, all, false}, {base + 0x2000, 0, all, true},
+                                   {0x0000012345678900ull, 0, 100, true},
+                                   {base + size + 0x1000, 0, all, false},
+                                   {base + size + 0x1000, 0x100, 0x800000, false}}};
   ShaderModule module, other;
   ResourceSnapshot resources, other_resources;
-  module.info.bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] = 4;
+  module.info.bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] = cases.size();
   for (u32 i = 0; i < cases.size(); ++i) {
     const auto &value = cases[i];
     BufferResource resource;
-    resource.descriptor_index = 3u - i;
+    resource.descriptor_index = static_cast<u32>(cases.size()) - 1u - i;
     resource.written = value.written;
     module.info.info.buffers.push_back(resource);
     resources.buffers.push_back({.dwords = {static_cast<u32>(value.address),
@@ -31,8 +36,8 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
   std::vector<ShaderBufferRange> ranges{{1, 1}};
   DescribeBuffers(graphics, stages, stage, ranges);
   Require(name, "buffer ranges",
-          ranges == std::vector<ShaderBufferRange>{{base + 0x2000, 0x1000}, {base + size - 0x1000, 0x1000},
-                                                   {}, {base + 0x100, 0x80}},
+          ranges == std::vector<ShaderBufferRange>{{}, {}, {}, {base + 0x2000, 0x1000},
+                                                   {base + size - 0x1000, 0x1000}, {}, {base + 0x100, 0x80}},
           "a buffer range is wrong");
   DescribeBuffers(graphics, stages, reader, ranges);
   Require(name, "no buffers", ranges.empty(), "a stage without buffers got ranges");
@@ -261,11 +266,183 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
         runs->Done();
       }
       ahead->End(true);
+
+      // Indices that the GPU wrote right before the draw, on a page whose close still waits, and that
+      // the GPU thread reads itself: 8-bit ones, and those it searches for an unusual restart index.
+      // Guest memory holds indices that draw nothing, and the restart index.
+      auto &pages = context.GetPageManager();
+      auto &cache = context.GetBufferCache();
+      pages.HoldLateCloses(true);
+      const auto draw_indices = [&](uint64_t offset, std::array<u32, 2> stale, std::array<u32, 2> written,
+                                    Prospero::IndexType type, u32 table) {
+        const auto address = base + offset;
+        std::memcpy(reinterpret_cast<void *>(address), stale.data(), sizeof(stale));
+        const auto words = color(table, true);
+        std::memcpy(reinterpret_cast<void *>(tables + table * step), words.data(), sizeof(words));
+        processor.GetShCtx().SetPsUserSgpr(0, static_cast<u32>(tables + table * step));
+        processor.GetShCtx().SetPsUserSgpr(1, static_cast<u32>((tables + table * step) >> 32u));
+        (void)cache.ObtainBuffer(address, sizeof(written), true);
+        for (u32 i = 0; i < written.size(); ++i) cache.FillBuffer(address + i * 4u, 4, written[i], false);
+        const bool late = pages.AwaitsClose(address, sizeof(written));
+        (void)RenderExecutorTestAccess::DrawIndex(
+            context.GetRenderExecutor(), context.GetCommandScheduler().Current(),
+            {.index_count = 3, .index_addr = reinterpret_cast<const void *>(address), .instance_count = 1,
+             .index_type_and_size = static_cast<u32>(type)});
+        const auto shown = vulkan.ReadCachedTexel(name, context, resolved.image_id, {}, {side, side, 1});
+        std::array<std::array<u32, 4>, side * side> wanted;
+        wanted.fill(words);
+        Require(name, "indices written by the GPU",
+                std::memcmp(shown.data(), wanted.data(), sizeof(wanted)) == 0,
+                "a draw took the indices from before a GPU write");
+        return late;
+      };
+      registers.SetGenericScissor(0, 0, side, side, false);
+      const bool bytes = draw_indices(0x40000, {0, 0}, {0x00020100, 0}, Prospero::IndexType::kIndex8, 20);
+      registers.SetPrimitiveResetIndex(7);
+      processor.GetUcfg().SetPrimitiveResetControl(1);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriStrip);
+      const bool strip = draw_indices(0x42000, {0x00070007, 0x00070007}, {0x00010000, 0x00020002},
+                                      Prospero::IndexType::kIndex16, 21);
+      pages.HoldLateCloses(false);
+      const char *setting = std::getenv("KYTY_LATE_CLOSES");
+      Require(name, "late index pages", (bytes && strip) || (setting != nullptr && setting[0] == '0'),
+              "the pages of the indices did not wait, so nothing was tested");
     });
   }
   std::printf("%s: other threads prepared %llu of %u stages\n", name,
               static_cast<unsigned long long>(by_threads), rounds * count * 2);
   Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
+
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Dispatches that other threads prepare, more than one run holds. Each stores its own word through a
+// descriptor of its own. In the last round one dispatch stores to the descriptor of a later one of the
+// same run, which was prepared before that store was recorded and has to follow the new address.
+void CheckDispatchRuns(VulkanHarness &vulkan) {
+  constexpr const char *name = "DispatchRuns";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
+  constexpr uint64_t lists = base + 0x10000, tables = base + 0x80000, output = base + 0x100000;
+  constexpr u32 count = 150, rounds = 12, writer = 20, redirected = 100, spare = count;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+
+  // s_load_dwordx4 s[4:7], s[0:1]; stores s2 there.
+  static const auto code = [] {
+    std::vector<u32> words{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeVop1(0x01, 1, 2),
+                           EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+    AppendEnd(&words);
+    return words;
+  }();
+  std::memcpy(reinterpret_cast<void *>(base), code.data(), code.size() * sizeof(u32));
+  ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  const auto target = [](u32 i) { return output + i * step; };
+  auto &prepared = PerfDiag::GetStats().dispatches_prepared;
+  prepared = 0;
+  for (u32 round = 0; round < rounds; ++round) {
+    const bool last = round + 1 == rounds;
+    const auto value = [&](u32 i) {
+      return last && i == writer ? static_cast<u32>(target(spare)) : round * 1000u + i + 1u;
+    };
+    std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                          static_cast<u32>(base >> 8u), static_cast<u32>(base >> 40u),
+                          KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 3u << 1u};
+    std::vector<u32> descriptors(count * step / sizeof(u32));
+    for (u32 i = 0; i < count; ++i) {
+      const auto at = last && i == writer ? tables + redirected * step : target(i);
+      auto *words = descriptors.data() + i * step / sizeof(u32);
+      words[0] = static_cast<u32>(at);
+      words[1] = static_cast<u32>(at >> 32u);
+      words[2] = 4;
+      words[3] = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      const auto table = tables + i * step;
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
+                               static_cast<u32>(table), static_cast<u32>(table >> 32u), value(i),
+                               KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+    }
+    context.GetGpu().SendCommandSync([&] {
+      std::memcpy(reinterpret_cast<void *>(tables), descriptors.data(), descriptors.size() * sizeof(u32));
+      std::memcpy(reinterpret_cast<void *>(lists), list.data(), list.size() * sizeof(u32));
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 3});
+      const std::span commands{reinterpret_cast<const u32 *>(lists), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      const auto start = std::chrono::steady_clock::now();
+      while (ahead->TakeCounts().lists == 0 &&
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        std::this_thread::yield();
+      }
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets");
+      ahead->End(true);
+      Require(name, "run end", runs->Empty(), "a list ended with dispatches that were not recorded");
+      runs->CollectCounts();
+      auto &cache = context.GetBufferCache();
+      std::vector<u32> actual((count + 1) * step / sizeof(u32));
+      cache.ReadMemory(output, actual.size() * sizeof(u32));
+      Require(name, "readback",
+              LibKernel::Memory::TryReadBacking(output, actual.data(), actual.size() * sizeof(u32)),
+              "the output could not be read back");
+      for (u32 i = 0; i <= count; ++i) {
+        // What the writer and the redirected dispatch stored in the round before is still there.
+        const bool elsewhere = last && (i == writer || i == redirected);
+        const u32 expected = i == spare ? (last ? value(redirected) : 0u)
+                             : elsewhere ? (round - 1u) * 1000u + i + 1u : value(i);
+        const auto got = actual[i * step / sizeof(u32)];
+        Require(name, "stored words", got == expected,
+                "round " + std::to_string(round) + " dispatch " + std::to_string(i) + " expected " +
+                    Hex(expected) + ", got " + Hex(got));
+      }
+    });
+  }
+  const auto by_threads = prepared.load();
+  std::printf("%s: other threads prepared %llu of %u dispatches\n", name,
+              static_cast<unsigned long long>(by_threads), rounds * count);
+  Require(name, "use", g_dispatch_runs == 0 ? by_threads == 0 : by_threads > rounds * count / 4,
+          "other threads prepared hardly any dispatch, or did with the runs off");
+  Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
+          "a prepared dispatch differs from one prepared in order");
 
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);

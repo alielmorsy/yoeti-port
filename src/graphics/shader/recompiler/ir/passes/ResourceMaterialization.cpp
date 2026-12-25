@@ -1715,6 +1715,7 @@ bool ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
 	} heap;
 	if (runtime.image_heap != nullptr) runtime.image_heap = &heap;
 	t_srt_readbacks.missing = &missing;
+	t_srt_readbacks.uses    = 0;
 	const bool good         = MaterializeResources(program, runtime, snapshot, specialization);
 	t_srt_readbacks.missing = nullptr;
 	return good && !heap.asked && missing.empty();
@@ -1752,6 +1753,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				const auto size = runtime.indirect_group_size[axis];
+				workgroup_counts[axis] = workgroup_counts[axis] / size + (workgroup_counts[axis] % size != 0u);
+			}
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}

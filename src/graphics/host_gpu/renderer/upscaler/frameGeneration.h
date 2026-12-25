@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 // AMD's frame generation (optical flow and interpolation) from the FidelityFX DLLs, without AMD's
 // swapchain: the presenter shows the pictures itself.
@@ -52,6 +53,10 @@ void Init(vk::PhysicalDevice physical_device, vk::Device device,
 // Call after every context is released and before the device is destroyed.
 void               Shutdown();
 [[nodiscard]] bool Enabled();
+
+// True for the one validation error that AMD's shaders are known to cause: they write three of the
+// output's four components. Only its alpha is undefined then, and presenting ignores that.
+[[nodiscard]] bool IsKnownError(const char* vuid, std::string_view message);
 
 // The images are in GENERAL. `id` counts the pictures given to Interpolate, from 1. AMD's backend
 // destroys the image views of a call (Prepare or Interpolate) at the end of the third one after it,

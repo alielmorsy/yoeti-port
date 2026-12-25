@@ -617,6 +617,96 @@ void TestStopAndOvertaking() {
 	Check(Await(second).cut_lists == 1u && Guest::slow_reads < 1000u, "a finished list was read on");
 }
 
+// A called buffer the guest fills only after the submission. The helper leaves the list there; once the
+// GPU thread gets there, the helper reads on from its place, with its registers.
+void TestResume() {
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	constexpr uint32_t Before = 4, Calls = 8, After = 200;
+	Commands           called {OtherAt}, list {ListAt};
+	for (uint32_t i = 0; i < Calls; ++i) called.Dispatch(); // With the registers of the caller.
+	for (uint32_t i = 0; i < Before; ++i) {
+		list.Compute(ShaderA, Table(i));
+		list.Dispatch();
+	}
+	list.Buffer(called, false);
+	const auto behind = list.words.size();
+	for (uint32_t i = 0; i < After; ++i) {
+		list.Compute(ShaderA, Table(i % 64u));
+		list.Dispatch();
+	}
+	Guest::Write(OtherAt, std::array {0x12345678u});
+	const auto commands  = list.Store();
+	const auto submitted = ahead.Submit(0, commands);
+	auto       counts    = Await(ahead);
+	Check(counts.read == Before && counts.cut_lists == 1u, "an unwritten buffer did not end the list");
+
+	const auto rest = called.Store();
+	ahead.Begin(submitted.get());
+	Taken taken;
+	for (uint32_t i = 0; i < Before; ++i) {
+		Check(!ahead.NextPacket(list.work[i], Pm4::IT_DISPATCH_DIRECT), "a list was resumed too early");
+		Check(Take(ahead, plan, ShaderA, Table(i), taken), "a result from before the gap was lost");
+	}
+	Check(ahead.NextPacket(called.work[0], Pm4::IT_DISPATCH_DIRECT), "a list left early was not resumed");
+	const auto table = Table(Before - 1u);
+	ahead.Resume({rest, commands.subspan(behind)},
+	             {{Pm4::COMPUTE_PGM_LO, static_cast<uint32_t>(ShaderA >> 8u)},
+	              {Pm4::COMPUTE_PGM_LO + 1u, static_cast<uint32_t>(ShaderA >> 40u)},
+	              {Pm4::COMPUTE_PGM_RSRC2, 2u << 1u},
+	              {Pm4::COMPUTE_USER_DATA_0, static_cast<uint32_t>(table)},
+	              {Pm4::COMPUTE_USER_DATA_0 + 1u, static_cast<uint32_t>(table >> 32u)}},
+	             0);
+	counts = Await(ahead);
+	Check(counts.read + counts.passed == Calls + After && counts.passed <= 8u && counts.cut_lists == 0u,
+	      "a resumed list was not read to its end");
+	const auto passed = counts.passed;
+	Check(Take(ahead, plan, ShaderA, table, taken) == (passed == 0u), "a passed dispatch has a result");
+	for (uint32_t i = 1; i < Calls + After; ++i) {
+		const bool inside = i < Calls;
+		Check(!ahead.NextPacket(inside ? called.work[i] : list.work[Before + i - Calls],
+		                        Pm4::IT_DISPATCH_DIRECT),
+		      "a list read to its end was resumed");
+		Check(Take(ahead, plan, ShaderA, inside ? table : Table((i - Calls) % 64u), taken) == (i >= passed),
+		      "a result of a resumed list was not used");
+	}
+	ahead.End(true);
+}
+
+// A register list in memory that is not the guest's own, as constant ones of the game's image are.
+void TestHostRegisterList() {
+	Guest::Reset();
+	StoreTables();
+	const auto plan   = TablePlan(ShaderType::Compute);
+	auto       memory = TestMemory;
+	static const std::array<uint32_t, 4> pairs {
+	    Pm4::COMPUTE_USER_DATA_0, static_cast<uint32_t>(Table(5)),
+	    Pm4::COMPUTE_USER_DATA_0 + 1u, static_cast<uint32_t>(Table(5) >> 32u)};
+	constexpr uint64_t Host = 0x7000000000ull;
+	memory.read_host = +[](uint64_t address, void* data, uint64_t size) {
+		if (address != Host || size != sizeof(pairs)) return false;
+		std::memcpy(data, pairs.data(), size);
+		return true;
+	};
+	TableReadAhead ahead(memory, false);
+	Learn(ahead, plan, ShaderA);
+	Commands commands {ListAt};
+	commands.Compute(ShaderA, Table(4));
+	commands.Packet(Pm4::IT_SET_SH_REG_INDIRECT,
+	                {static_cast<uint32_t>(Host), static_cast<uint32_t>(Host >> 32u), 0u, 2u});
+	commands.Dispatch();
+	const auto list = ahead.Submit(0, commands.Store());
+	Check(Await(ahead).cut_lists == 0u, "a register list outside guest memory ended the list");
+	ahead.Begin(list.get());
+	ahead.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+	Taken taken;
+	Check(Take(ahead, plan, ShaderA, Table(5), taken), "a register list outside guest memory was not used");
+	ahead.End(true);
+}
+
 // Words on pages that kept their stamp are not compared; all others are, whatever the reason.
 void TestStampedPages(bool check) {
 	Guest::Reset();
@@ -759,7 +849,8 @@ void TestTakenAhead() {
 			Check(hashes[i] == IR::HashSpecialization(results[i].specialization), "a thread got another variant's hash");
 			auto& read = reads[i];
 			Check(ahead.Holds(read) == (i != 20u), "GPU-written words held, or others did not");
-			Check(read.open.empty() == (i != 20u), "the words the GPU may have written were not kept apart");
+			Check(read.open.empty() == (Guest::Stamp(Table(i)) != 0),
+			      "the words without a stamp were not kept, or others were");
 			if (i == 20u) {
 				open++;
 				Guest::gpu_written = 0; // Another word of the page only.
@@ -808,6 +899,49 @@ void TestTakenAhead() {
 	          Take(checked, plan, ShaderA, Table(0), mine),
 	      "a result was taken unchecked in check mode");
 	checked.End(true);
+}
+
+// Words that a thread took from a page without a stamp are compared again when they are used: all of a
+// table, and the part of one that ends on such a page.
+void TestTakenWithoutStamp() {
+	constexpr uint64_t page = OtherAt + 0x1000u;
+	for (const uint64_t table: {page + 0x100u, page - 8u}) {
+		Guest::Reset();
+		Guest::StampOf(page - 8u) = 1u;
+		const std::array descriptor {0x1000u, 0u, 16u, 0u};
+		Guest::Write(table, descriptor);
+		const auto        plan = TablePlan(ShaderType::Compute);
+		std::shared_mutex readers;
+		TableReadAhead    ahead(StampedMemory, false, &readers);
+		Learn(ahead, plan, ShaderA);
+		Commands commands {ListAt};
+		commands.Compute(ShaderA, table);
+		commands.Dispatch();
+		const auto list = ahead.Submit(0, commands.Store());
+		Check(Await(ahead).read == 1u, "the table was not read");
+		ahead.Begin(list.get());
+		ahead.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+		const std::array user_data {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u)};
+		constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+		auto runtime             = DirectRuntime(user_data, ShaderA);
+		runtime.workgroup_counts = groups;
+		TableReadAhead::Taker  taker;
+		TableReadAhead::Origin read;
+		Taken                  taken;
+		{
+			const std::shared_lock lock {readers};
+			Check(ahead.TakeAhead(ahead.Here(), taker, plan, runtime, taken.resources,
+			                      taken.specialization, read),
+			      "a table without a stamp was not taken");
+		}
+		Check(read.held.empty() == (table > page), "the part with a stamp was not kept by its stamp");
+		Check(ahead.Holds(read), "an unchanged table did not hold");
+		Guest::Write(table + 8u, std::array {17u});
+		Check(!ahead.Holds(read), "a change without a stamp was not noticed");
+		Guest::Write(table + 8u, std::array {16u});
+		Check(ahead.Holds(read), "a table that reads the same did not hold");
+		ahead.End(true);
+	}
 }
 
 // In a list the GPU thread is already working on, the next few dispatches are left to it.
@@ -1088,8 +1222,11 @@ int main() {
 	TestBadMemory();
 	TestPackets();
 	TestStopAndOvertaking();
+	TestResume();
+	TestHostRegisterList();
 	TestLead();
 	TestTakenAhead();
+	TestTakenWithoutStamp();
 	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestRoom();

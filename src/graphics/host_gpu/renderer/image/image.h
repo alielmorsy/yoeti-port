@@ -106,12 +106,16 @@ public:
 		m_maybe_cpu_dirty    = false;
 		m_gpu_modified       = false;
 		m_buffer_modified    = false;
+		m_filled             = false;
 	}
 
 	void RefreshComplete() {
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
+		m_filled          = true;
 	}
+	// Whether it held contents before, for the diagnostics.
+	[[nodiscard]] bool WasFilled() const noexcept { return m_filled; }
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
 	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
@@ -215,6 +219,7 @@ private:
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
+	bool              m_filled          = false;
 };
 
 namespace ImageOps {

@@ -4,7 +4,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
+#include <cstdlib>
 #include <ctime>
+#include <fmt/format.h>
 #include <memory>
 #include <thread>
 #include <tuple>
@@ -76,6 +78,8 @@ static const CoreReservation& GetCoreReservation() {
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 // IWYU pragma: no_include <winbase.h>
 
 #include <bitset>
@@ -194,6 +198,31 @@ void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
 #ifdef __linux__
 	GetCoreReservation();
+#endif
+}
+
+std::string Thread::KeepProcessAwake() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const char* env = std::getenv("KYTY_TIMER_REQUEST"); env != nullptr && env[0] == '0') {
+		return "Windows: timers and display left alone (KYTY_TIMER_REQUEST=0)";
+	}
+	// Timed waits end on the system's timer steps: 15.6 ms unless a process asks for less. Windows 11
+	// drops that request while the window cannot be seen, such as with the display switched off.
+	const bool timer = timeBeginPeriod(1) == TIMERR_NOERROR;
+	PROCESS_POWER_THROTTLING_STATE throttling {};
+	throttling.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | 0x4u; // IGNORE_TIMER_RESOLUTION
+	bool kept = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling,
+	                                  sizeof(throttling)) != 0;
+	if (!kept) { // Before Windows 11, which has no such flag and always honors the request.
+		throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+		kept = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling,
+		                             sizeof(throttling)) != 0;
+	}
+	const bool awake = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0;
+	return fmt::format("Windows: 1 ms timer {}, never throttled {}, display kept on {}", timer, kept, awake);
+#else
+	return {};
 #endif
 }
 

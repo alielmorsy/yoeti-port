@@ -772,7 +772,20 @@ uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	return EmitShaderDataDwordLoad(ctx.state, start + inst.Arg(0).U32());
+	auto&      state = ctx.state;
+	const auto axis  = inst.Arg(0).U32();
+	if (LoadsThreadCounts(state)) {
+		const auto counts  = PackU64(state, EmitShaderDataDwordLoad(state, start),
+		                             EmitShaderDataDwordLoad(state, start + 1u));
+		const auto address = Binary(state, spv::OpIAdd, TypeU64(state), counts,
+		                            ConstantU64(state, axis * sizeof(uint32_t)));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+		const auto value   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
+		                          spv::MemoryAccessAlignedMask, uint32_t {sizeof(uint32_t)});
+		return value;
+	}
+	return EmitShaderDataDwordLoad(state, start + axis);
 }
 
 uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {

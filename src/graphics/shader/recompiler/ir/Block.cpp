@@ -37,6 +37,16 @@ void Block::AddBranch(Block* block) {
 	block->predecessors.push_back(this);
 }
 
+void Block::Detour(Block* target, Block* first, Block* last) {
+	const auto to   = std::ranges::find(successors, target);
+	const auto from = std::ranges::find(target->predecessors, this);
+	EXIT_IF(to == successors.end() || from == target->predecessors.end());
+	*to   = first;
+	*from = last;
+	first->predecessors.push_back(this);
+	last->successors.push_back(target);
+}
+
 Block::InstructionList& Block::Instructions() {
 	return instructions;
 }

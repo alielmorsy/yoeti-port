@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <fmt/format.h>
 #include <iterator>
 #include <xxhash.h>
 
@@ -439,6 +441,7 @@ void ImageHeap::Retire() {
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
 	std::erase_if(m_held, released);
 	std::erase_if(m_dcc, released);
+	std::erase_if(m_pending, released); // Left by a draw that ended after its discovery.
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
 	m_released.clear();
@@ -468,6 +471,7 @@ void ImageHeap::ForEachChanged(Fn&& fn) {
 void ImageHeap::Repoint() {
 	for (const auto index: m_marked) [[unlikely]] {
 		const auto element = m_elements[index]; // Intern may grow m_elements.
+		if (element.state == State::Live) continue; // Listed twice, freed and used again.
 		while (m_elements[index].first.view != nullptr) {
 			const auto [view, probe] = m_elements[index].first;
 			if (element.state == State::Buried) {
@@ -504,15 +508,39 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 	return current;
 }
 
-uint32_t ImageHeap::Allocate() {
+// Frees the elements the GPU is done with. On a full heap waits for it, for those that this draw's
+// discovery released as well: their slots are uploaded again before anything reads them.
+void ImageHeap::Reclaim(bool wait) {
 	auto& scheduler = m_context.GetCommandScheduler();
+	if (wait) {
+		Retire();
+		if (m_retired.empty()) return;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "GPU: image heap full, {} images in use, waits for the GPU to free {}\n",
+		    m_elements.size() - m_retired.size(), m_retired.size()));
+		scheduler.Wait(m_retired.back().first);
+	}
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
 		m_free.push_back(m_retired.front().second);
 		m_retired.pop_front();
 	}
+}
+
+uint32_t ImageHeap::Allocate() {
+	Reclaim(false);
+	const bool full = m_elements.size() >= m_capacity;
+	if (m_free.empty() && full) [[unlikely]] Reclaim(true);
 	if (m_free.empty()) {
-		if (m_elements.size() == IR::ImageHeapCapacity) {
-			EXIT("image heaps exceed %u resident images\n", IR::ImageHeapCapacity);
+		if (full) {
+			size_t views = 0, probes = 0;
+			for (const auto& memory: m_memories) {
+				views += memory->views.size();
+				for (const auto& view: memory->views) probes += view->count;
+			}
+			EXIT("image heaps exceed %u resident images: tables=%zu views=%zu probes=%zu listed=%zu "
+			     "released=%zu retired=%zu\n",
+			     m_capacity, m_memories.size(), views, probes, m_index.size(), m_released.size(),
+			     m_retired.size());
 		}
 		m_elements.emplace_back();
 		return static_cast<uint32_t>(m_elements.size() - 1u);
@@ -739,6 +767,8 @@ void ImageHeap::RunGarbageCollector() {
 		Drop(*memory);
 		return true;
 	});
+	// No draw may follow for a while, as on a loading screen, and the next one needs the elements.
+	Retire();
 	m_suspend_draw = m_draw;
 }
 

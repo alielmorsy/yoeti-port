@@ -351,6 +351,9 @@ void                  EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::In
 uint32_t              EmitRayQueryProceed(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryCandidate(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryCandidateInstance(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryLeft(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryLeftSlot(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitRayQueryCandidateIndex(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryCandidateFrontFace(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitRayQueryConfirm(ValueEmitContext& ctx, const IR::Inst& inst);
 inline constexpr auto EmitImageQueryDimensions = EmitImage;

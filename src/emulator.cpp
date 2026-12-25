@@ -180,6 +180,9 @@ void Run(const RunOptions& options) {
 	Init(options.config, param_json, subsystems);
 
 	PrintSystemInfo();
+	if (const auto awake = Common::Thread::KeepProcessAwake(); !awake.empty()) {
+		Log::WriteToConsoleAndLog(awake + "\n");
+	}
 	std::string title_id;
 	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
 	if (title_id.empty()) {

@@ -20,9 +20,16 @@ namespace Libs::Graphics {
 
 class RenderContext;
 
-// A draw whose packet was read, but that is not recorded yet.
+struct DispatchArgs {
+	uint32_t groups[3] {};
+	uint32_t mode          = 0;
+	bool     async_compute = false;
+};
+using NotedArgs = std::variant<DrawIndexArgs, DrawAutoArgs, DispatchArgs>;
+
+// A draw or direct dispatch whose packet was read, but that is not recorded yet.
 struct NotedDraw {
-	std::variant<DrawIndexArgs, DrawAutoArgs> args;
+	NotedArgs                                 args;
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
 	// Registers of the draw. The context is that of an earlier draw while it does not change.
@@ -33,6 +40,7 @@ struct NotedDraw {
 	// What other threads found. The state is only filled if it is ready.
 	bool                                      ready = false;
 	DrawRenderState                           state;
+	ShaderComputeInputInfo                    compute; // Of a dispatch, instead of the state.
 	PipelineCache::DrawTables                 tables;
 	// Where the buffers of a ready state lie, which points to these.
 	std::vector<ShaderBufferRange>            vertex_stage_buffers;
@@ -44,6 +52,8 @@ struct NotedDraw {
 // them while it reads the packets, and other threads find their shaders and tables meanwhile. At the
 // first other packet the GPU thread records them in their order. A draw that no other thread has
 // begun, or that would change something shared, it does as if there were no run.
+// Dispatches make runs of their own: a draw would not notice what a dispatch noted before it writes
+// to its vertex tables.
 class DrawRuns {
 public:
 	static constexpr uint32_t MaxDraws = 128;
@@ -56,9 +66,10 @@ public:
 	[[nodiscard]] bool Empty() const noexcept { return m_added == m_recorded; }
 	[[nodiscard]] bool Full() const noexcept { return m_added - m_recorded == MaxDraws; }
 	// Notes a draw with the registers it has now. context_changed: since the last draw added.
-	void               Add(const std::variant<DrawIndexArgs, DrawAutoArgs>& args,
-	                       const TableReadAhead::Place& place, uint32_t opcode,
+	void               Add(const NotedArgs& args, const TableReadAhead::Place& place, uint32_t opcode,
 	                       const DrawRegisters& registers, bool context_changed);
+	// Whether the run is one of dispatches. Only while it is not empty.
+	[[nodiscard]] bool HoldsDispatches() const noexcept { return m_dispatches; }
 	// The next draw to record. It stays valid until Done.
 	[[nodiscard]] NotedDraw& Next();
 	void                Done() noexcept { m_recorded++; }
@@ -84,6 +95,7 @@ private:
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;
 	bool                                                m_waking   = false; // In this run.
+	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.
 	bool                                                m_describes = true;
 	alignas(64) std::atomic<uint64_t> m_published {0};

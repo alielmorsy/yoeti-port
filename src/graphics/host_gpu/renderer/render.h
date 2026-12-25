@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -15,8 +16,10 @@
 
 #include <algorithm>
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -292,10 +295,15 @@ public:
 	// and do nothing. The caller tries again once the host can read them.
 	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute,
-	                    std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
-	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	                    std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr,
+	                    NotedDraw* noted = nullptr);
+	// False without a dispatch: it counts threads and needs the counts on the CPU.
+	bool DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute,
 	                      std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
+	[[nodiscard]] bool NeedsCpuThreadCounts(uint64_t shader) const {
+		return m_cpu_thread_counts.contains(shader);
+	}
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
@@ -348,6 +356,10 @@ private:
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
 	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask);
+	// Whether an indirect draw can be left out: the host can read its records, none has vertices and
+	// instances, and all that recording it would do besides was done for the last draw.
+	[[nodiscard]] bool        DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
+	                                       bool indexed);
 	// Whether the last draw's pass goes on, so that AcquireRenderTargets would change nothing and
 	// give m_pass.rendering again; accesses the images as it does if so.
 	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer);
@@ -407,6 +419,11 @@ private:
 		RenderState rendering;
 	};
 
+	void CreateThreadCounts();
+	// Records the conversion of the thread counts at args into m_thread_counts.
+	void ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddress args,
+	                         const ShaderComputeInputInfo& input);
+
 	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
 	DrawTargets                           m_targets;
 	TargetRegisters                       m_target_registers;
@@ -419,6 +436,12 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	vk::PipelineLayout                    m_thread_counts_layout   = nullptr;
+	vk::Pipeline                          m_thread_counts_pipeline = nullptr;
+	// Group and thread counts of the indirect dispatch being recorded (gpu_thread_counts.comp).
+	std::unique_ptr<Buffer>               m_thread_counts;
+	// Shaders by address whose thread counts have to be read by the CPU.
+	std::unordered_set<uint64_t>          m_cpu_thread_counts;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	// Of the FSR3 frame being recorded; its images are what the game passed in.
 	std::optional<Pssr::Request>          m_fsr3_request;
@@ -429,6 +452,10 @@ private:
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;
 };
+
+// The group counts of a direct dispatch, which may count threads.
+void SetDispatchCounts(ShaderComputeInputInfo& input, const HW::ComputeShaderInfo& regs,
+                       const uint32_t (&counts)[3], uint32_t mode);
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,

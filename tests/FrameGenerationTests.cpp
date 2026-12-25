@@ -160,8 +160,10 @@ TEST(FrameGeneration, IsOffByDefault) {
 VKAPI_ATTR vk::Bool32 VKAPI_CALL
 CountError(vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT,
            const vk::DebugUtilsMessengerCallbackDataEXT* data, void* user) {
-	std::printf("validation: %s\n", data->pMessage);
-	++*static_cast<int*>(user);
+	if (!FrameGeneration::IsKnownError(data->pMessageIdName, data->pMessage)) {
+		std::printf("validation: %s\n", data->pMessage);
+		++*static_cast<int*>(user);
+	}
 	return VK_FALSE;
 }
 
@@ -253,8 +255,21 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 
 	// The features that vulkanWindow.cpp turns on for this library.
 	vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features,
-	                   vk::PhysicalDeviceVulkan13Features>
+	                   vk::PhysicalDeviceVulkan13Features,
+	                   vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>
 	    supported;
+	const std::array device_extensions {VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME};
+	const auto       available_extensions = EnumerateVulkan<vk::ExtensionProperties>(
+	    "device extensions", [&](uint32_t* count, vk::ExtensionProperties* values) {
+		    return physical.enumerateDeviceExtensionProperties(nullptr, count, values);
+	    });
+	const bool derivatives =
+	    std::ranges::any_of(available_extensions, [&](const vk::ExtensionProperties& extension) {
+		    return std::string_view(extension.extensionName.data()) == device_extensions[0];
+	    });
+	if (!derivatives) {
+		supported.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
+	}
 	physical.getFeatures2(&supported.get<vk::PhysicalDeviceFeatures2>());
 	const auto& core = supported.get<vk::PhysicalDeviceFeatures2>().features;
 	const auto& in12 = supported.get<vk::PhysicalDeviceVulkan12Features>();
@@ -263,10 +278,22 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	const vk::DeviceQueueCreateInfo queue_info {
 	    .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
 	vk::StructureChain<vk::DeviceCreateInfo, vk::PhysicalDeviceFeatures2,
-	                   vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features>
+	                   vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
+	                   vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>
 	    create;
-	create.get<vk::DeviceCreateInfo>().queueCreateInfoCount = 1;
-	create.get<vk::DeviceCreateInfo>().pQueueCreateInfos    = &queue_info;
+	auto& device_info                = create.get<vk::DeviceCreateInfo>();
+	device_info.queueCreateInfoCount = 1;
+	device_info.pQueueCreateInfos    = &queue_info;
+	if (derivatives) {
+		device_info.enabledExtensionCount   = 1;
+		device_info.ppEnabledExtensionNames = device_extensions.data();
+		auto& linear = create.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
+		linear.computeDerivativeGroupLinear =
+		    supported.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>()
+		        .computeDerivativeGroupLinear;
+	} else {
+		create.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
+	}
 	auto& features                                = create.get<vk::PhysicalDeviceFeatures2>().features;
 	features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
 	features.shaderStorageImageReadWithoutFormat  = core.shaderStorageImageReadWithoutFormat;

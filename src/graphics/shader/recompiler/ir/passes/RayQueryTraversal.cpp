@@ -139,7 +139,8 @@ struct Loop {
 struct Traversal: Loop {
 	Inst*                bvh    = nullptr;
 	Inst*                exec   = nullptr; // The intersection's lanes.
-	Inst*                extent = nullptr; // The closest committed t.
+	Inst*                extent = nullptr; // The closest committed t, or null in an any-hit walk.
+	Inst*                hit    = nullptr; // What an any-hit walk commits, as its lanes leave.
 	Inst*                vote   = nullptr; // The latch's vote on whether lanes go on.
 	std::vector<Inst*>   lanes;            // Phis that carry the voted lanes.
 	std::array<Value, 7> ray {};           // World origin xyz, direction xyz, t_max.
@@ -153,12 +154,20 @@ struct Traversal: Loop {
 	std::array<Inst*, 4>    instance {};
 	Inst*                   record = nullptr;
 	std::vector<Inst*>      scalar;
+	// The votes that enter the loads of the next prim record and instance in a walk over header
+	// format 10 instances, which carries an instance's index and shifted flags.
+	std::array<Inst*, 2>    votes {};
 	std::array<uint32_t, 2> tlas {};
 	uint32_t                cull_mask = 0;
 };
 
 Value Entry(const Loop& t, const Inst& phi) {
 	return phi.Arg(Incoming(phi, t.preheader));
+}
+
+// The constant a header phi starts from on the lanes that enter the loop, if any.
+std::optional<uint32_t> EntryImmediate(const Traversal& t, const Inst& phi) {
+	return Immediate(ResolveActiveU32(Entry(t, phi), Entry(t, *t.exec)));
 }
 
 Value Back(const Loop& t, const Inst& phi) {
@@ -205,7 +214,7 @@ bool MatchLoop(const Program& program, Inst& bvh, Value extent, Traversal& t) {
 	t.bvh    = &bvh;
 	t.exec   = HeaderPhi(t, bvh.Arg(2));
 	t.extent = HeaderPhi(t, extent);
-	if (t.exec == nullptr || t.extent == nullptr) return false;
+	if (t.exec == nullptr || (t.extent == nullptr && !Immediate(extent))) return false;
 
 	// The latch's code goes before the vote, which must follow what the back edge carries.
 	const auto lanes = Entry(t, *t.exec);
@@ -230,7 +239,8 @@ bool MatchLoop(const Program& program, Inst& bvh, Value extent, Traversal& t) {
 	    (t.latch->ImmPredecessors().size() != 1 || t.latch->ImmPredecessors()[0] != voting)) {
 		return false;
 	}
-	const auto* moved = Back(t, *t.extent).Resolve().TryInstruction();
+	const auto* moved =
+	    t.extent != nullptr ? Back(t, *t.extent).Resolve().TryInstruction() : nullptr;
 	for (auto it = Position(*t.vote); it != voting->end(); ++it) {
 		if (&*it == moved) return false;
 	}
@@ -405,6 +415,202 @@ bool Match(const Program& program, Inst& bvh, Traversal& t) {
 	return true;
 }
 
+// An any-hit walk keeps record word 1 of the hit a lane accepts, from ~0, and the lane leaves: what
+// goes on holds the inverse of the select's condition.
+bool MatchAnyHit(Traversal& t) {
+	Value taken;
+	for (auto& phi: *t.header) {
+		if (phi.GetOpcode() != ValueOpcode::Phi || phi.GetType() != Type::U32 ||
+		    &phi == t.state[1] || EntryImmediate(t, phi) != ~0u) {
+			continue;
+		}
+		std::unordered_set<const Inst*> values;
+		Collect(Back(t, phi), t.header, values);
+		for (const auto* value: values) {
+			if (value->GetOpcode() != ValueOpcode::SelectU32 ||
+			    value->Arg(1).Resolve() != Value(t.state[1])) {
+				continue;
+			}
+			if (t.hit != nullptr) return false;
+			t.hit = &phi;
+			taken = value->Arg(0).Resolve();
+		}
+	}
+	if (t.hit == nullptr) return false;
+	std::unordered_set<const Inst*> seen;
+	for (std::vector<Value> work {Back(t, *t.exec)}; !work.empty();) {
+		const auto* inst = work.back().Resolve().TryInstruction();
+		work.pop_back();
+		if (inst == nullptr || !Inside(t, inst->Parent()) || !seen.insert(inst).second) continue;
+		if (inst->GetOpcode() == ValueOpcode::LogicalNot && inst->Arg(0).Resolve() == taken) {
+			return true;
+		}
+		const bool phi = inst->GetOpcode() == ValueOpcode::Phi && inst->Parent() != t.header;
+		if (!phi && inst->GetOpcode() != ValueOpcode::LogicalAnd) continue;
+		for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+			work.push_back(inst->Arg(arg));
+		}
+	}
+	return false;
+}
+
+// A walk like Match's over a TLAS of header format 10: the header phi holds the header >> 3, and an
+// instance leaf node >> 3 indexes four 4-dword loads of instance records, whose last holds the BLAS
+// >> 3 under flags at bit 54, the root link and the mask in the top byte. The T# and the record V#
+// are the format's own; the walk differs from others in what its loads give the header phis.
+bool MatchIndexed(const Program& program, Inst& bvh, Traversal& t) {
+	const auto* descriptor = Producer(bvh.Arg(0), ValueOpcode::CompositeConstructU32x4);
+	const auto* address    = Producer(bvh.Arg(1), ValueOpcode::MakeImageAddress);
+	if (descriptor == nullptr || address == nullptr || bvh.Flags<uint32_t>() != 2u) return false;
+	const auto extent = ResolveActiveU32(address->Arg(2), bvh.Arg(2));
+	if (!MatchLoop(program, bvh, extent, t)) return false;
+	for (uint32_t word = 0; word < 4; ++word) {
+		if (Immediate(descriptor->Arg(word)) != TraversalDescriptor[word]) return false;
+	}
+	t.ray[6] = t.extent != nullptr ? Entry(t, *t.extent) : extent;
+	for (uint32_t arg = 3; arg < 9; ++arg) {
+		const auto* ray = HeaderPhi(t, address->Arg(arg));
+		if (ray == nullptr) return false;
+		t.ray[(arg + 4) % 7] = Entry(t, *ray);
+	}
+
+	// The node address is node + (BVH header >> 3), which starts as the TLAS of the flattened SRT.
+	const auto  exec  = Value(t.exec);
+	const auto  lanes = Entry(t, *t.exec);
+	const auto  entry = [&](const Inst& phi) { return ResolveActiveU32(Entry(t, phi), lanes); };
+	const auto* sum   = Producer(ResolveActiveU32(address->Arg(0), exec), ValueOpcode::IAdd32);
+	if (sum == nullptr) return false;
+	auto* node = HeaderPhi(t, sum->Arg(0));
+	auto* base = HeaderPhi(t, sum->Arg(1));
+	if (node == nullptr || base == nullptr) return false;
+	if (EntryImmediate(t, *base)) std::swap(node, base);
+	const auto* low   = Producer(entry(*base), ValueOpcode::CompositeExtractU64);
+	const auto* shift =
+	    low != nullptr ? Producer(low->Arg(0), ValueOpcode::ShiftRightLogical64) : nullptr;
+	const auto* tlas =
+	    shift != nullptr ? Producer(shift->Arg(0), ValueOpcode::CompositeConstructU64) : nullptr;
+	if (tlas == nullptr || Immediate(low->Arg(1)) != 0u || Immediate(shift->Arg(1)) != 3u ||
+	    (EntryImmediate(t, *node).value_or(0u) & ~1u) != 0x24u) {
+		return false;
+	}
+	for (uint32_t word = 0; word < 2; ++word) {
+		const auto slot = Slot(ResolveActiveU32(tlas->Arg(word), lanes));
+		if (!slot) return false;
+		t.tlas[word] = *slot;
+	}
+
+	// The node takes prim record word 0 and dword 2 of the instance record's last load.
+	std::unordered_set<const Inst*> nodes;
+	Collect(Back(t, *node), t.header, nodes);
+	const Inst* word0     = nullptr;
+	const Inst* record    = nullptr;
+	const auto  flat_load = [&](const Inst& inst, uint32_t offset) {
+		if (inst.GetOpcode() != ValueOpcode::LoadAddressU32) return false;
+		const auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
+		return (memory.kind == ResourceKind::Flat || memory.kind == ResourceKind::Global) &&
+		       memory.offset == offset;
+	};
+	for (const auto* inst: nodes) {
+		if (flat_load(*inst, 0u)) {
+			if (word0 != nullptr) return false;
+			word0 = inst;
+		} else if (inst->GetOpcode() == ValueOpcode::CompositeExtractU32x4 &&
+		           Immediate(inst->Arg(1)) == 2u) {
+			const auto* load = Producer(inst->Arg(0), ValueOpcode::LoadBufferU32x4);
+			if (load == nullptr || record != nullptr) return false;
+			record = load;
+		}
+	}
+	if (word0 == nullptr || record == nullptr) return false;
+	const auto& memory = program.memory_info[record->Flags<MemoryFlags>().index];
+	const auto  loaded = record->Arg(4);
+	const auto* index =
+	    Producer(ResolveActiveU32(record->Arg(1), loaded), ValueOpcode::ShiftRightLogical32);
+	if (!memory.idxen || memory.offen || memory.offset != 48u || index == nullptr ||
+	    Immediate(index->Arg(1)) != 3u) {
+		return false;
+	}
+	const Inst* word1 = nullptr;
+	for (const auto& inst: *word0->Parent()) {
+		if (flat_load(inst, 4u) && inst.Arg(1) == word0->Arg(1) &&
+		    inst.Arg(2) == word0->Arg(2)) {
+			if (word1 != nullptr) return false;
+			word1 = &inst;
+		}
+	}
+	// Dword 1 >> 22 is the flags; an instance with an empty mask, dword 3 <= 0xffffff, is skipped.
+	const Inst* flags  = nullptr;
+	bool        masked = false;
+	const auto  word   = [&](Value value) {
+		const auto* part =
+		    Producer(ResolveActiveU32(value, loaded), ValueOpcode::CompositeExtractU32x4);
+		return part != nullptr && part->Arg(0).Resolve().TryInstruction() == record
+		           ? Immediate(part->Arg(1))
+		           : std::nullopt;
+	};
+	for (const auto* block: t.loop) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+			    Immediate(inst.Arg(1)) == 22u && word(inst.Arg(0)) == 1u) {
+				flags = &inst;
+			}
+			masked = masked || (inst.GetOpcode() == ValueOpcode::UGreaterThanEqual32 &&
+			                    Immediate(inst.Arg(0)) == 0xffffffu && word(inst.Arg(1)) == 3u);
+		}
+	}
+	if (word1 == nullptr || flags == nullptr || !masked) return false;
+	t.cull_mask = 0xffu;
+
+	// The phi the iteration's code reads for the record word 1, the instance's index and flags.
+	t.state[0] = node;
+	const std::array targets {word1, index, flags};
+	for (auto& inst: *t.header) {
+		if (inst.GetOpcode() != ValueOpcode::Phi || inst.GetType() != Type::U32 || &inst == node ||
+		    !DirectlyUsed(inst)) {
+			continue;
+		}
+		std::unordered_set<const Inst*> values;
+		Collect(Back(t, inst), t.header, values);
+		for (uint32_t role = 0; role < targets.size(); ++role) {
+			if (!values.contains(targets[role])) continue;
+			if (t.state[role + 1] != nullptr) return false;
+			t.state[role + 1] = &inst;
+		}
+	}
+	for (uint32_t role = 1; role < 4; ++role) {
+		if (t.state[role] == nullptr ||
+		    std::ranges::find(t.state.begin(), t.state.begin() + role, t.state[role]) !=
+		        t.state.begin() + role) {
+			return false;
+		}
+	}
+	const std::array loading {word0->Parent(), record->Parent()};
+	for (size_t load = 0; load < loading.size(); ++load) {
+		const auto entries = loading[load]->ImmPredecessors();
+		t.votes[load]      = entries.size() == 1
+		                         ? Producer(entries[0]->Condition(), ValueOpcode::ConditionRef)
+		                         : nullptr;
+		if (t.votes[load] == nullptr) return false;
+	}
+	t.loads[0] = word0;
+	t.loads[1] = word1;
+	// What the back edge carries is set again before the vote.
+	std::unordered_set<const Inst*> late;
+	for (auto it = Position(*t.vote); it != t.vote->Parent()->end(); ++it) {
+		late.insert(&*it);
+	}
+	for (const auto& inst: *t.latch) {
+		if (t.vote->Parent() != t.latch) late.insert(&inst);
+	}
+	for (auto& phi: *t.header) {
+		if (phi.GetOpcode() == ValueOpcode::Phi &&
+		    late.contains(Back(t, phi).Resolve().TryInstruction())) {
+			return false;
+		}
+	}
+	return t.extent != nullptr || MatchAnyHit(t);
+}
+
 // The address whose bits 8..47 a BVH T#'s base holds, or nullptr; dword 3 must select barycentric
 // triangle results.
 Inst* DescriptorAddress(const Inst& descriptor) {
@@ -504,7 +710,7 @@ bool MatchNested(const Program& program, Inst& bvh, std::span<Inst* const> inter
 	const auto* descriptor = Producer(bvh.Arg(0), ValueOpcode::CompositeConstructU32x4);
 	const auto* address    = Producer(bvh.Arg(1), ValueOpcode::MakeImageAddress);
 	if (descriptor == nullptr || address == nullptr ||
-	    !MatchLoop(program, bvh, address->Arg(1), t)) {
+	    !MatchLoop(program, bvh, address->Arg(1), t) || t.extent == nullptr) {
 		return false;
 	}
 	auto*       node = HeaderPhi(t, address->Arg(0));
@@ -940,6 +1146,32 @@ bool MatchWalk(const Program& program, Inst& bvh, std::span<Inst* const> interse
 	                           [&](const auto& commit) { return copied(commit.second); });
 }
 
+// Whether the guest's triangle test gives the candidate's t numerator and denominator a positive
+// sign: that of its facing in the node's vertex order, which the mirror reverses for odd remaps of
+// a triangle's barycentric vertices, those of node word 15. `load` reads a guest dword per lane.
+template <typename At, typename Load>
+Value Positive(const At& at, const Load& load, Value current, Value blas, Value triangle) {
+	using Op        = ValueOpcode;
+	const auto with = [&](Op op, Value value, uint32_t immediate) {
+		return at(op, {value, Value(immediate)});
+	};
+	const auto node =
+	    at(Op::CompositeConstructU64, {with(Op::ShiftRightLogical32, triangle, 3), Value(0u)});
+	const auto vertices = at(Op::IAdd64, {blas, with(Op::ShiftLeftLogical64, node, 6)});
+	const auto shift    = with(Op::ShiftLeftLogical32, with(Op::BitwiseAnd32, triangle, 7), 3);
+	const auto order    = with(
+	    Op::BitwiseAnd32,
+	    at(Op::ShiftRightLogical32,
+	       {load(std::array {with(Op::CompositeExtractU64, vertices, 0),
+	                         with(Op::CompositeExtractU64, vertices, 1)}, 60),
+	        shift}),
+	    0xf);
+	const auto odd =
+	    with(Op::INotEqual32,
+	         with(Op::BitwiseAnd32, at(Op::ShiftRightLogical32, {Value(OddRemaps), order}), 1), 0);
+	return at(Op::LogicalXor, {at(Op::RayQueryCandidateFrontFace, {current}), odd});
+}
+
 void Rewrite(Program& program, Traversal& t) {
 	using Op = ValueOpcode;
 	// The preheader starts the query on the loop's lanes, which then run while it has candidates.
@@ -1057,6 +1289,306 @@ void Rewrite(Program& program, Traversal& t) {
 	}
 }
 
+// A copy of a loop between its preheader and the loop itself, and the original's instructions in it.
+struct LoopCopy {
+	std::unordered_map<const Inst*, Inst*> insts;
+	Block*                                 between = nullptr; // Where the copy leaves to.
+
+	[[nodiscard]] Value operator()(Value value) const {
+		value             = value.Resolve();
+		const auto* inst  = value.TryInstruction();
+		const auto  found = inst != nullptr ? insts.find(inst) : insts.end();
+		return found != insts.end() ? Value(found->second) : value;
+	}
+	[[nodiscard]] Inst* operator()(const Inst* inst) const {
+		return inst != nullptr ? insts.at(inst) : nullptr;
+	}
+};
+
+// Runs a copy of the loop before it. The loop's header phis start as before; `t` keeps the original
+// with the block between them as its preheader. The loop leaves at its latch only (MatchLoop).
+LoopCopy CopyLoop(Program& program, Traversal& t) {
+	LoopCopy                                   copy;
+	std::unordered_map<const Block*, Block*>   blocks;
+	std::vector<Block*>                        added;
+	const auto                                 add = [&](const Block& like) {
+		auto* block     = program.block_storage.emplace_back(std::make_unique<Block>()).get();
+		block->id       = static_cast<uint32_t>(program.block_storage.size() - 1);
+		block->start_pc = like.start_pc;
+		block->end_pc   = like.end_pc;
+		added.push_back(block);
+		return block;
+	};
+	const std::vector<Block*> loop(t.loop.begin(), t.loop.end());
+	for (const auto* block: loop) {
+		blocks.emplace(block, add(*block));
+	}
+	copy.between      = add(*t.latch);
+	const auto mapped = [&](const Block* block) -> Block* {
+		if (block == nullptr) return nullptr;
+		const auto found = blocks.find(block);
+		return found != blocks.end() ? found->second : copy.between;
+	};
+	for (const auto* block: loop) {
+		auto& target = *blocks.at(block);
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == ValueOpcode::Reference) continue; // The branch's, set below.
+			auto& made =
+			    *target.Instructions().emplace(target.end(), inst.GetOpcode(), inst.Flags<uint64_t>());
+			made.SetParent(&target);
+			copy.insts.emplace(&inst, &made);
+		}
+	}
+	for (const auto* block: loop) {
+		auto& target = *blocks.at(block);
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == ValueOpcode::Reference) continue;
+			auto& made = *copy.insts.at(&inst);
+			for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
+				if (inst.GetOpcode() == ValueOpcode::Phi) {
+					auto* from = inst.PhiBlock(arg);
+					made.AddPhiOperand(from == t.preheader ? from : blocks.at(from),
+					                   copy(inst.Arg(arg)));
+				} else {
+					made.SetArg(arg, copy(inst.Arg(arg)));
+				}
+			}
+		}
+		const auto& term                 = block->terminator;
+		target.terminator.kind           = term.kind;
+		target.terminator.true_block     = mapped(term.true_block);
+		target.terminator.false_block    = mapped(term.false_block);
+		target.terminator.merge_block    = mapped(term.merge_block);
+		target.terminator.continue_block = mapped(term.continue_block);
+		target.terminator.loop_header    = term.loop_header;
+		for (const auto* next: block->ImmSuccessors()) {
+			target.AddBranch(mapped(next));
+		}
+		if (const auto condition = block->Condition(); !condition.IsEmpty()) {
+			target.SetCondition(copy(condition));
+		}
+	}
+
+	auto* first                         = blocks.at(t.header);
+	copy.between->terminator.kind       = CFG::TerminatorKind::Branch;
+	copy.between->terminator.true_block = t.header;
+	t.preheader->Detour(t.header, first, copy.between);
+	auto& term = t.preheader->terminator;
+	for (auto** target: {&term.true_block, &term.false_block, &term.merge_block}) {
+		if (*target == t.header) *target = first;
+	}
+	for (auto& phi: *t.header) {
+		if (phi.GetOpcode() == ValueOpcode::Phi) {
+			phi.SetPhiBlock(Incoming(phi, t.preheader), copy.between);
+		}
+	}
+	const auto at = BlockIndex(program, t.header);
+	program.blocks.insert(program.blocks.begin() + static_cast<std::ptrdiff_t>(at), added.begin(),
+	                      added.end());
+	std::rotate(program.block_storage.begin() + static_cast<std::ptrdiff_t>(at), // The same order.
+	            program.block_storage.end() - static_cast<std::ptrdiff_t>(added.size()),
+	            program.block_storage.end());
+	t.preheader = copy.between;
+	t.loop      = std::span(program.blocks.begin() + static_cast<std::ptrdiff_t>(at + added.size()),
+	                        loop.size());
+	return copy;
+}
+
+// The header phis that hold a lane's place in the walk, which starts again for each instance: its
+// lanes, its node and what starts as ~0 that no code after the loop reads.
+bool Restarts(const Traversal& t, const Inst& phi) {
+	if (&phi == t.extent || &phi == t.hit || std::ranges::find(t.lanes, &phi) != t.lanes.end()) {
+		return false;
+	}
+	if (phi.GetType() == Type::U1 || &phi == t.state[0]) return true;
+	// The loop leaves at its latch, so the code after it reads what the back edge carries.
+	const auto inside = [&](const Inst* value) {
+		return value == nullptr || std::ranges::all_of(value->Uses(), [&](const Use& use) {
+			       return Inside(t, use.user->Parent());
+		       });
+	};
+	return EntryImmediate(t, phi) == ~0u && inside(&phi) &&
+	       inside(Back(t, phi).Resolve().TryInstruction());
+}
+
+// A walk over indexed instances becomes two loops. A copy of it runs on the query's candidates,
+// with nothing of the walk left in it. The walk itself follows, for the few instances the host
+// structure lacks: a lane takes each as if the TLAS root were a box over it alone, with the closest
+// hit so far. Without a usable structure the copy has no lanes and the walk runs as the guest's.
+void RewriteIndexed(Program& program, Traversal& t) {
+	using Op = ValueOpcode;
+	std::vector<Inst*> restarts;
+	for (auto& phi: *t.header) {
+		if (phi.GetOpcode() == Op::Phi && Restarts(t, phi)) restarts.push_back(&phi);
+	}
+	auto*      before = t.preheader;
+	const auto copy   = CopyLoop(program, t);
+	Traversal  h;
+	h.preheader = before;
+	h.bvh       = copy(t.bvh);
+	h.exec      = copy(t.exec);
+	h.header    = h.exec->Parent();
+	h.latch     = h.header->terminator.continue_block;
+	h.extent    = copy(t.extent);
+	h.hit       = copy(t.hit);
+	h.vote      = copy(t.vote);
+
+	const Inserter entry {before, before->end()};
+	const auto     lanes  = Entry(h, *h.exec);
+	const auto     left   = entry(Op::RayQueryLeft, {});
+	const auto     usable = entry(Op::INotEqual32, {left, Value(~0u)});
+	const auto     start  = entry(Op::LogicalAnd, {usable, lanes});
+	entry(Op::RayQueryInitialize, {t.ray[0], t.ray[1], t.ray[2], t.ray[3], t.ray[4], t.ray[5],
+	                               t.ray[6], Value(t.cull_mask), start});
+	const auto first = entry(Op::RayQueryProceed, {start});
+
+	// The copy's body reads the candidate's prim record and instance where the loop reads its own.
+	auto*          body = h.header->terminator.true_block;
+	const Inserter at {body, std::ranges::find_if(*body, [](const Inst& inst) {
+		                   return inst.GetOpcode() != Op::Phi;
+	                   })};
+	const auto     current   = Value(h.exec);
+	const auto     candidate = at(Op::RayQueryCandidate, {current});
+	const auto     instance  = at(Op::RayQueryCandidateInstance, {current});
+	const auto     part      = [&](Op op, Value value, uint32_t index) {
+		return at(op, {value, Value(index)});
+	};
+	const auto halves = [&](Value address) {
+		return std::array {part(Op::CompositeExtractU64, address, 0),
+		                   part(Op::CompositeExtractU64, address, 1)};
+	};
+	// A per-lane load of the guest dword at `offset` from an address.
+	const auto load = [&](const std::array<Value, 2>& address, uint32_t offset) {
+		const MemoryFlags flags {.index = static_cast<uint32_t>(program.memory_info.size()),
+		                         .pc    = t.loads[0]->Flags<MemoryFlags>().pc};
+		program.memory_info.push_back(
+		    {.kind = ResourceKind::Global, .offset = offset, .address_is_full = true});
+		const auto& [low, high] = address;
+		return at(Op::LoadAddressU32, {at(Op::GetAddressResource, {low, high}), low, high, current},
+		          std::bit_cast<uint64_t>(flags));
+	};
+	// Dwords 12 and 13 of an instance hold the BLAS >> 3 under the flags.
+	const auto address = halves(instance);
+	const auto top     = load(address, 52);
+	const auto blas    = at(Op::ShiftLeftLogical64,
+	                        {at(Op::CompositeConstructU64,
+	                            {load(address, 48), at(Op::BitwiseAnd32, {top, Value(0x3fffffu)})}),
+	                         Value(3u)});
+	const auto offset  = at(Op::ShiftLeftLogical64,
+	                        {at(Op::CompositeConstructU64,
+	                            {part(Op::CompositeExtractU32x4, candidate, 3), Value(0u)}),
+	                         Value(3u)});
+	const auto record   = halves(at(Op::IAdd64, {blas, offset}));
+	const auto triangle = load(record, 0);
+	const std::array<Value, 4> natives {
+	    triangle, load(record, 4), at(Op::RayQueryCandidateIndex, {current}),
+	    at(Op::ShiftRightLogical32, {top, Value(22u)})};
+	const auto positive = Positive(at, load, current, blas, triangle);
+	std::array result {part(Op::CompositeExtractU32x4, candidate, 0), Value(One),
+	                   part(Op::CompositeExtractU32x4, candidate, 1),
+	                   part(Op::CompositeExtractU32x4, candidate, 2)};
+	for (auto& value: result) {
+		value = at(Op::SelectU32,
+		           {positive, value, at(Op::BitwiseXor32, {value, Value(0x80000000u)})});
+	}
+	for (size_t role = 0; role < natives.size(); ++role) {
+		Redirect(*copy(t.state[role]), natives[role], *h.bvh);
+	}
+	h.bvh->SetArg(2, Value(false));
+	const auto extracts = h.bvh->Uses();
+	for (const auto& use: extracts) {
+		Redirect(*use.user, result[use.user->Arg(1).U32()], *h.bvh);
+	}
+	for (auto* vote: t.votes) {
+		copy(vote)->SetArg(0, Value(false));
+	}
+	// Its latch commits a closer hit to the query and takes the next candidate.
+	{
+		const Inserter vote {h.vote->Parent(), Position(*h.vote)};
+		auto&          kept  = h.extent != nullptr ? *h.extent : *h.hit;
+		const auto     moved = vote(Op::INotEqual32, {Back(h, kept), Value(&kept)});
+		auto           next  = current;
+		if (h.extent != nullptr) {
+			vote(Op::RayQueryConfirm, {vote(Op::LogicalAnd, {current, moved})});
+		} else {
+			next = vote(Op::LogicalAnd, {current, vote(Op::LogicalNot, {moved})});
+		}
+		const auto alive = vote(Op::RayQueryProceed, {next});
+		h.vote->SetArg(0, alive);
+		for (auto* lane: t.lanes) {
+			auto& phi = *copy(lane);
+			phi.SetArg(Incoming(phi, h.preheader), first);
+			phi.SetArg(Incoming(phi, h.latch), alive);
+		}
+	}
+
+	// Between the loops: the walk goes on from the copy's hits, at the first instance left to it.
+	const Inserter between {copy.between, copy.between->end()};
+	const auto     count = between(Op::SelectU32, {usable, left, Value(0u)});
+	auto entering = between(Op::LogicalAnd,
+	                        {start, between(Op::INotEqual32, {count, Value(0u)})});
+	if (h.hit != nullptr) {
+		entering = between(Op::LogicalAnd, {entering, between(Op::IEqual32, {Back(h, *h.hit),
+		                                                                    Value(~0u)})});
+	}
+	const auto walking = between(Op::SelectU1, {usable, entering, lanes});
+	for (auto& phi: *t.header) {
+		if (phi.GetOpcode() != Op::Phi || std::ranges::find(restarts, &phi) != restarts.end()) {
+			continue;
+		}
+		const bool lane = std::ranges::find(t.lanes, &phi) != t.lanes.end();
+		const auto ends = Back(h, *copy(&phi));
+		phi.SetArg(Incoming(phi, t.preheader), lane ? walking : ends);
+	}
+	const auto add = [&](Type type, Value value) {
+		auto& phi = *t.header->PrependNewInst(t.header->begin(), Op::Phi);
+		phi.SetFlags(type);
+		phi.AddPhiOperand(t.preheader, value);
+		return &phi;
+	};
+	auto* enters = add(Type::U1, entering);
+	auto* index  = add(Type::U32, Value(0u));
+
+	// An iteration that enters an instance finds it as the only child of the TLAS root.
+	const Inserter intersect {t.bvh->Parent(), Position(*t.bvh)};
+	const auto     child = intersect(
+	    Op::ShiftLeftLogical32,
+	    {intersect(Op::RayQueryLeftSlot, {Value(enters), Value(index)}), Value(3u)});
+	t.bvh->SetArg(2, intersect(Op::LogicalAnd, {Value(t.exec), intersect(Op::LogicalNot,
+	                                                                    {Value(enters)})}));
+	const auto uses = t.bvh->Uses();
+	for (const auto& use: uses) {
+		auto&          extract = *use.user;
+		const Inserter after {extract.Parent(), std::next(Position(extract))};
+		const auto     chosen = after(
+		    Op::SelectU32, {Value(enters), extract.Arg(1).U32() == 0 ? child : Value(~0u),
+		                    Value(&extract)});
+		Redirect(extract, chosen, *chosen.Instruction());
+	}
+	const Inserter vote {t.vote->Parent(), Position(*t.vote)};
+	const auto     alive = t.vote->Arg(0);
+	const auto     taken = vote(Op::SelectU32, {Value(enters),
+	                                            vote(Op::IAdd32, {Value(index), Value(1u)}),
+	                                            Value(index)});
+	auto ended = vote(Op::LogicalAnd, {Value(t.exec), vote(Op::LogicalNot, {alive})});
+	if (t.hit != nullptr) {
+		ended = vote(Op::LogicalAnd,
+		             {ended, vote(Op::IEqual32, {Back(t, *t.hit), Value(~0u)})});
+	}
+	const auto take = vote(Op::LogicalAnd, {ended, vote(Op::ULessThan32, {taken, count})});
+	for (auto* phi: restarts) {
+		const auto op = phi->GetType() == Type::U1 ? Op::SelectU1 : Op::SelectU32;
+		phi->SetArg(Incoming(*phi, t.latch), vote(op, {take, Entry(t, *phi), Back(t, *phi)}));
+	}
+	enters->AddPhiOperand(t.latch, take);
+	index->AddPhiOperand(t.latch, taken);
+	const auto goes_on = vote(Op::LogicalOr, {alive, take});
+	t.vote->SetArg(0, goes_on);
+	for (auto* lane: t.lanes) {
+		lane->SetArg(Incoming(*lane, t.latch), goes_on);
+	}
+}
+
 // Under the query, the walk skips its body: each iteration takes a lane's next candidate and runs
 // copies of the walk's instance and commit tests on it, and a lane leaves at the first it commits.
 void RewriteWalk(Program& program, Walk& w) {
@@ -1102,20 +1634,7 @@ void RewriteWalk(Program& program, Walk& w) {
 	const auto record =
 	    halves(at(Op::IAdd64, {blas, with(Op::ShiftLeftLogical64,
 		                                  u64(with(Op::CompositeExtractU32x4, candidate, 3)), 3)}));
-	// The guest's t numerator and denominator have the sign of its facing, in the node's vertex
-	// order, which the mirror reverses for odd remaps of a triangle's barycentric vertices: those
-	// of node word 15.
-	const auto triangle = load(record, 0);
-	const auto vertices =
-	    halves(at(Op::IAdd64, {blas, with(Op::ShiftLeftLogical64,
-		                                  u64(with(Op::ShiftRightLogical32, triangle, 3)), 6)}));
-	const auto shift = with(Op::ShiftLeftLogical32, with(Op::BitwiseAnd32, triangle, 7), 3);
-	const auto order =
-	    with(Op::BitwiseAnd32, at(Op::ShiftRightLogical32, {load(vertices, 60), shift}), 0xf);
-	const auto odd =
-	    with(Op::INotEqual32,
-		     with(Op::BitwiseAnd32, at(Op::ShiftRightLogical32, {Value(OddRemaps), order}), 1), 0);
-	const auto faces = at(Op::LogicalXor, {at(Op::RayQueryCandidateFrontFace, {current}), odd});
+	const auto faces = Positive(at, load, current, blas, load(record, 0));
 	const auto t     = with(Op::CompositeExtractU32x4, candidate, 0);
 	const std::array<Value, None> natives {
 	    current,
@@ -1161,11 +1680,18 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 		Walk        walk;
 		const bool  nested  = bvh->Flags<uint32_t>() == 1u;
 		const bool  matched = nested ? MatchNested(program, *bvh, intersections, traversal)
-		                             : Match(program, *bvh, traversal);
+		                             : Match(program, *bvh, traversal) ||
+		                                   MatchIndexed(program, *bvh, traversal = {});
 		const bool  walked  = !matched && nested && MatchWalk(program, *bvh, intersections, walk);
 		const auto& tlas    = walked ? walk.tlas : traversal.tlas;
 		if ((matched || walked) && (traced == 0 || tlas == program.info.ray_query_tlas)) {
-			walked ? RewriteWalk(program, walk) : Rewrite(program, traversal);
+			if (walked) {
+				RewriteWalk(program, walk);
+			} else if (traversal.votes[0] != nullptr) {
+				RewriteIndexed(program, traversal);
+			} else {
+				Rewrite(program, traversal);
+			}
 			program.info.ray_query_tlas = tlas;
 			++traced;
 		} else if (EnclosingLoop(program, bvh->Parent()) != nullptr) {

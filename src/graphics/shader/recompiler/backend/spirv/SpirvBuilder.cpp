@@ -174,6 +174,15 @@ void Builder::AddFunction(std::span<const uint32_t> words) {
 	AppendInstructionWords(m_functions, words.data(), words.size());
 }
 
+void Builder::SetFunctionControl(uint32_t function, uint32_t control) {
+	for (size_t at = 0; at < m_functions.size(); at += m_functions[at] >> spv::WordCountShift) {
+		if ((m_functions[at] & spv::OpCodeMask) == spv::OpFunction && m_functions[at + 2] == function) {
+			m_functions[at + 3] = control;
+			return;
+		}
+	}
+}
+
 DeferredPhi Builder::AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count) {
 	const DeferredPhi phi {m_functions.size()};
 	const auto word_count = static_cast<uint32_t>(3u + incoming_count * 2u);

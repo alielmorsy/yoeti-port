@@ -45,6 +45,8 @@ void MemoryBarrier(vk::CommandBuffer command) {
 
 RenderExecutor::~RenderExecutor() {
 	const auto device = m_context.GetGraphics().device;
+	device.destroyPipeline(m_thread_counts_pipeline, nullptr);
+	device.destroyPipelineLayout(m_thread_counts_layout, nullptr);
 	device.destroyPipeline(m_pssr_pipeline, nullptr);
 	device.destroyPipelineLayout(m_pssr_pipeline_layout, nullptr);
 	device.destroyDescriptorSetLayout(m_pssr_descriptor_layout, nullptr);

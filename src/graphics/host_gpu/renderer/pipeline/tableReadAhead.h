@@ -37,6 +37,8 @@ public:
 	struct Memory {
 		// Any thread: copies guest bytes, or returns false. Never faults or waits.
 		bool (*read)(uint64_t address, void* data, uint64_t size);
+		// Any thread: the same for packets and register lists the first one cannot read.
+		bool (*read_host)(uint64_t address, void* data, uint64_t size) = LibKernel::Memory::TryReadHost;
 		// GPU thread: what the GPU thread would read there now, compared with these words.
 		Words (*compare)(uint64_t address, std::span<const uint32_t> words);
 		// Any thread: words read from a page after its stamp need no comparison while it holds and
@@ -59,7 +61,8 @@ public:
 		// Helper, by stage: read, and why not.
 		uint64_t read = 0, passed = 0, no_program = 0, no_registers = 0, skipped = 0, gave_up = 0,
 		         failed_checks = 0, no_room = 0;
-		uint64_t lists = 0, cut_lists = 0, busy_ns = 0;
+		uint64_t lists = 0, cut_lists = 0, resumed = 0, busy_ns = 0;
+		std::array<uint64_t, 7> cuts {}; // By Cut.
 	};
 
 	static constexpr uint32_t QueueCount = 57;
@@ -98,7 +101,14 @@ public:
 	// GPU thread. A list may begin several times before it is complete.
 	void Begin(List* list) { m_list = list; }
 	void End(bool complete);
-	void NextPacket(const uint32_t* packet, uint32_t opcode);
+	// True if the helper left the list and has not read this draw or dispatch: it could not follow the
+	// list from here on, or found another way through it than the GPU thread, which decides with
+	// the values of now. Resume then lets it go on.
+	bool NextPacket(const uint32_t* packet, uint32_t opcode);
+	// Hands the helper the list from the packet of the last NextPacket on: what is left of each open
+	// buffer, the innermost first, and the shader registers as offset and value.
+	void Resume(std::vector<std::span<const uint32_t>>            rest,
+	            std::vector<std::pair<uint32_t, uint32_t>> registers, uint64_t dispatch_base);
 	[[nodiscard]] Place Here() const;
 	// Goes back to a draw of the list whose packet was passed over, and forth again.
 	void GoTo(const Place& place);
@@ -111,8 +121,9 @@ public:
 	// What was read for a result that another thread took.
 	struct Origin {
 		std::vector<Range> held; // On pages with a stamp, which was current when it was taken.
-		// On pages with GPU-written bytes. Only the GPU thread knows which bytes those are, so nobody
-		// compared these words yet.
+		// Without a stamp that would tell of a change, so the GPU thread compares the words when the
+		// result is used. On pages with GPU-written bytes nobody has compared them yet: only the GPU
+		// thread knows which bytes those are.
 		std::vector<Range>    open;
 		std::vector<uint32_t> open_words;
 		uint32_t              mappings = 0; // As the stamps need it.
@@ -128,8 +139,7 @@ public:
 	bool TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
 	               const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
 	               Origin& read, uint64_t* hash = nullptr);
-	// GPU thread: false if what was read is known to have changed. Words on pages that have no stamp
-	// and that the GPU did not write were compared when the result was taken, and are not again.
+	// GPU thread: false if what was read has changed since.
 	[[nodiscard]] bool Holds(const Origin& read) const;
 	// The source to put between a materialization and the resident heaps, so that the helper learns
 	// what they are.
@@ -172,13 +182,19 @@ private:
 	struct Registers;
 	struct Log;
 	enum HelperCount { Read, Passed, NoProgram, NoRegisters, Skipped, GaveUp, FailedChecks, NoRoom,
-	                   Lists, CutLists, BusyNs, HelperCounts };
+	                   Lists, CutLists, Resumed, BusyNs, HelperCounts };
+	// Why the helper left a list before its end.
+	enum class Cut { Done, Limit, Unmapped, Packet, RegisterList, Branch, Failed };
 
 	static constexpr uint32_t ShaderSlots = 1u << 14u, ShaderProbes = 32;
 	// A frame has up to about 12,000 stages, and the helper may be most of one ahead.
 	static constexpr uint32_t ResultSlots = 1u << 15u, ResultProbes = 16;
 
 	void    Run(const std::stop_token& stop);
+	bool    ReadList(List& list, Registers& registers, const std::stop_token& stop);
+	bool    ReadPackets(uint64_t address, void* data, uint64_t size) const;
+	// Counts the reason and returns false.
+	bool    Leave(Cut reason, uint64_t address = 0, uint32_t header = 0);
 	// AcquireHeaps for the GPU thread; without, a result with heaps is left alone.
 	template <bool GpuThread>
 	bool    TakeResult(const Place& place, Taker& taker, const ResourcePlan& plan,
@@ -225,7 +241,9 @@ private:
 	std::shared_mutex* const                                     m_readers;
 	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
 
-	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue.
+	std::array<std::atomic<uint64_t>, 7> m_cuts {};
+	uint32_t                     m_cuts_told = 0; // Helper only.
+	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue, and one for resumed lists.
 	std::unique_ptr<Log>         m_log;       // Helper only.
 	uint32_t                     m_last_slot = 0; // Helper only.
 

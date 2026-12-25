@@ -21,6 +21,7 @@
 #include <bit>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -335,11 +336,9 @@ void BufferCache::PublishHotCopies() {
 		if (!transfer.busy) {
 			return true;
 		}
-		const auto status = m_graphics.device.getFenceStatus(transfer.fence);
-		if (status == vk::Result::eNotReady) {
+		if (!HasLanded(transfer)) {
 			return false;
 		}
-		RequireVulkanSuccess(status, "poll hot page copy");
 		{
 			// Publishing would wait for an unfinished image download over the window; try later.
 			std::scoped_lock lock {m_texture_cache.m_write_back_mutex};
@@ -425,7 +424,7 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 }
 
 bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence,
-                                        uint64_t write_tick) {
+                                        uint64_t write_tick, uint64_t* number) {
 	const bool finished = m_scheduler.IsFree(write_tick);
 	auto       queue    = m_graphics.transfer_queue;
 	if (finished && m_graphics.ready_transfer_queue != nullptr) {
@@ -433,24 +432,39 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	}
 	auto& stats = PerfDiag::GetStats();
 	(finished ? stats.finished_copies : stats.unfinished_copies).fetch_add(1, std::memory_order_relaxed);
-	if (!finished) {
-		// A queue that waits for a tick not submitted yet is valid, but froze RTX 50 cards elsewhere.
-		CommandRecorder::SyncQueue();
+	const TransferSubmit submit {.queue   = queue,
+	                             .command = command,
+	                             .fence   = fence,
+	                             .master  = m_scheduler.GetMasterSemaphore().Handle(),
+	                             .tick    = write_tick,
+	                             .submits = finished ? 0u : CommandRecorder::Submits()};
+	if (number != nullptr && m_transfer_submits != nullptr) [[likely]] {
+		*number = m_transfer_submits->Add(submit);
+	} else {
+		TransferSubmits::Submit(m_graphics, submit);
 	}
-	// The semaphore wait also makes the finished graphics-queue writes visible to the copy.
-	const auto                            master = m_scheduler.GetMasterSemaphore().Handle();
-	const vk::PipelineStageFlags          stage  = vk::PipelineStageFlagBits::eTransfer;
-	const vk::TimelineSemaphoreSubmitInfo timeline {.waitSemaphoreValueCount = 1,
-	                                                .pWaitSemaphoreValues    = &write_tick};
-	const vk::SubmitInfo submit {.pNext              = &timeline,
-	                             .waitSemaphoreCount = 1,
-	                             .pWaitSemaphores    = &master,
-	                             .pWaitDstStageMask  = &stage,
-	                             .commandBufferCount = 1,
-	                             .pCommandBuffers    = &command};
-	RequireVulkanSuccess(m_graphics.device.resetFences(1, &fence), "reset readback fence");
-	RequireVulkanSuccess(queue.submit(1, &submit, fence), "submit readback");
 	return finished;
+}
+
+bool BufferCache::HasLanded(const GuestTransfer& transfer) const {
+	if (m_transfer_submits != nullptr && !m_transfer_submits->IsMade(transfer.submit)) {
+		return false;
+	}
+	const auto status = m_graphics.device.getFenceStatus(transfer.fence);
+	if (status == vk::Result::eNotReady) {
+		return false;
+	}
+	RequireVulkanSuccess(status, "poll guest readback");
+	return true;
+}
+
+void BufferCache::WaitLanded(const GuestTransfer& transfer) const {
+	if (m_transfer_submits != nullptr) {
+		m_transfer_submits->Wait(transfer.submit);
+	}
+	RequireVulkanSuccess(
+	    m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX),
+	    "wait for guest readback");
 }
 
 bool BufferCache::IsUnused(const GuestTransfer& slot) const {
@@ -536,15 +550,23 @@ void BufferCache::SubmitGuestTransfers(GuestTransfer& batch) {
 	                              vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
 	                              nullptr);
 	RequireVulkanSuccess(batch.command.end(), "end guest readback commands");
-	const bool finished = SubmitTransferCommand(batch.command, batch.fence, batch.tick);
+	uint64_t   number   = 0;
+	const bool finished = SubmitTransferCommand(batch.command, batch.fence, batch.tick, &number);
 	for (auto& transfer: m_guest_transfers) {
 		if (transfer.busy && transfer.fence == batch.fence) {
 			transfer.finished = finished;
+			transfer.submit   = number;
 		}
 	}
 }
 
 void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
+	if (TransferSubmits::Checks() && !HasLanded(transfer)) [[unlikely]] {
+		if (PerfDiag::GetStats().transfer_wrong.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::fprintf(stderr, "TRANSFER_CHECK WRONG: a copy of 0x%016" PRIx64 " was used before it landed\n",
+			             transfer.start);
+		}
+	}
 	transfer.busy = false;
 	RangeSet   rewritten;
 	const auto add = [&rewritten](uint64_t begin, uint64_t end) { rewritten.Add(begin, end - begin); };
@@ -663,9 +685,7 @@ void BufferCache::WaitGuestTransfers() {
 		// The writes a transfer waits for precede its buffer's deletion, so a transfer that still
 		// waits reads another buffer.
 		if (transfer.busy && m_scheduler.IsFree(transfer.tick)) {
-			RequireVulkanSuccess(
-			    m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX),
-			    "wait for guest readback");
+			WaitLanded(transfer);
 		}
 	}
 }
@@ -674,7 +694,8 @@ bool BufferCache::IsHeldUp(const GuestTransfer& transfer) {
 	const bool held_up =
 	    m_graphics.ready_transfer_queue != nullptr && transfer.busy && !transfer.finished &&
 	    m_scheduler.IsFree(transfer.tick) &&
-	    m_graphics.device.getFenceStatus(transfer.fence) == vk::Result::eNotReady;
+	    (m_transfer_submits == nullptr || m_transfer_submits->IsMade(transfer.submit)) &&
+	    !HasLanded(transfer);
 	if (held_up) {
 		PerfDiag::GetStats().held_up_copies.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -857,6 +878,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		RequireVulkanSuccess(
 		    m_graphics.device.createFence(&fence_info, nullptr, &m_transfer_fence),
 		    "create readback fence");
+		m_transfer_submits = TransferSubmits::Create(m_graphics);
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -878,6 +900,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 
 BufferCache::~BufferCache() {
 	WaitGuestTransfers();
+	m_transfer_submits.reset();
 	if (!m_gpu_modified_ranges.Empty()) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
 	}
@@ -918,13 +941,14 @@ void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) 
 	queue(flushed);
 }
 
-void BufferCache::HandleWriteFault(uint64_t vaddr) {
-	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-	InvalidateRange(vaddr, 1, [this, page](bool in_buffer) {
+void BufferCache::HandleWriteFault(uint64_t vaddr, uint64_t size) {
+	const auto page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
+	InvalidateRange(vaddr, size, [this, page, bytes](bool in_buffer) {
 		std::lock_guard lock(m_bda_sync_mutex);
-		m_bda_sync.Add(page, TRACKER_PAGE_SIZE);
+		m_bda_sync.Add(page, bytes);
 		if (in_buffer) {
-			m_faulted_pages.Add(page, TRACKER_PAGE_SIZE);
+			m_faulted_pages.Add(page, bytes);
 		}
 	});
 }
@@ -941,6 +965,14 @@ void BufferCache::CloseAhead(uint64_t vaddr, uint64_t size) {
 void BufferCache::NoteOwnStore(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.MarkRegionAsStored(vaddr, size);
 	QueueBdaSync(vaddr, size);
+}
+
+bool BufferCache::NoteStorePast(uint64_t vaddr, uint64_t size) {
+	if (!m_memory_tracker.TryMarkRegionAsStored(vaddr, size)) [[unlikely]] {
+		return false;
+	}
+	QueueBdaSync(vaddr, size);
+	return true;
 }
 
 void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
@@ -994,9 +1026,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::GuestOffGpuThread);
 		if (wait.transfer != nullptr) {
 			const auto start = std::chrono::steady_clock::now();
-			RequireVulkanSuccess(
-			    m_graphics.device.waitForFences(1, &wait.transfer->fence, VK_TRUE, UINT64_MAX),
-			    "wait for guest readback");
+			WaitLanded(*wait.transfer);
 			const auto waited =
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			                              std::chrono::steady_clock::now() - start)
@@ -1118,9 +1148,7 @@ bool FastReadbackPolls() {
 bool BufferCache::FinishPolledReadbacks() {
 	return std::erase_if(m_polled_readbacks, [&](GuestTransfer* transfer) {
 		if (transfer->busy) {
-			const auto status = m_graphics.device.getFenceStatus(transfer->fence);
-			if (status != vk::Result::eSuccess) {
-				EXIT_IF(status != vk::Result::eNotReady);
+			if (!HasLanded(*transfer)) {
 				return false;
 			}
 			FinishGuestTransfer(*transfer);
@@ -1178,7 +1206,9 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		return lookup->id;
 	}
 	if (!GuestRange {vaddr, size}.Valid()) {
-		EXIT("BufferCache: invalid buffer discovery request\n");
+		EXIT("BufferCache: invalid buffer discovery request, addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     "\n",
+		     vaddr, size);
 	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
@@ -1300,8 +1330,26 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	return id;
 }
 
+// Counts how many protection calls would be left if the pages that GPU writes close were closed in
+// one sorted pass before the submission that contains the writes.
+void BufferCache::RecordGpuClose(uint64_t vaddr, uint64_t size) {
+	if (const auto tick = m_scheduler.CurrentTick(); tick != m_gpu_closes_tick) {
+		uint64_t runs = 0;
+		m_gpu_closes.ForEach([&](uint64_t, uint64_t) { runs++; });
+		PerfDiag::GetStats().gpu_close_runs.fetch_add(runs, std::memory_order_relaxed);
+		m_gpu_closes.Clear();
+		m_gpu_closes_tick = tick;
+	}
+	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	m_gpu_closes.Add(begin, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - begin);
+	PerfDiag::GetStats().gpu_closes.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+	if (is_written && !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		RecordGpuClose(vaddr, size);
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	m_memory_tracker.ForEachUploadRange(
@@ -1370,7 +1418,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
-                                                       BufferId id) {
+                                                       BufferId id, std::span<const Part> written_parts) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
 	// A read needs nothing but the buffer if the collector has seen it used since its last run, no
@@ -1424,11 +1472,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	const auto page = vaddr >> CACHING_PAGEBITS;
 	m_page_lookups[page % PAGE_LOOKUPS] = {
 	    .page = page, .end = buffer.CpuAddress() + buffer.Size(), .tick = m_gc_tick, .id = id};
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
-	if (is_written) {
-		m_gpu_modified_ranges.Add(vaddr, size);
-		NoteGpuWrite(vaddr, size);
-		ForgetColorMetadataChecks(vaddr, size);
+	(void)SynchronizeBuffer(buffer, vaddr, size, is_written && written_parts.empty(), is_texel_buffer);
+	const auto note = [&](uint64_t address, uint64_t bytes) {
+		m_gpu_modified_ranges.Add(address, bytes);
+		NoteGpuWrite(address, bytes);
+		ForgetColorMetadataChecks(address, bytes);
+	};
+	if (is_written && written_parts.empty()) {
+		note(vaddr, size);
+	} else if (is_written) [[unlikely]] {
+		for (const auto& part: written_parts) {
+			EXIT_IF(part.size == 0 || uint64_t {part.offset} + part.size > size);
+			(void)SynchronizeBuffer(buffer, vaddr + part.offset, part.size, true, is_texel_buffer);
+			note(vaddr + part.offset, part.size);
+		}
 	}
 	return {&buffer, buffer.Offset(vaddr)};
 }

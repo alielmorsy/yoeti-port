@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
@@ -54,6 +55,7 @@ struct Parameters {
 	uint32_t          instance_slots;
 	uint32_t          key_count;
 	uint32_t          page_bits;
+	uint32_t          instance_capacity;
 };
 static_assert(sizeof(Parameters) == 136);
 
@@ -105,10 +107,16 @@ struct alignas(16) Context {
 	uint32_t valid;
 	uint32_t instances;
 	uint32_t missing_count;
+	uint32_t visible;
 	uint64_t structure;
 	uint64_t records;
+	uint32_t left; // Past MaxLeft the structure cannot be used at all.
+	uint32_t left_new;
+	uint32_t left_changed;
+	uint32_t left_other;
+	uint32_t left_slots[RayTracing::MaxLeft];
 };
-static_assert(sizeof(Context) == 32);
+static_assert(sizeof(Context) == 176);
 
 // The job's state, copied to a readback area: the context, a BlasState per BLAS, a PairState per
 // pair, a {count, first, boxes, links} per walk, and the {BLAS low, BLAS high, root, 0} per
@@ -303,12 +311,25 @@ void RayTracing::Apply(Area& area) {
 	const auto* data = area.buffer->Mapped().data();
 	Context     context {};
 	std::memcpy(&context, data, sizeof(context));
+	auto&      stats = PerfDiag::GetStats();
+	const bool part  = context.valid == 0 && context.left <= MaxLeft;
+	(context.valid != 0 ? stats.rays_traced : part ? stats.rays_partly : stats.rays_walked)
+	    .fetch_add(1, std::memory_order_relaxed);
+	stats.rays_left.fetch_add(part ? context.left : 0, std::memory_order_relaxed);
+	stats.rays_new.fetch_add(context.left_new, std::memory_order_relaxed);
+	stats.rays_changed.fetch_add(context.left_changed, std::memory_order_relaxed);
+	stats.rays_other.fetch_add(context.left_other, std::memory_order_relaxed);
 	// Instance counts past the device limit keep the mirror invalid.
 	const auto it = m_tlases.find(area.tlas);
 	if (it != m_tlases.end() && context.instances > it->second.instance_slots &&
 	    context.instances <= m_max_instances) {
 		it->second.instance_slots = static_cast<uint32_t>(
 		    std::min(std::bit_ceil(uint64_t {context.instances}), m_max_instances));
+	}
+	// A quarter more than it saw, as instances come and go; a call over it falls back.
+	if (it != m_tlases.end() && context.visible > it->second.capacity) {
+		it->second.capacity = static_cast<uint32_t>(std::min(
+		    std::bit_ceil(uint64_t {context.visible} + context.visible / 4), m_max_instances));
 	}
 	for (uint32_t i = 0; i < std::min(context.missing_count, area.instance_slots); ++i) {
 		std::array<uint32_t, 4> key {};
@@ -410,11 +431,12 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 
 	auto& top = m_tlases[tlas];
 	top.used  = true;
-	if (top.structure.capacity != top.instance_slots) {
-		Reserve(top.instances, BuildInput, 64ull * top.instance_slots);
+	if (top.structure.capacity != top.capacity) {
+		Reserve(top.instances, BuildInput | vk::BufferUsageFlagBits::eTransferDst,
+		        64ull * top.capacity);
 		Create(top.structure, InstanceGeometry(top.instances->BufferDeviceAddress()),
 		       vk::AccelerationStructureTypeKHR::eTopLevel,
-		       vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace, top.instance_slots);
+		       vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace, top.capacity);
 	}
 
 	// Triangle buffers for records [begin, end), which the header bound keeps within the minimum
@@ -470,7 +492,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			area.walks.push_back(index);
 			pair.walking = true;
 		}
-		const bool ready   = current && pair.count != 0 && pair.first >= blas.begin &&
+		const bool ready   = index >= m_held_back && current && pair.count != 0 && pair.first >= blas.begin &&
 		                     pair.first - blas.begin + uint64_t {pair.count} <= blas.capacity &&
 		                     pair.first < (1u << 24);
 		const bool rebuild = ready && (!pair.built || (whole && blas.reshaped));
@@ -583,6 +605,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	    .instance_slots  = top.instance_slots,
 	    .key_count       = static_cast<uint32_t>(m_keys.size()),
 	    .page_bits       = BufferCache::CACHING_PAGEBITS,
+	    .instance_capacity = top.capacity,
 	};
 	std::memcpy(upload.data(), &parameters, sizeof(parameters));
 	std::memcpy(mapped, upload.data(), upload.size());
@@ -594,6 +617,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const Context header {.valid = 1, .structure = top.structure.address};
 	command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);
 	command.fillBuffer(m_state->Handle(), sizeof(header), layout.size - sizeof(header), 0);
+	// Entries past the visible instances are inactive.
+	command.fillBuffer(top.instances->Handle(), 0, 64ull * top.capacity, 0);
 	Barrier(command);
 
 	const auto*                    page_table = m_buffer_cache.GetBdaPageTableBuffer();
@@ -650,7 +675,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.geometryCount             = 1;
 	info.pGeometries               = &instances;
 	info.scratchData.deviceAddress = scratch;
-	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
+	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.capacity, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
 	GpuTimer::Note(GpuTimer::RayTracing);
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);

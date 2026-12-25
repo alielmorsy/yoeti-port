@@ -4,6 +4,7 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
 constexpr uint32_t Candidate = spv::RayQueryIntersectionRayQueryCandidateIntersectionKHR;
+constexpr uint32_t MaxLeft   = 32; // RayTracing::MaxLeft, a power of two.
 
 // One query per 32-lane half of an emulated wave64.
 uint32_t RayQuery(EmitterState& s) {
@@ -127,6 +128,43 @@ uint32_t EmitRayQueryCandidateInstance(ValueEmitContext& ctx, const IR::Inst& in
 		return Binary(s, spv::OpIAdd, TypeU64(s),
 		              LoadContext(s, ContextAddress(s), 24, TypeU64(s), 8), offset);
 	});
+}
+
+uint32_t EmitRayQueryCandidateIndex(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& s = ctx.state;
+	return EmitValueOrDefaultIfCondition(
+	    s, ctx.Arg(inst, 0), TypeU32(s), ConstantU32(s, 0), [&] {
+		    return Binary(s, spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR, TypeU32(s),
+			              RayQuery(s), ConstantU32(s, Candidate));
+	    });
+}
+
+// The number of instances the structure lacks, or ~0 when it cannot be used.
+uint32_t EmitRayQueryLeft(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      s       = ctx.state;
+	const auto none    = ConstantU32(s, ~0u);
+	const auto address = ContextAddress(s);
+	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
+	return EmitValueOrDefaultIfCondition(s, present, TypeU32(s), none, [&] {
+		const auto left = LoadContext(s, address, 32, TypeU32(s), 4);
+		return Select(s, TypeU32(s),
+		              Binary(s, spv::OpUGreaterThan, TypeBool(s), left, ConstantU32(s, MaxLeft)),
+		              none, left);
+	});
+}
+
+uint32_t EmitRayQueryLeftSlot(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& s = ctx.state;
+	return EmitValueOrDefaultIfCondition(
+	    s, ctx.Arg(inst, 0), TypeU32(s), ConstantU32(s, 0), [&] {
+		    const auto index  = Binary(s, spv::OpBitwiseAnd, TypeU32(s), ctx.Arg(inst, 1),
+			                           ConstantU32(s, MaxLeft - 1));
+		    const auto offset = Binary(s, spv::OpShiftLeftLogical, TypeU64(s),
+			                           Unary(s, spv::OpUConvert, TypeU64(s), index),
+			                           ConstantU32(s, 2));
+		    return LoadContext(s, Binary(s, spv::OpIAdd, TypeU64(s), ContextAddress(s), offset), 48,
+			                   TypeU32(s), 4);
+	    });
 }
 
 uint32_t EmitRayQueryCandidateFrontFace(ValueEmitContext& ctx, const IR::Inst& inst) {

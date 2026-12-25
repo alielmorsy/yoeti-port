@@ -88,6 +88,14 @@ struct MeshWalk {
 	uint32_t                       limit = 0; // Id of the number of triangles in the table.
 };
 
+// An address loads add constants to. Its page table entry is read once, where the address is known,
+// and serves all loads that stay in the page.
+struct PageBase {
+	const IR::Inst*         load = nullptr; // One of the loads.
+	std::array<uint32_t, 2> entry {};       // By wave half; 0 if it was not read.
+	std::array<uint32_t, 2> offset {};      // In the page.
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -134,6 +142,7 @@ struct EmitterState {
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
+	uint32_t                                         bda_pointer_calls       = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
@@ -158,6 +167,10 @@ struct EmitterState {
 	uint32_t                                         mesh_walk_table         = 0;
 	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
 	uint32_t                                         mesh_walk_lanes         = 0; // Invocations per group.
+	std::vector<PageBase>                            page_bases;
+	std::unordered_map<const IR::Inst*, uint32_t>    page_base_of_load;
+	// Bases by the instruction whose emission they come before (first) or after (second).
+	std::array<std::unordered_map<const IR::Inst*, std::vector<uint32_t>>, 2> page_bases_at;
 	std::array<uint32_t, 2>                          scratch_variable {};
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
@@ -387,6 +400,12 @@ uint32_t ConstantBool(EmitterState& state, bool value);
 
 uint32_t ConstantU64(EmitterState& state, uint64_t value);
 
+// Whether the shader loads the dispatch's thread counts from an address in its shader data.
+inline bool LoadsThreadCounts(const EmitterState& state) {
+	return state.program.info.uses_dispatch_threads &&
+	       state.input_info.compute->dispatch_thread_dimensions == ThreadCountsByAddress;
+}
+
 uint32_t ConstantU32CompositeZero(EmitterState& state, uint32_t components);
 
 uint32_t DefineInterfaceVariable(EmitterState& state, uint32_t type, spv::StorageClass storage,
@@ -574,6 +593,9 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx);
 void FindMeshWalks(ValueEmitContext& ctx);
 // Loads the triangles of the walks that start after this block into shared memory.
 void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block);
+void FindPageBases(ValueEmitContext& ctx);
+// Reads the page table entries of the bases known before (0) or after (1) this instruction.
+void EmitPageEntries(ValueEmitContext& ctx, const IR::Inst& inst, size_t after);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);
 uint32_t BvhNode(EmitterState& state, uint32_t address);

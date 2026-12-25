@@ -32,6 +32,8 @@ public:
 	void               CloseCpuModified(uint64_t vaddr, uint64_t size);
 	// The caller stored to pages without GPU-modified bytes past their protection.
 	void               MarkRegionAsStored(uint64_t vaddr, uint64_t size);
+	// The same on any thread. False if one of the pages has GPU-modified bytes by now.
+	[[nodiscard]] bool TryMarkRegionAsStored(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	// on_dirty(watched) runs per region before its pages open, so no store can land that it does not
 	// know of; on_flush takes care of its own. watched: the region had closed one of the pages, so a

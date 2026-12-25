@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 
 #include <algorithm>
 #include <array>
@@ -156,6 +157,47 @@ private:
 
 	std::array<Site, 256> m_sites;
 	const uint32_t        m_max_stores;
+};
+
+// Finds stores that never get through. While draws follow each other closely, each uploads the pages
+// written since the last and closes them. A thread that opens such a page can find it closed again
+// before its store runs, hundreds of times in a row. Its stores are better made past the protection.
+class RepeatedFaults final {
+public:
+	using Clock = std::chrono::steady_clock;
+	static constexpr std::chrono::microseconds Repeat {200}; // Two faults of one store.
+	static constexpr std::chrono::milliseconds Hold {1};
+	static constexpr uint32_t                  MaxStores = 64; // Each faults, so then it opens.
+
+	struct Thread {
+		uint64_t          pc    = 0;
+		uint64_t          vaddr = 0;
+		Clock::time_point last;
+		uint64_t          page = UINT64_MAX;
+		Clock::time_point since;
+		uint32_t          left = 0;
+	};
+
+	// A write fault on a page without GPU-written bytes: whether to leave the page closed and make
+	// the store past its protection.
+	[[nodiscard]] static bool StorePast(Thread& thread, uint64_t pc, uint64_t vaddr,
+	                                    Clock::time_point now) noexcept {
+		const auto page = vaddr / TRACKER_PAGE_SIZE;
+		if (thread.left != 0 && thread.page == page && now - thread.since <= Hold) {
+			thread.left--;
+			return true;
+		}
+		const bool repeated = thread.pc == pc && thread.vaddr == vaddr && now - thread.last <= Repeat;
+		thread.pc           = pc;
+		thread.vaddr        = vaddr;
+		thread.last         = now;
+		if (repeated) {
+			thread.page  = page;
+			thread.since = now;
+			thread.left  = MaxStores - 1;
+		}
+		return repeated;
+	}
 };
 
 } // namespace Libs::Graphics

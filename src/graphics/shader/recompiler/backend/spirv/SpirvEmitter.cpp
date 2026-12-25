@@ -49,11 +49,13 @@ bool SeesOnlyOwnWorkgroup(const IR::Program& program, const Profile& profile,
 }
 
 // Coherent and Volatile make NVIDIA load past L1. Under the Vulkan memory model each access names who
-// takes part instead: volatile loads and all stores everyone, other loads the own workgroup.
+// takes part instead: volatile loads and all stores everyone, other loads the own workgroup. No shader
+// stores to `page_table`, so its loads name nobody and can be merged.
 std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vector<uint32_t>& module,
-                                    uint32_t workgroup, uint32_t everyone) {
+                                    uint32_t workgroup, uint32_t everyone, uint32_t page_table) {
 	std::unordered_map<uint32_t, uint32_t> storage_classes; // Of pointer types.
 	std::unordered_map<uint32_t, uint32_t> pointer_types;
+	std::unordered_set<uint32_t>           read_only;
 	std::vector<uint32_t>                  result(module.begin(), module.begin() + 5);
 	result.reserve(module.size() + module.size() / 16u);
 	for (size_t at = 5; at < module.size(); at += module[at] >> spv::WordCountShift) {
@@ -68,9 +70,11 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 		if (op == spv::OpVariable || op == spv::OpAccessChain || op == spv::OpConvertUToPtr) {
 			pointer_types[words[2]] = words[1];
 		}
+		if (op == spv::OpAccessChain && words[3] == page_table) read_only.insert(words[2]);
 		const auto start = result.size();
 		result.insert(result.end(), words, words + count);
 		if (op != spv::OpLoad && op != spv::OpStore) continue;
+		if (op == spv::OpLoad && read_only.contains(words[3])) continue;
 		const bool load          = op == spv::OpLoad;
 		const auto mask_word     = load ? 4u : 3u;
 		const auto mask          = count > mask_word ? words[mask_word] : 0u;
@@ -181,6 +185,11 @@ bool SplitsWaves() {
 	return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+bool AllowsNativeF16() {
+	const auto* value = std::getenv("KYTY_NATIVE_F16");
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data, const Profile& profile,
                                   bool emit_debug_info) {
@@ -202,11 +211,11 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		state.builder.EnableNames();
 	}
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
-	// DispatchDirect asks for 32 threads of these two only where lanes 32-63 stay empty. Other small
-	// groups keep both halves.
+	// DispatchDirect asks for 32 threads of these only where lanes 32-63 stay empty. Other small groups
+	// keep both halves.
 	const bool low_half_only =
-	    (program.shader_hash == 0x9ef8d7490c3c2086ull || program.shader_hash == 0x2c38c3b24c35f102ull) &&
-	    workgroup != nullptr && workgroup->threads_num[0] == 32u && workgroup->threads_num[1] <= 1u &&
+	    PlacesMeshParticles(program.shader_hash) && workgroup != nullptr &&
+	    workgroup->threads_num[0] == 32u && workgroup->threads_num[1] <= 1u &&
 	    workgroup->threads_num[2] <= 1u;
 	state.lane_count =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
@@ -219,10 +228,17 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 
+	// A ray traversal with 51 lookups inlined ran a third slower on NVIDIA; one with 29 did not.
+	if (state.bda_pointer_calls > 48) {
+		state.builder.SetFunctionControl(state.bda_pointer_function,
+		                                 spv::FunctionControlDontInlineMask);
+	}
+
 	if (state.workgroup_visibility) {
 		const auto workgroup = ConstantU32(state, spv::ScopeWorkgroup);
 		const auto everyone  = ConstantU32(state, spv::ScopeQueueFamily);
-		return NameObservers(program, state.builder.Build(), workgroup, everyone);
+		return NameObservers(program, state.builder.Build(), workgroup, everyone,
+		                     state.bda_pagetable_variable);
 	}
 	return state.builder.Build();
 }

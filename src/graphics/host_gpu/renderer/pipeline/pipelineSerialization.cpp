@@ -47,7 +47,7 @@ struct Frame {
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
 // Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
 // same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 14;
+constexpr uint64_t kShaderStoreVersion = 18;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
@@ -65,9 +65,9 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 }
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
-	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, specialization_hash, function_code, rect_parameters,
-	       mesh_task, listed] = stage;
+	// The handle and the word count come from the SPIR-V; stored programs have no function code.
+	auto& [id, handle, info, specialization, specialization_hash, function_code, spirv_words,
+	       rect_parameters, mesh_task, listed] = stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -492,6 +492,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module              = CompileSPV(spirv, m_graphics.device);
+			module.spirv_words         = spirv.size();
 			module.specialization_hash = ShaderRecompiler::IR::HashSpecialization(module.specialization);
 			NoteSplitWaves(module, spirv);
 			program->second.modules.push_back(std::move(module));

@@ -13,8 +13,8 @@
 // Mode 1, a thread per BLAS prim record: writes the record's triangle and sums hashes of the BLAS
 // records (topology) and triangles (geometry).
 // Mode 2, a thread per box node a pair's walk visited: sums the hash of its links again.
-// Mode 3, a thread per TLAS instance slot: writes the host instance, marks its pair used, and
-// clears the context's valid word unless every visible instance has a mirror of its pair as the
+// Mode 3, a thread per TLAS instance slot: appends the host instance if visible, marks its pair
+// used, and clears the context's valid word unless every visible instance has a mirror of its pair as the
 // guest holds it now.
 
 layout(local_size_x = 64) in;
@@ -76,9 +76,16 @@ layout(buffer_reference, std430) buffer Context {
 	uint     valid;
 	uint     instances; // Guest instance count, ~0 when the header is unreadable.
 	uint     missing_count;
+	uint     visible; // Instances the host structure must hold.
 	uint64_t structure;
 	uint64_t records; // Guest instance array.
+	uint     left;    // Visible instances without an entry, and the reasons.
+	uint     left_new;
+	uint     left_changed;
+	uint     left_other;
+	uint     left_slots[32];
 };
+const uint LEFT_ALL = 0x80000000u; // In `left`: the TLAS itself is unreadable.
 layout(buffer_reference, std430) buffer BlasStates { BlasState states[]; };
 layout(buffer_reference, std430) buffer PairStates { PairState states[]; };
 // {count, first, boxes, links}, or {0, STATE_*, 0, 0}.
@@ -105,6 +112,7 @@ layout(buffer_reference, std430) readonly buffer Parameters {
 	uint        instance_slots;
 	uint        key_count;
 	uint        page_bits;
+	uint        instance_capacity;
 };
 layout(push_constant) uniform Push {
 	Parameters params;
@@ -410,15 +418,14 @@ void WriteInstance(uint slot) {
 		context.records   = records;
 		if (!header || !g_present || guest > params.instance_slots) {
 			context.valid = 0u;
+			atomicOr(context.left, LEFT_ALL);
 		}
 	}
 	if (slot >= params.instance_slots) {
 		return;
 	}
 	uint words[16];
-	for (uint i = 0u; i < 16u; ++i) {
-		words[i] = 0u; // Inactive.
-	}
+	uint entry = ~0u;
 	if (header && slot < guest) {
 		const uint64_t record = records + uint64_t(slot) * 128ul;
 		// Format 10 holds BLAS >> 3 at +48 under flags at bit 54, the mask in bits 24..31 and
@@ -436,7 +443,9 @@ void WriteInstance(uint slot) {
 			const uint id       = Load(record + 112ul);
 			const bool mirrored = (blas & 63ul) == 0ul && (id >> 31) == 0u;
 			bool       ok       = false;
+			entry = atomicAdd(context.visible, 1u);
 			if (mirrored && pair == ~0u) {
+				atomicAdd(context.left_new, 1u);
 				params.missing.keys[atomicAdd(context.missing_count, 1u)] = uvec4(key, 0u);
 			} else if (mirrored) {
 				params.pair_states.states[pair].used = 1u;
@@ -466,16 +475,27 @@ void WriteInstance(uint slot) {
 					words[15] = uint(known.structure >> 32);
 				}
 			}
-			if (!ok) {
-				context.valid = 0u;
+			if (mirrored && pair != ~0u && !ok) {
+				atomicAdd(context.left_changed, 1u);
+			} else if (!mirrored || (ok && entry >= params.instance_capacity)) {
+				atomicAdd(context.left_other, 1u);
+			}
+			if (!ok || entry >= params.instance_capacity) {
+				context.valid   = 0u;
+				entry           = ~0u;
+				const uint left = atomicAdd(context.left, 1u) & ~LEFT_ALL;
+				if (left < 32u) {
+					context.left_slots[left] = slot;
+				}
 			}
 		}
 	}
 	if (!g_present) {
 		context.valid = 0u;
+		atomicOr(context.left, LEFT_ALL);
 	}
-	for (uint i = 0u; i < 16u; ++i) {
-		params.instances.words[slot * 16u + i] = words[i];
+	for (uint i = 0u; entry != ~0u && i < 16u; ++i) {
+		params.instances.words[entry * 16u + i] = words[i];
 	}
 }
 

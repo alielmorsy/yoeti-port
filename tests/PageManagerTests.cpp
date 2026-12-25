@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
 
+#include <atomic>
 #include <barrier>
 #include <cstdint>
 #include <cstdio>
@@ -735,6 +736,129 @@ void TestReadWriteWatcherInteractions() {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
+// Pages whose read access another thread takes away later. That thread is held back here, so each
+// check sees what holds before the closes are finished.
+void TestLateCloses() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  PageManager manager;
+  auto *memory = Allocate(page * 32);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto region = address & ~(TRACKER_REGION_SIZE - 1);
+  const auto first = static_cast<size_t>((address - region) / page);
+  const auto at = [&](size_t index) { return memory + index * page; };
+  const auto written = [&](bool track, size_t from, size_t to) {
+    RegionBits mask;
+    mask.SetRange(first + from, first + to);
+    track ? manager.UpdatePageWatchersForRegion<true, true>(region, mask)
+          : manager.UpdatePageWatchersForRegion<false, true>(region, mask);
+  };
+  const auto awaits = [&](size_t index) { return manager.AwaitsClose(address + index * page, page); };
+
+  manager.CloseLateHere(true);
+  manager.UpdatePageWatchers<true>(address, page * 20);
+  written(true, 0, 1);
+  Check(Protection(at(0)) == PAGE_NOACCESS && !awaits(0), "a page closed late before that was started");
+
+  manager.StartLateCloses();
+  manager.CloseLateHere(true);
+  manager.HoldLateCloses(true);
+  (void)manager.TakeLateCloseCounts();
+  auto calls = g_protection_calls;
+  for (size_t index = 1; index < 4; ++index) written(true, index, index + 1);
+  written(true, 5, 6);
+  Check(g_protection_calls == calls && Protection(at(1)) == PAGE_READONLY && awaits(1) && awaits(5) &&
+            !awaits(4),
+        "a page was not left for later");
+  Check((manager.Stamp(address + page) & 1u) == 0, "a page to be closed still had its stamp");
+  std::thread([&] { manager.FinishCloses(manager.Closes()); }).join();
+  Check(g_protection_calls == calls + 2 && Protection(at(1)) == PAGE_NOACCESS &&
+            Protection(at(3)) == PAGE_NOACCESS && Protection(at(4)) == PAGE_READONLY &&
+            Protection(at(5)) == PAGE_NOACCESS && !awaits(1) && !awaits(5),
+        "neighbours were not closed together, or a page not at all");
+
+  // Closed pages between late ones do not split the call.
+  calls = g_protection_calls;
+  written(true, 6, 7);
+  manager.FinishCloses();
+  written(true, 4, 5);
+  written(true, 7, 8);
+  manager.FinishCloses();
+  Check(g_protection_calls == calls + 2 && Protection(at(4)) == PAGE_NOACCESS &&
+            Protection(at(7)) == PAGE_NOACCESS,
+        "closed pages split a call");
+
+  // A page that opens again before its close came stays open.
+  written(true, 9, 11);
+  written(false, 9, 10);
+  Check(Protection(at(9)) == PAGE_READONLY && !awaits(9) && awaits(10), "an opened page was not open");
+  manager.FinishCloses();
+  Check(Protection(at(9)) == PAGE_READONLY && Protection(at(10)) == PAGE_NOACCESS,
+        "a late close hit a page that was open again");
+  written(true, 9, 10);
+  written(false, 9, 10);
+  written(true, 9, 10);
+  manager.FinishCloses();
+  Check(Protection(at(9)) == PAGE_NOACCESS, "a page closed twice stayed open");
+
+  // A second watcher that closes at once, as that of an image on its way back to guest memory.
+  written(true, 13, 16);
+  manager.UpdatePageWatchers<true, true>(address + page * 14, page);
+  Check(Protection(at(14)) == PAGE_NOACCESS && !awaits(14) && Protection(at(13)) == PAGE_READONLY &&
+            awaits(13) && awaits(15),
+        "a page that had to close at once still waited");
+  manager.UpdatePageWatchers<false, true>(address + page * 14, page);
+  manager.FinishCloses();
+  Check(Protection(at(13)) == PAGE_NOACCESS && Protection(at(14)) == PAGE_NOACCESS &&
+            Protection(at(15)) == PAGE_NOACCESS,
+        "a page with two watchers opened after the first left");
+  written(false, 13, 16);
+
+  // Stores to a page without a write watcher would get lost, so it closes at once.
+  written(true, 24, 25);
+  Check(Protection(at(24)) == PAGE_NOACCESS && !awaits(24), "a writable page was closed late");
+  std::thread([&] { written(true, 12, 13); }).join();
+  Check(Protection(at(12)) == PAGE_NOACCESS, "another thread's page was closed late");
+
+  manager.HoldLateCloses(false);
+  written(false, 0, 8);
+  written(false, 9, 11);
+  written(false, 12, 13);
+  written(false, 24, 25);
+
+  // Against the thread and against others that finish closes, as before a submission.
+  std::atomic<bool> done = false;
+  std::jthread other([&] {
+    while (!done.load()) manager.FinishCloses(manager.Closes());
+  });
+  uint32_t random = 1, closed = 0;
+  for (int round = 0; round < 3000; ++round) {
+    for (int step = 0; step < 12; ++step) {
+      random = random * 1664525u + 1013904223u;
+      const auto index = (random >> 8u) % 20u;
+      written((closed & 1u << index) == 0, index, index + 1);
+      closed ^= 1u << index;
+    }
+    manager.FinishCloses();
+    for (size_t index = 0; index < 20; ++index) {
+      Check(Protection(at(index)) == ((closed & 1u << index) != 0 ? PAGE_NOACCESS : PAGE_READONLY),
+            "a page's protection does not fit its watchers");
+    }
+  }
+  done = true;
+  other.join();
+  for (size_t index = 0; index < 20; ++index) {
+    if ((closed & 1u << index) != 0) written(false, index, index + 1);
+  }
+  const auto counts = manager.TakeLateCloseCounts();
+  Check(counts.wrong == 0 && counts.made != 0 && counts.made <= counts.asked, "late closes went wrong");
+  std::printf("late closes: %llu asked for, %llu calls, %llu on their own thread\n",
+              static_cast<unsigned long long>(counts.asked), static_cast<unsigned long long>(counts.made),
+              static_cast<unsigned long long>(counts.made_by_thread));
+  manager.CloseLateHere(false);
+  manager.UpdatePageWatchers<false>(address, page * 20);
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
 void TestConcurrentSharedWatchers() {
   constexpr size_t worker_count = 8;
   PageManager manager;
@@ -878,6 +1002,11 @@ int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
   }
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s("KYTY_LATE_CLOSES", "2");
+#else
+  setenv("KYTY_LATE_CLOSES", "2", 1);
+#endif
   TestWatchAndUnwatch();
   TestWatchAndUnwatch(Libs::LibKernel::Memory::kExtendedMemoryBase);
   TestSharedWatcherCounts();
@@ -890,6 +1019,7 @@ int main(int argc, char **argv) {
   TestRegionEndpointBatching();
   TestReadWriteWatcherInteractions();
   TestConcurrentSharedWatchers();
+  TestLateCloses();
   TestFatalPaths();
   std::puts("PageManagerTests: all cases passed");
   return 0;

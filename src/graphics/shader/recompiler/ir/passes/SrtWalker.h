@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
+#include <array>
 #include <span>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -55,6 +56,8 @@ struct SrtRuntime {
 	SrtMemoryReader           read_specialization_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
+	// Of indirect arguments that count threads: what makes groups of them.
+	std::array<uint32_t, 3>   indirect_group_size {1, 1, 1};
 	ImageHeapSource*          image_heap            = nullptr;
 	// Whether binding a buffer range is harmless even if the shader never reaches it. Without it,
 	// zero-tested values are read (SrtLoadZeroTest).
@@ -83,6 +86,7 @@ private:
 struct SrtReadbacks {
 	bool                                        needed  = false; // A read had to wait since the last reset.
 	std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr; // Only during a probe.
+	uint32_t uses = 0; // Diagnostics: SrtLoadUse bits of the walker's loads the last probe missed.
 };
 inline thread_local SrtReadbacks t_srt_readbacks;
 // To call before reading GPU-written bytes. True in a probe: they count as zero then.

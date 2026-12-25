@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
@@ -139,6 +140,7 @@ struct ShaderModule {
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	uint64_t                                     specialization_hash = 0; // HashSpecialization
 	std::vector<uint32_t>                        function_code;
+	uint64_t                                     spirv_words = 0;
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
@@ -293,6 +295,7 @@ public:
 			ShaderRecompiler::IR::ResourceSpecialization specialization;
 			TableReadAhead::Origin                       read;
 			const ShaderModule*                          module = nullptr; // Null without the rest.
+			const ShaderRecompiler::IR::ResourcePlan*    plan   = nullptr;
 		};
 		Stage    vertex, pixel;
 		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
@@ -329,6 +332,16 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info,
 	                                      std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
+
+	// The same for a direct dispatch as FindGraphicsPrograms and FinishGraphicsPrograms are for a draw,
+	// with the vertex stage of the tables. The group counts are in input_info already.
+	[[nodiscard]] bool FindComputeProgram(const HW::ComputeShaderInfo& regs,
+	                                      const TableReadAhead::Place& place, Finder& finder,
+	                                      DrawTables& tables, ShaderComputeInputInfo& input_info);
+	[[nodiscard]] bool FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
+	                                        const ShaderComputeInputInfo& input_info);
+	// Whether the dispatch's program was used lately and never waited for GPU-written words.
+	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const;
 
 	// Null unless KYTY_READ_AHEAD is set.
 	[[nodiscard]] TableReadAhead* GetReadAhead() const { return m_read_ahead.get(); }
@@ -487,6 +500,7 @@ private:
 	};
 
 	GraphicContext&                        m_graphics;
+	const ShaderRecompiler::Spirv::Profile m_profile;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	// FindGraphicsPrograms reads the programs with this held shared. The GPU thread, which alone
 	// changes them, holds it while it adds a program, a module or a known variant.
@@ -503,6 +517,7 @@ private:
 	std::vector<ListedSource>     m_listed_sources; // Compute programs, until the warm-up is done.
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	std::atomic<uint64_t>         m_unsaved_compile_ms {0}; // Driver compiles since the last save.
 	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
@@ -514,7 +529,7 @@ private:
 	struct RecentProgram {
 		uint64_t             shader_map        = 0; // ShaderMapVersion(); 0 if there was none.
 		HW::CsStageRegisters registers;
-		bool                 thread_dimensions = false;
+		uint8_t              thread_dimensions = 0;
 		ProgramEntry*        program           = nullptr; // Null until it is looked up.
 	};
 	std::array<RecentProgram, 256>                                             m_recent_programs;
@@ -587,6 +602,7 @@ private:
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
 	void WriteDriverCache();
+	void WriteMappedDriverCache();
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path, std::stop_token stop = {});

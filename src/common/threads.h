@@ -3,6 +3,8 @@
 
 #include "common/common.h"
 
+#include <string>
+
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
 #include <mutex>
@@ -28,6 +30,10 @@ bool SetCurrentPriorityHighest();
 // For work the emulator can do without: guest threads get the core first. Does nothing elsewhere
 // than on Windows.
 void SetCurrentPriorityBelowNormal();
+// Keeps short waits short for this process, also while no display shows its window, and the PC and
+// its display awake as long as the calling thread lives. KYTY_TIMER_REQUEST=0 leaves both to Windows.
+// Does nothing elsewhere. Returns what was done, for the log.
+std::string KeepProcessAwake();
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 int ReserveCoreForCurrentThread();

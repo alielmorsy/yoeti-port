@@ -176,7 +176,9 @@ public:
 	}
 
 	// Waits until the worker made every submission appended so far.
-	void SyncSubmits() { WaitForRead(m_submitted.load(std::memory_order_acquire), Reason::Queue); }
+	void SyncSubmits() { SyncSubmits(Submitted()); }
+	void SyncSubmits(uint64_t submitted) { WaitForRead(submitted, Reason::Queue); }
+	[[nodiscard]] uint64_t Submitted() const { return m_submitted.load(std::memory_order_acquire); }
 
 	void ClearFallbacks() { m_fallbacks.clear(); }
 	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) {
@@ -1327,6 +1329,16 @@ void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
 void SyncQueue() {
 	if (detail::g_active) {
 		g_recorder->SyncSubmits();
+	}
+}
+
+uint64_t Submits() {
+	return detail::g_active ? g_recorder->Submitted() : 0u;
+}
+
+void SyncQueue(uint64_t submits) {
+	if (detail::g_active) {
+		g_recorder->SyncSubmits(submits);
 	}
 }
 

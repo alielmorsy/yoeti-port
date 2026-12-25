@@ -66,14 +66,16 @@ DrawRuns::~DrawRuns() {
 	m_threads.clear();
 }
 
-void DrawRuns::Add(const std::variant<DrawIndexArgs, DrawAutoArgs>& args,
-                   const TableReadAhead::Place& place, uint32_t opcode,
+void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, uint32_t opcode,
                    const DrawRegisters& registers, bool context_changed) {
 	EXIT_IF(Full());
 	auto& slot = At(m_added);
 	auto& draw = slot.draw;
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
-	if (Empty()) m_waking = false;
+	if (Empty()) {
+		m_waking     = false;
+		m_dispatches = std::holds_alternative<DispatchArgs>(args);
+	}
 	draw.ready       = false;
 	draw.tables.pixel.module = nullptr;
 	draw.args        = args;
@@ -126,13 +128,29 @@ void DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 	auto& draw               = slot.draw;
 	draw.state.vertex_ranges = nullptr;
 	try {
+		if (const auto* dispatch = std::get_if<DispatchArgs>(&draw.args)) {
+			const auto& regs           = draw.shaders.GetCs();
+			draw.compute               = {};
+			draw.compute.async_compute = dispatch->async_compute;
+			SetDispatchCounts(draw.compute, regs, dispatch->groups, dispatch->mode);
+			draw.ready = m_context.GetPipelineCache().FindComputeProgram(regs, draw.place, finder,
+			                                                             draw.tables, draw.compute);
+			if (draw.ready && m_describes) {
+				auto&                     stage = draw.compute.stage;
+				const ShaderStageRuntime* only  = &stage;
+				DescribeBuffers(m_context.GetGraphics(), {&only, 1u}, stage, draw.vertex_stage_buffers);
+				stage.buffer_ranges = &draw.vertex_stage_buffers;
+			}
+			slot.progress.store(Progress::Done, std::memory_order_release);
+			return;
+		}
 		const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
 		    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
 		    draw.state);
 		if (found && m_describes) Describe(draw);
 		draw.ready = found;
 	} catch (const Common::CheckFailed&) {
-		// The GPU thread comes to the same check.
+		draw.ready = false; // The GPU thread comes to the same check.
 	}
 	slot.progress.store(Progress::Done, std::memory_order_release);
 }

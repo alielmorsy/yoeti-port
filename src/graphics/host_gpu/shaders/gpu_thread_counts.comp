@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Turns the thread counts of an indirect dispatch into the group counts Vulkan wants, and keeps the
+// thread counts for the dispatched shader, which masks the threads past them.
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Args {
+	uint threads[3];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Counts {
+	uint groups[3];
+	uint threads[3];
+};
+// ThreadCountParams in renderCompute.cpp.
+layout(push_constant) uniform Push {
+	Args   args;
+	Counts counts;
+	uint   group_size[3];
+};
+
+void main() {
+	for (uint axis = 0; axis < 3; ++axis) {
+		const uint threads   = args.threads[axis];
+		const uint size      = group_size[axis];
+		counts.groups[axis]  = threads / size + uint(threads % size != 0);
+		counts.threads[axis] = threads;
+	}
+}

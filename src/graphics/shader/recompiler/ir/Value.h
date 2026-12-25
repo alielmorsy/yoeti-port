@@ -130,6 +130,7 @@ public:
 	void SetParent(Block* block);
 	void SetArg(size_t index, Value value);
 	void AddPhiOperand(Block* predecessor, Value value);
+	void SetPhiBlock(size_t index, Block* predecessor);
 	void ReplaceUsesWith(Value replacement, bool preserve = true);
 	void Invalidate();
 	// Drops the arguments without updating their use lists, for teardown that destroys both sides.

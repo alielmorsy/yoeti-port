@@ -149,6 +149,11 @@ Block* Inst::PhiBlock(size_t index) const {
 	return phi_args[index].first;
 }
 
+void Inst::SetPhiBlock(size_t index, Block* predecessor) {
+	EXIT_IF(opcode != ValueOpcode::Phi || index >= phi_args.size() || predecessor == nullptr);
+	phi_args[index].first = predecessor;
+}
+
 void Inst::SetParent(Block* block) {
 	parent = block;
 }

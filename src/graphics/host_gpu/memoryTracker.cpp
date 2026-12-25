@@ -102,6 +102,17 @@ void MemoryTracker::MarkRegionAsStored(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+bool MemoryTracker::TryMarkRegionAsStored(uint64_t vaddr, uint64_t size) {
+	return !Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) [[unlikely]] {
+			return true;
+		}
+		manager->MarkStored(offset, bytes);
+		return false;
+	});
+}
+
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);

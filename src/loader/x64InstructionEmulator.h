@@ -17,6 +17,16 @@ using StoreWriter = bool (*)(uint64_t vaddr, const void* data, uint64_t size) no
 // other instructions or if `write` returns false.
 [[nodiscard]] bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter write);
 
+// The copy and fill loops of the guest's libc, known by their code. The loop at the faulting store
+// still writes from there to the address returned; 0 if there is none. `readable` tells whether
+// code can be read.
+using RangeCheck = bool (*)(uint64_t vaddr, uint64_t size);
+[[nodiscard]] uint64_t LoopStoreEnd(void* native_context, uint64_t fault_vaddr, RangeCheck readable);
+// Runs that loop for the caller until it is over or has stored up to `end`, by giving its bytes to
+// `write`. The guest goes on with the round after. False, with nothing changed, if it stored nothing.
+[[nodiscard]] bool TryEmulateLoop(void* native_context, uint64_t end, RangeCheck readable,
+                                  StoreWriter write);
+
 } // namespace Loader::X64InstructionEmulator
 
 #endif /* KYTY_LOADER_X64_INSTRUCTION_EMULATOR_H_ */

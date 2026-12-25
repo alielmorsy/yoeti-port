@@ -52,6 +52,11 @@ void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t by
 // which the worker takes to submit.
 void SyncQueue();
 
+// The submissions appended so far, for SyncQueue(submits), which waits for just those on any thread.
+// Both do nothing while commands go straight to the driver.
+[[nodiscard]] uint64_t Submits();
+void                   SyncQueue(uint64_t submits);
+
 // Before a library records into `buffer` with driver functions of its own.
 void DrainForDirect(vk::CommandBuffer buffer);
 

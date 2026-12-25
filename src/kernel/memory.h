@@ -160,11 +160,17 @@ inline void StoreOnce(void* target, const void* data, uint64_t size) {
 	}
 }
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// Copies memory that has no backing here, such as the game's own image. Never faults: false if any of
+// it cannot be read.
+bool                   TryReadHost(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 // Whether reading the range on this thread needs bytes the GPU wrote.
 bool                   NeedsGpuReadback(uint64_t vaddr, uint64_t size);
+// The same for less, but sure only if false: no page of the range traps reads, as one with
+// GPU-written bytes does. For the GPU thread.
+bool                   MayNeedGpuReadback(uint64_t vaddr, uint64_t size);
 // The page watchers SRT walkers ask before they load, or null.
 const void*            PageWatchers();
 // An SrtLoadServer. The backing serves the load, so false sharing with GPU-written bytes needs no
@@ -194,7 +200,8 @@ inline thread_local bool t_reads_backing_only = false;
 [[nodiscard]] bool     CanGuestWrite(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
-// Stops at the first hole, or with span_holes at the end of the last committed range.
+// Stops at the first hole, or with span_holes at the end of the last committed range. 0 if vaddr
+// is not committed.
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
@@ -203,6 +210,9 @@ void                   InstallGpuResources(Graphics::RenderContext* renderer) no
 // See RenderContext.
 [[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+[[nodiscard]] bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept; // For EmitterCount.
+enum class LoopStore { None, Opened, InPlace };
+[[nodiscard]] LoopStore PrepareLoopStore(uint64_t vaddr, uint64_t& end) noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
                                                const char* name);

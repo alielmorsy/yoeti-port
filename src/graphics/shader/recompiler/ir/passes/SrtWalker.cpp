@@ -1744,7 +1744,7 @@ bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address) {
 }
 
 bool MissSrtRead(uint64_t address, uint64_t size) {
-	auto& [needed, missing] = t_srt_readbacks;
+	auto& [needed, missing, uses] = t_srt_readbacks;
 	if (missing == nullptr) {
 		needed = true;
 		return false;

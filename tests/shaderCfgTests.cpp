@@ -12822,15 +12822,16 @@ void TestComputeLdsAllocationIdentity() {
   Check(MakeStageStaticKey(lds_896) != MakeStageStaticKey(split_wave),
         "compute shader identity omitted the host subgroup size");
 
-  // Two shaders have a variant of 32 threads without the high half of their wave64.
-  {
+  // Four shaders have a variant of 32 threads without the high half of their wave64.
+  for (const uint64_t hash : {0x9ef8d7490c3c2086ull, 0x2c38c3b24c35f102ull, 0xc5423e10d3225ce2ull,
+                              0x3c1ecbf1eaf43cf7ull}) {
     const uint32_t tid_store[] = {
         EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(0, 0, 0),
         EncodeSopp(0x01),
     };
     auto opts = MakeCompileOptions(ShaderType::Compute);
     opts.wave_size = 64;
-    opts.shader_hash = 0x9ef8d7490c3c2086ull;
+    opts.shader_hash = hash;
     ShaderComputeInputInfo cs32{};
     cs32.thread_ids_num = 1;
     cs32.wave_size = 64;

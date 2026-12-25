@@ -59,6 +59,7 @@ public:
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	const PageManager&  GetPageManager() const { return m_page_manager; }
+	PageManager&        GetPageManager() { return m_page_manager; }
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	// Null without threads for it, or when nothing reads the tables ahead.
@@ -72,6 +73,14 @@ public:
 	[[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 	// Performs such a store. False, with nothing stored, if the fault must be handled instead.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+	// For a loop that faulted at vaddr and still stores up to `end`: opens the closed pages ahead of
+	// it in one go, or lowers `end` to what is better stored in place, or does nothing.
+	// KYTY_COPY_LOOPS=0 turns it off.
+	[[nodiscard]] Libs::LibKernel::Memory::LoopStore PrepareLoopStore(uint64_t vaddr,
+	                                                                  uint64_t& end) noexcept;
+	// Whether faults of a store that never gets through its page are found and the store made past
+	// the protection. KYTY_REPEATED_FAULTS=0 turns it off.
+	[[nodiscard]] static bool FindsRepeatedFaults() noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	// Whether StoreOwn and CloseWrittenPages do more than a plain store and nothing.
 	// KYTY_CLOSE_PAGES=0 turns them off.

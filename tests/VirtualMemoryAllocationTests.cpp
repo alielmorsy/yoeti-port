@@ -5992,6 +5992,156 @@ void TestStoreEmulation() {
 	std::printf("[host]    %-48s ok (%.2f us a store)\n", test, cost.count() / rounds);
 }
 
+// Where the emulation of a loop stops, counted from the faulting store; 0 for its end.
+uint64_t g_loop_limit = 0;
+uint32_t g_loops      = 0;
+
+LONG CALLBACK LoopHandler(EXCEPTION_POINTERS* exception) {
+	namespace Emulator  = Loader::X64InstructionEmulator;
+	const auto& record  = *exception->ExceptionRecord;
+	const auto  address = record.ExceptionInformation[1];
+	const auto  target  = reinterpret_cast<uint64_t>(g_store.target);
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.ExceptionInformation[0] != 1 ||
+	    address < target || address >= target + g_store.size) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto readable = [](uint64_t, uint64_t) { return true; };
+	auto       end      = Emulator::LoopStoreEnd(exception->ContextRecord, address, readable);
+	if (end != 0 && g_loop_limit != 0) {
+		end = std::min(end, address + g_loop_limit);
+	}
+	if (end != 0 &&
+	    Emulator::TryEmulateLoop(exception->ContextRecord, end, readable, WriteEmulatedStore)) {
+		g_loops++;
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	return Emulator::TryEmulateStore(exception->ContextRecord, address, WriteEmulatedStore)
+	           ? EXCEPTION_CONTINUE_EXECUTION
+	           : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The copy and fill loops of the guest's libc, written out again: they are recognized, and store and
+// leave behind the same as when they run. Loops that differ in one byte are left alone.
+void TestLoopEmulation() {
+	const char*        test = "LoopEmulation";
+	using Code              = Xbyak::CodeGenerator;
+	constexpr uint64_t page = 4096, size = 40 * page;
+	const auto         allocate = [&] {
+		return static_cast<uint8_t*>(
+		    VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	};
+	auto* expected = allocate();
+	auto* source   = allocate();
+	g_store        = {.target = allocate(), .memory = allocate(), .size = size};
+	for (uint64_t i = 0; i < size; ++i) {
+		source[i] = static_cast<uint8_t>(i * 29 + (i >> 8) * 3 + 1);
+	}
+	auto* handler = AddVectoredExceptionHandler(1, LoopHandler);
+	Check(test, handler != nullptr, "failed to install the loop handler");
+
+	enum Kind { Copy, CopyAligned, CopyLarge, Fill, FillLarge, OtherFill };
+	const auto emit = [](Code& c, Kind kind) {
+		const bool copy   = kind <= CopyLarge;
+		const int  stores = copy ? 16 : kind == FillLarge ? 1 : 4;
+		const bool stream = kind == CopyAligned || kind == CopyLarge || kind == FillLarge;
+		Xbyak::Label head;
+		c.L(head);
+		if (kind == CopyAligned) {
+			c.prefetchnta(c.ptr[c.rsi + 0x1c0]);
+			c.prefetchnta(c.ptr[c.rsi + 0x200]);
+		}
+		for (int i = 0; copy && i < stores; ++i) {
+			if (kind == CopyAligned) {
+				c.vmovntdqa(Xbyak::Xmm(i), c.ptr[c.rsi + i * 16]);
+			} else {
+				c.vmovdqu(Xbyak::Xmm(i), c.ptr[c.rsi + i * 16]);
+			}
+		}
+		if (kind == CopyAligned) {
+			c.prefetchnta(c.ptr[c.rsi + 0x2c0]);
+			c.prefetchnta(c.ptr[c.rsi + 0x300]);
+		}
+		for (int i = 0; i < stores; ++i) {
+			if (stream) {
+				c.vmovntdq(c.ptr[c.rdi + i * 16], Xbyak::Xmm(copy ? i : 0));
+			} else {
+				c.vmovdqa(c.ptr[c.rdi + i * 16], Xbyak::Xmm(copy ? i : 0));
+			}
+		}
+		if (copy) {
+			c.add(c.rsi, stores * 16);
+		}
+		c.add(c.rdi, stores * 16);
+		if (kind == OtherFill) {
+			c.sub(c.rcx, 1);
+		} else {
+			c.dec(c.rcx);
+		}
+		c.jne(head);
+	};
+	const auto protect = [&](DWORD mode) {
+		DWORD old = 0;
+		Check(test, VirtualProtect(g_store.target, size, mode, &old) != 0, "protect the target");
+	};
+	for (const auto kind: {Copy, CopyAligned, CopyLarge, Fill, FillLarge, OtherFill}) {
+		// void(target, source, rounds, registers out) in the host's calling convention.
+		Code code(4096);
+		code.push(code.rdi);
+		code.push(code.rsi);
+		code.push(code.r9);
+		code.sub(code.rsp, 160);
+		for (int i = 0; i < 10; ++i) {
+			code.movups(code.ptr[code.rsp + i * 16], Xbyak::Xmm(6 + i));
+		}
+		code.mov(code.rdi, code.rcx);
+		code.mov(code.rsi, code.rdx);
+		code.mov(code.rcx, code.r8);
+		code.vmovups(code.xmm0, code.ptr[code.rsi + 16]);
+		emit(code, kind);
+		for (int i = 0; i < 10; ++i) {
+			code.movups(Xbyak::Xmm(6 + i), code.ptr[code.rsp + i * 16]);
+		}
+		code.add(code.rsp, 160);
+		code.pop(code.r9);
+		code.mov(code.ptr[code.r9], code.rcx);
+		code.mov(code.ptr[code.r9 + 8], code.rsi);
+		code.mov(code.ptr[code.r9 + 16], code.rdi);
+		code.pop(code.rsi);
+		code.pop(code.rdi);
+		code.ret();
+		const auto     run   = code.getCode<void (*)(uint8_t*, const uint8_t*, uint64_t, uint64_t*)>();
+		const uint64_t round = kind <= CopyLarge ? 256 : kind == FillLarge ? 16 : 64;
+		for (const uint64_t offset: {uint64_t {0}, uint64_t {0x1f0}, page - 16}) {
+			for (const uint64_t rounds: {uint64_t {1}, uint64_t {17}, (30 * page) / round}) {
+				for (const uint64_t limit: {uint64_t {0}, uint64_t {16}, 3 * page}) {
+					std::memset(expected, 0xcc, size);
+					std::memset(g_store.memory, 0xcc, size);
+					g_loop_limit   = limit;
+					g_loops        = 0;
+					g_store.stores = 0;
+					std::array<uint64_t, 3> want {}, got {};
+					run(expected + offset, source + 256, rounds, want.data());
+					protect(PAGE_NOACCESS);
+					run(g_store.target + offset, source + 256, rounds, got.data());
+					protect(PAGE_READWRITE);
+					want[2] -= reinterpret_cast<uint64_t>(expected);
+					got[2] -= reinterpret_cast<uint64_t>(g_store.target);
+					Check(test, want == got, "the registers after a loop differ");
+					Check(test, std::memcmp(expected, g_store.memory, size) == 0, "a loop stored other bytes");
+					Check(test, (g_loops != 0) == (kind != OtherFill), "a loop was not recognized, or a stranger was");
+					Check(test, limit != 0 || kind == OtherFill || g_loops == 1, "a loop took more than one fault");
+				}
+			}
+		}
+	}
+
+	RemoveVectoredExceptionHandler(handler);
+	for (auto* memory: {expected, source, g_store.target, g_store.memory}) {
+		VirtualFree(memory, 0, MEM_RELEASE);
+	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 Loader::CpuOnlyLoads g_loads;
 
 LONG CALLBACK LoadHandler(EXCEPTION_POINTERS* exception) {
@@ -6763,6 +6913,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
 		RunTest(TestStoreEmulation);
+		RunTest(TestLoopEmulation);
 		RunTest(TestCpuOnlyLoads);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
@@ -6788,6 +6939,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestStoreEmulation);
+	RunTest(TestLoopEmulation);
 	RunTest(TestCpuOnlyLoads);
 #endif
 	RunTest(TestPackedReciprocalSquareRoot);

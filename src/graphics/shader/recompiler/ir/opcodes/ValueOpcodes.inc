@@ -376,3 +376,7 @@ VALUE_OPCODE(Sendmsg, Void)
 VALUE_OPCODE(TtraceData, Void)
 VALUE_OPCODE(InstPrefetch, Void)
 VALUE_OPCODE(SelectU32, U32, U1, U32, U32)
+// At the end: the shader store keeps the numbers of the others.
+VALUE_OPCODE(RayQueryCandidateIndex, U32, U1)
+VALUE_OPCODE(RayQueryLeft, U32)
+VALUE_OPCODE(RayQueryLeftSlot, U32, U1, U32)

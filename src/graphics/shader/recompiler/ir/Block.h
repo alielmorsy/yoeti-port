@@ -33,6 +33,8 @@ public:
 	iterator PrependNewInst(iterator insertion_point, ValueOpcode opcode,
 	                        std::initializer_list<Value> args = {}, uint64_t flags = 0);
 	void     AddBranch(Block* block);
+	// Replaces the branch to `target` by one to `first`, and adds one from `last` to `target`.
+	void     Detour(Block* target, Block* first, Block* last);
 
 	[[nodiscard]] InstructionList&        Instructions();
 	[[nodiscard]] const InstructionList&  Instructions() const;

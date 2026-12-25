@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/transferSubmits.h"
 
 #include <array>
 #include <deque>
@@ -61,13 +62,15 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
-	void                   HandleWriteFault(uint64_t vaddr);
+	void                   HandleWriteFault(uint64_t vaddr, uint64_t size = 1);
 	// Any thread: the pages a buffer holds that faulted since the last call.
 	[[nodiscard]] RangeSet TakeFaultedPages();
 	// Any thread: closes such pages before their upload is due.
 	void                   CloseAhead(uint64_t vaddr, uint64_t size);
 	// GPU thread: it stored to closed pages past their protection.
 	void                   NoteOwnStore(uint64_t vaddr, uint64_t size);
+	// The same for a store another thread made. False if the GPU wrote to its pages meanwhile.
+	[[nodiscard]] bool     NoteStorePast(uint64_t vaddr, uint64_t size);
 	// The range is no longer mapped. Leaves none of its pages closed.
 	void                   ForgetClosedPages(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
@@ -98,10 +101,17 @@ public:
 	void                   KeepForAddressReads(uint64_t vaddr, uint64_t size);
 	// The guest unmaps the range: buffers inside it age again.
 	void                   ForgetAddressReads(uint64_t vaddr, uint64_t size);
+	// Bytes of a range, from its start.
+	struct Part {
+		uint32_t offset = 0, size = 0;
+	};
+	// written_parts: all that a written range can receive, if that is not the whole of it. The other
+	// bytes stay the guest's, so reading them waits for nothing.
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
-	                                                        BufferId id              = {});
+	                                                        BufferId id              = {},
+	                                                        std::span<const Part> written_parts = {});
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -247,6 +257,7 @@ private:
 	template <bool insert>
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
+	void               RecordGpuClose(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
@@ -283,6 +294,7 @@ private:
 		uint64_t                    first   = 0; // Guest address of staging's first byte.
 		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
 		uint64_t                    tick    = 0; // The writes it waits for.
+		uint64_t                    submit  = 0; // Its number at m_transfer_submits, or 0: made.
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
@@ -316,8 +328,13 @@ private:
 	void FinishGuestTransfer(GuestTransfer& transfer);
 	// Buffers must outlive the transfers reading them.
 	void WaitGuestTransfers();
-	// Returns whether the writes were finished already.
-	bool SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick);
+	// Whether the transfer's copy has landed, and any thread's wait for it.
+	[[nodiscard]] bool HasLanded(const GuestTransfer& transfer) const;
+	void               WaitLanded(const GuestTransfer& transfer) const;
+	// Returns whether the writes were finished already. With `number`, m_transfer_submits may make the
+	// submission later, and gets asked for it by that number.
+	bool SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick,
+	                           uint64_t* number = nullptr);
 	void                   CopyHostStores();
 	// Stores downloaded bytes in guest memory, except those a host thread stored since.
 	void                   PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size);
@@ -344,6 +361,7 @@ private:
 	vk::CommandBuffer                                 m_transfer_command = nullptr;
 	vk::Fence                                         m_transfer_fence   = nullptr;
 	std::array<GuestTransfer, 32>                     m_guest_transfers;
+	std::unique_ptr<TransferSubmits>                  m_transfer_submits; // Null: see Create.
 	HotPages                                          m_hot_pages;
 	std::deque<GuestTransfer*>                        m_hot_transfers;
 	uint64_t                                          m_hot_tick  = 0; // Limit of the last start.
@@ -368,6 +386,8 @@ private:
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
 	uint64_t                                          m_draw_window = 0;
+	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.
+	uint64_t                                          m_gpu_closes_tick = 0;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;

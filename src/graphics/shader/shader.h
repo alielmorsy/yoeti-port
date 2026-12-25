@@ -180,6 +180,10 @@ struct ShaderVertexInputInfo {
 	bool                    has_dynamic_vertex_fetch = false;
 };
 
+// ShaderComputeInputInfo::dispatch_thread_dimensions of a dispatch whose thread counts only the GPU
+// knows: the shader data holds their address instead of the counts.
+inline constexpr uint8_t ThreadCountsByAddress = 2;
+
 struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	bool               async_compute              = false;
 	uint8_t            float_mode                 = 0xc0;
@@ -187,7 +191,7 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint32_t           workgroup_counts[3]        = {0, 0, 0};
 	uint64_t           indirect_args_address       = 0;
 	bool               group_id[3]                = {false, false, false};
-	bool               dispatch_thread_dimensions = false;
+	uint8_t            dispatch_thread_dimensions = 0; // The dispatch counts threads, not groups.
 	bool               lds_storage                = false;
 	int                thread_ids_num             = 0;
 	int                workgroup_register         = 0;

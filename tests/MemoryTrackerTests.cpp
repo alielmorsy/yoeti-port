@@ -1535,6 +1535,70 @@ void TestHostStores() {
   Check(written.Contains(0x1000, 0x60), "a taken store still hid a download");
 }
 
+void TestRepeatedFaults() {
+  using Libs::Graphics::RepeatedFaults;
+  constexpr uint64_t Page = 0x2010243000;
+  RepeatedFaults::Thread thread, other;
+  auto now = RepeatedFaults::Clock::now();
+  const auto past = [&](RepeatedFaults::Thread &who, uint64_t pc, uint64_t vaddr) {
+    now += std::chrono::microseconds(5);
+    return RepeatedFaults::StorePast(who, pc, vaddr, now);
+  };
+  // Stores that get through never fault twice, so nothing changes for them.
+  for (uint64_t i = 0; i < 1000; ++i) {
+    Check(!past(thread, 0x1000, Page + i * 0x1000), "a first fault did not open its page");
+  }
+  Check(!past(thread, 0x1000, Page) && !past(thread, 0x1004, Page) && !past(thread, 0x1000, Page + 8),
+        "another store was taken for a repeated one");
+  // The same store again: it and what follows on the page is stored, up to the limit.
+  Check(!past(thread, 0x2000, Page + 0x1d0) && past(thread, 0x2000, Page + 0x1d0),
+        "a store that does not get through still waits for its page");
+  Check(!past(other, 0x2000, Page + 0x1d0), "one thread's fault counted for another");
+  uint32_t stores = 1;
+  while (past(thread, 0x3000 + stores, Page + stores * 8)) {
+    ++stores;
+  }
+  Check(stores == RepeatedFaults::MaxStores, "a page is stored to past its protection without end");
+  // Another page, or time that has passed, ends it as well.
+  Check(!past(other, 0x2000, Page + 0x1d0) && past(other, 0x2000, Page + 0x1d0) &&
+            past(other, 0x2004, Page + 0x1d8) && !past(other, 0x2004, Page + 0x1000),
+        "a fresh page was not opened, or the known one was");
+  now += std::chrono::milliseconds(2);
+  Check(!past(other, 0x200c, Page + 16), "a page stays closed for good");
+  now += std::chrono::milliseconds(2);
+  Check(!past(other, 0x200c, Page + 16), "faults far apart counted as repeated");
+}
+
+// A store past the protection is uploaded, its page stays closed, and GPU-written pages refuse it.
+void TestStoresPastPages() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(4);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto upload = [&](uint64_t page, bool written) {
+    uint64_t bytes = 0;
+    tracker.ForEachUploadRange(
+        address + page * page_size, page_size, written,
+        [&](uint64_t, uint64_t size) noexcept { bytes += size; }, []() noexcept {});
+    return bytes;
+  };
+  Check(upload(0, false) == page_size && upload(0, false) == 0, "the page is not clean at first");
+  g_protection_calls = 0;
+  Check(tracker.TryMarkRegionAsStored(address + 0x1d0, 16), "a closed page refused a store");
+  Check(tracker.IsRegionCpuModified(address, 1), "the store would not be uploaded");
+  Check(upload(0, false) == page_size && g_protection_calls == 0,
+        "a store past the protection opened or closed its page");
+  Check(upload(1, true) == page_size, "the second page is not uploaded before its GPU write");
+  Check(!tracker.TryMarkRegionAsStored(address + page_size, 16), "a GPU-written page took a store");
+  Check(!tracker.IsRegionCpuModified(address + page_size, 1),
+        "a refused store left a GPU-written page dirty");
+  tracker.UnmarkRegionAsGpuModified(address + page_size, page_size);
+  Check(tracker.TryMarkRegionAsStored(address + page_size, 16), "the page refuses stores for good");
+  tracker.MarkRegionAsCpuModified(address, 4 * page_size);
+  Release(memory);
+}
+
 void TestGpuWriteTicks() {
   auto ticks = std::make_unique<Libs::Graphics::GpuWriteTicks>();
   constexpr uint64_t Block = 0x10000;
@@ -2068,6 +2132,8 @@ int main(int argc, char **argv) {
   TestFullRegionGpuUnmarkBatching();
   TestClosedDirtyPages();
   TestHostStores();
+  TestRepeatedFaults();
+  TestStoresPastPages();
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();

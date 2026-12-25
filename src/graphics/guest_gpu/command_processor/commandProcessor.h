@@ -56,12 +56,22 @@ private:
 	// For a packet suspended until the host can read GPU-written words: since when, and the shader
 	// inputs it found missing.
 	std::chrono::steady_clock::time_point      m_awaiting_since;
+	// The WAIT_REG_MEM it is suspended at, if any.
+	struct Wait {
+		uint64_t address = 0;
+		uint64_t ref     = 0;
+		uint64_t mask    = 0;
+		uint32_t func    = 0;
+		uint32_t size    = 0;
+	};
+	Wait m_wait;
 	std::vector<std::pair<uint64_t, uint64_t>> m_missing_inputs;
 	// Diagnostics: when these were found missing, by which shader, and the one that came last.
 	std::chrono::steady_clock::time_point m_missing_since;
 	uint64_t                              m_missing_reader     = 0;
 	size_t                                m_missing_last       = 0;
 	bool                                  m_missing_unfinished = false;
+	uint32_t                              m_missing_uses       = 0;
 };
 
 class CommandProcessor {
@@ -140,13 +150,20 @@ public:
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
+	// Whether an async compute queue can go on. Queues that wait for a label another one has written
+	// meanwhile are released for it.
+	[[nodiscard]] static bool FindsReadyCompute();
 	// What the GPU thread does between two packets, or two draws of a run.
 	void ProcessBetweenPackets();
+	void FinishCloses(const uint32_t* packet, uint32_t opcode);
 	// Notes the draw for other threads to prepare, or returns false: then it has to be done now, with
 	// no draw left noted.
 	bool NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args);
-	// Records the noted draws. Anything but register packets has to call it first.
+	// The same for a direct dispatch with the registers it has now.
+	bool NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
+	// Records the noted draws or dispatches. Anything but register packets has to call it first.
 	void RecordNotedDraws();
+	void ResumeReadAhead(const Pm4Execution& execution);
 	void SuspendPm4();
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
 	template <typename Dispatch>

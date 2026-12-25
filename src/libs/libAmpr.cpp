@@ -3,6 +3,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -1148,8 +1149,11 @@ private:
 			}
 			if (ready == nullptr) {
 				if (pending) {
-					// CPU and GPU fence writes do not notify the submission queue.
-					m_cv.wait_for(lock, std::chrono::microseconds(100));
+					// CPU and GPU fence writes do not notify the submission queue. A condition
+					// variable would sleep for at least 1 ms on Windows.
+					lock.unlock();
+					Common::Thread::SleepMicro(100);
+					lock.lock();
 				} else {
 					m_cv.wait(lock);
 				}

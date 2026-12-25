@@ -38,12 +38,17 @@ struct QueuedSubmit {
 	std::array<vk::CommandBuffer, 2> buffers; // The first may be null.
 	SubmitInfo                       submit;
 	uint64_t                         tick;
+	PageManager*                     pages;
+	uint64_t                         closes; // PageManager::Closes() when the commands ended.
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
 // Also called by the CommandRecorder's thread.
 void QueueSubmit(const void* data) {
-	const auto& [graphics, buffers, submit, tick] = *static_cast<const QueuedSubmit*>(data);
+	const auto& [graphics, buffers, submit, tick, pages, closes] =
+	    *static_cast<const QueuedSubmit*>(data);
+	// Once the GPU is done, completion labels tell the guest of what it wrote.
+	pages->FinishCloses(closes);
 
 	vk::TimelineSemaphoreSubmitInfo timeline_info {};
 	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
@@ -589,7 +594,12 @@ void CommandScheduler::CountWork() {
 
 void CommandScheduler::SubmitRecorded() {
 	constexpr uint32_t MinimumWork = 1;
-	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork) {
+	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
+	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
+	// waits for the results got longer and the frames no shorter, so it is off.
+	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
+	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
+	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
 		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
 		Flush();
 	}
@@ -776,7 +786,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	// Only one thread at a time submits a scheduler's work, so ticks follow the order of submission.
 	const auto tick = m_master.NextTick();
 	submit.AddSignal(m_master.Handle(), tick);
-	const QueuedSubmit work {&m_graphics, {first, m_command.m_buffer}, submit, tick};
+	auto&              pages = m_context.GetPageManager();
+	const QueuedSubmit work {
+	    &m_graphics, {first, m_command.m_buffer}, submit, tick, &pages, pages.Closes()};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit, &work, sizeof(work));
 	} else {
@@ -826,6 +838,7 @@ uint64_t CommandScheduler::SubmitBatched2(SubmitInfo submit) {
 
 	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
+	m_context.GetPageManager().FinishCloses();
 
 	m_submit_cmd_infos.clear();
 	m_submit_cmd_infos.reserve(m_pending_buffers.size());

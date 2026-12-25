@@ -365,7 +365,9 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 	for (size_t index = 0; index < program.blocks.size(); index++) {
 		const auto* block = program.blocks[index];
 		EmitBlock(ctx, block, [&](ValueEmitContext& lane, const IR::Inst& inst) {
+			EmitPageEntries(lane, inst, 0);
 			EmitStructuredInstruction(lane, structured, inst);
+			EmitPageEntries(lane, inst, 1);
 		});
 		EmitMeshWalkTables(ctx, block);
 		structured.block_exit_labels.emplace(block, ctx.state.current_label);
@@ -700,6 +702,7 @@ void EmitProgram(EmitterState& state) {
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
 	FindMeshWalks(ctx);
+	FindPageBases(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
 	if (program.info.uses_swizzle) {

@@ -61,12 +61,13 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
-	// A copy-only family's queue for buffer readbacks, or null. Only the GPU thread submits to it.
+	// A copy-only family's queue for buffer readbacks, or null.
 	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          transfer_queue        = nullptr;
 	// The family's second queue, or null. A queue runs its submissions in order, so copies of
-	// finished writes go here, past those that wait for the GPU. GPU thread only as well.
+	// finished writes go here, past those that wait for the GPU.
 	vk::Queue                          ready_transfer_queue  = nullptr;
+	Common::Mutex                      transfer_queue_mutex; // Of both.
 	// Partially resident buffers whose unbound ranges read zero, bound on `queue`.
 	bool                               sparse_buffers_enabled = false;
 	// Finest levels of large compressed textures that get no memory. 0 without sparse images.

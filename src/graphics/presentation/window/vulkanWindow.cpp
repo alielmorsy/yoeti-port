@@ -21,6 +21,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -634,15 +635,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
-	// KYTY_NATIVE_F16=0 keeps f16 maths in f32. A change rebuilds the stored shaders. NVIDIA only:
-	// --native-f16-only tests that f16 denormals survive there without DenormPreserve 16.
-	const auto* native_f16 = std::getenv("KYTY_NATIVE_F16");
+	// NVIDIA only: --native-f16-only tests that f16 denormals survive there without DenormPreserve 16.
 	graphics.native_f16_enabled =
 	    graphics.physical_device_properties.vendorID == 0x10deu && supported12.shaderFloat16 &&
 	    float_controls.shaderRoundingModeRTEFloat16 &&
 	    float_controls.shaderSignedZeroInfNanPreserveFloat16 &&
 	    float_controls.roundingModeIndependence == vk::ShaderFloatControlsIndependence::eAll &&
-	    (native_f16 == nullptr || std::strcmp(native_f16, "0") != 0);
+	    ShaderRecompiler::Spirv::AllowsNativeF16();
 	features12.shaderFloat16 = graphics.native_f16_enabled;
 	graphics.vulkan_memory_model_enabled =
 	    supported12.vulkanMemoryModel && supported12.vulkanMemoryModelDeviceScope;
@@ -900,7 +899,9 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 			// Only validation errors are fatal; GENERAL-type errors can come
 			// from unrelated loader/layer issues (e.g. a broken overlay).
 			error = static_cast<bool>(message_types &
-			                          vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation);
+			                          vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation) &&
+			        !FrameGeneration::IsKnownError(callback_data->pMessageIdName,
+			                                       callback_data->pMessage);
 			break;
 		default: severity_str = "?";
 	}

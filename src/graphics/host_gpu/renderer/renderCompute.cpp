@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "gpu_blit_shaders/gpu_thread_counts_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -14,6 +15,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -409,10 +411,23 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 	return &access;
 }
 
+void SetDispatchCounts(ShaderComputeInputInfo& input, const HW::ComputeShaderInfo& regs,
+                       const uint32_t (&counts)[3], uint32_t mode) {
+	const bool threads = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	const uint32_t group_sizes[] = {regs.cs_regs.num_thread_x, regs.cs_regs.num_thread_y,
+	                                regs.cs_regs.num_thread_z};
+	input.dispatch_thread_dimensions = threads;
+	for (uint32_t axis = 0; axis < 3u; ++axis) {
+		const auto size = threads ? std::max(group_sizes[axis], 1u) : 1u;
+		input.workgroup_counts[axis] = counts[axis] / size + (counts[axis] % size != 0u);
+	}
+}
+
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute,
-                                    std::vector<std::pair<uint64_t, uint64_t>>* missing) {
+                                    std::vector<std::pair<uint64_t, uint64_t>>* missing,
+                                    NotedDraw* noted) {
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -458,35 +473,31 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	input_info.async_compute = async_compute;
 	const bool use_thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
-	input_info.dispatch_thread_dimensions = use_thread_dimensions;
-	input_info.workgroup_counts[0]        = thread_group_x;
-	input_info.workgroup_counts[1]        = thread_group_y;
-	input_info.workgroup_counts[2]        = thread_group_z;
-	if (use_thread_dimensions) {
-		const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
-		                                cs_regs.cs_regs.num_thread_z};
-		for (uint32_t axis = 0; axis < 3u; ++axis) {
-			const auto size = std::max(group_sizes[axis], 1u);
-			const auto threads = input_info.workgroup_counts[axis];
-			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
-		}
-	}
+	SetDispatchCounts(input_info, cs_regs, {thread_group_x, thread_group_y, thread_group_z}, mode);
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) return;
+	if (noted != nullptr && noted->ready &&
+	    m_context.GetPipelineCache().FinishComputeProgram(cs_regs, noted->tables, noted->compute))
+	    [[likely]] {
+		PerfDiag::GetStats().dispatches_prepared.fetch_add(1, std::memory_order_relaxed);
+		input_info = noted->compute;
+	} else if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) {
+		return;
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
 		input_info.dispatch_threads_num[2]    = thread_group_z;
 	}
 
-	// 0x9ef8d7490c3c2086 and 0x2c38c3b24c35f102 mask EXEC at entry with
+	// The shaders of PlacesMeshParticles mask EXEC at entry with
 	// (flattened_srt[1] + global_id < flattened_srt[0]) && (global_id < flattened_srt[2]).
 	// For a single 64-thread workgroup whose CPU-known count leaves lanes 32..63 empty,
 	// re-select the 32-thread single-half module (exact for any input; >32 or GPU-written
 	// counts stay on the 64-thread 2-lane module).
 	const auto is_high_half_empty = [&](uint32_t threads) {
-		const auto hash = input_info.stage.module->info.shader_hash;
-		if (hash != 0x9ef8d7490c3c2086ull && hash != 0x2c38c3b24c35f102ull) return false;
+		if (!ShaderRecompiler::Spirv::PlacesMeshParticles(input_info.stage.module->info.shader_hash)) {
+			return false;
+		}
 		if (input_info.wave_size != 64u || input_info.host_subgroup_size != 32u ||
 		    input_info.threads_num[0] != threads || input_info.threads_num[1] != 1u ||
 		    input_info.threads_num[2] != 1u || input_info.workgroup_counts[0] != 1u ||
@@ -693,28 +704,102 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ResetBindings();
 }
 
-void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+namespace {
+
+struct ThreadCountParams {
+	uint64_t args;
+	uint64_t counts;
+	uint32_t group_size[3];
+};
+
+} // namespace
+
+void RenderExecutor::CreateThreadCounts() {
+	auto&                        graphics = m_context.GetGraphics();
+	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0,
+	                                   sizeof(ThreadCountParams)};
+	vk::PipelineLayoutCreateInfo layout {};
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges    = &push;
+	RequireVulkanSuccess(
+	    graphics.device.createPipelineLayout(&layout, nullptr, &m_thread_counts_layout),
+	    "create thread count pipeline layout");
+	m_thread_counts_pipeline =
+	    CreateComputePipeline(graphics.device, GPU_THREAD_COUNTS_SPV, m_thread_counts_layout,
+	                          "create thread count pipeline");
+	m_thread_counts = std::make_unique<Buffer>(
+	    graphics, m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 6 * sizeof(uint32_t));
+}
+
+void RenderExecutor::ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddress args,
+                                         const ShaderComputeInputInfo& input) {
+	ThreadCountParams params {args, m_thread_counts->BufferDeviceAddress(), {}};
+	for (uint32_t axis = 0; axis < 3u; ++axis) {
+		params.group_size[axis] = std::max<uint32_t>(input.threads_num[axis], 1u);
+	}
+	// Handle orders this after the dispatch that wrote the arguments and the last one that read the
+	// counts: the compute stage of its barrier includes the argument read before it.
+	const auto command = buffer.Handle();
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_thread_counts_pipeline);
+	command.pushConstants(m_thread_counts_layout, vk::ShaderStageFlagBits::eCompute, 0,
+	                      sizeof(params), &params);
+	command.dispatch(1, 1, 1);
+	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+}
+
+// Whether DispatchDirect may do something with known counts that an indirect dispatch cannot.
+static bool NeedsKnownCounts(RenderContext& context, const ShaderComputeInputInfo& input) {
+	using Kind            = ShaderRecompiler::IR::DescriptorBindingKind;
+	const auto& program   = input.stage.module->info;
+	const auto& info      = program.info;
+	const auto& resources = *input.stage.resources;
+	if (!info.images.empty() || info.uses_image_heap || info.uses_gds ||
+	    program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] != 0 ||
+	    resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None) {
+		return true;
+	}
+	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+		if (info.buffers[i].written &&
+		    context.GetTextureCache().IsMeta(
+		        DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute,
                                       std::vector<std::pair<uint64_t, uint64_t>>* missing) {
-	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
-	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
+	const bool counts_threads =
+	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
-		return;
+		return true;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
-		return;
+		return true;
 	}
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
+	if (counts_threads) {
+		input_info.dispatch_thread_dimensions = ThreadCountsByAddress;
+	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) return true;
+	if (counts_threads && NeedsKnownCounts(m_context, input_info)) [[unlikely]] {
+		m_cpu_thread_counts.insert(cs_regs.cs_regs.data_addr);
+		ResetBindings();
+		return false;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -736,7 +821,21 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
+	if (counts_threads) {
+		if (m_thread_counts == nullptr) [[unlikely]] {
+			CreateThreadCounts();
+		}
+		if (const auto dword = program.bindings.dispatch_thread_dword;
+		    dword != ShaderRecompiler::IR::PushData::NoStart) {
+			const auto threads = m_thread_counts->BufferDeviceAddress() + 3 * sizeof(uint32_t);
+			bindings.shader_data[dword]     = static_cast<uint32_t>(threads);
+			bindings.shader_data[dword + 1] = static_cast<uint32_t>(threads >> 32u);
+		}
+	}
 	RebindBuffers(bindings);
+	if (counts_threads) {
+		ConvertThreadCounts(buffer, args_buffer->BufferDeviceAddress() + args_offset, input_info);
+	}
 	auto* access = DescribeAccess(input_info, bindings, mode);
 	if (access) {
 		access->reads.Add(args_addr, sizeof(vk::DispatchIndirectCommand));
@@ -751,12 +850,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	vk_buffer.dispatchIndirect(counts_threads ? m_thread_counts->Handle() : args_buffer->Handle(),
+	                           counts_threads ? 0 : args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
 	FinishDepthWrites();
 	ResetBindings();
+	return true;
 }
 
 } // namespace Libs::Graphics

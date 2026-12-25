@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <cstdlib>
 #include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -34,6 +35,9 @@ constexpr uint32_t MaxCallDepth   = 8;
 // In a list the GPU thread is working on, the helper leaves the next few draws alone: the GPU
 // thread would reach them first.
 constexpr uint32_t Lead = 4;
+// A list the helper left again after fewer stages than this is resumed less and less often.
+constexpr uint32_t UsefulResume = 64;
+constexpr uint32_t MaxResumeGap = 1024;
 // Shaders share the views of a table, of which a scene has a few dozen; tables move to new bases.
 constexpr size_t MaxHeaps = 128;
 // A shader with this many misses is only tried now and then. A useful result takes back four, so
@@ -44,6 +48,16 @@ constexpr uint32_t RetryInterval = 16;
 // Room a place for results keeps for the next stage.
 constexpr size_t MaxKeptWords  = 1024;
 constexpr size_t MaxKeptImages = 64;
+constexpr size_t MaxKeptRanges = 256;
+
+// KYTY_KEEP_RANGES=1 keeps the list of what was read at its largest size, as before.
+bool FreesRanges() {
+	static const bool frees = [] {
+		const char* env = std::getenv("KYTY_KEEP_RANGES");
+		return env == nullptr || env[0] != '1';
+	}();
+	return frees;
+}
 
 // Reading the clock costs about as much as a small comparison.
 constexpr uint32_t TimedInterval = 16;
@@ -51,6 +65,12 @@ constexpr uint32_t TimedInterval = 16;
 constexpr uint64_t Busy = 1; // A result's key while one thread owns it.
 
 struct GiveUp {}; // Ends the work on a stage.
+
+// KYTY_READ_AHEAD_RESUME=0 at start leaves a list for good once the helper left it.
+const bool g_resume = [] {
+	const char* value = std::getenv("KYTY_READ_AHEAD_RESUME");
+	return value == nullptr || value[0] != '0';
+}();
 
 uint64_t ElapsedNs(Clock::time_point since) {
 	return static_cast<uint64_t>(
@@ -114,6 +134,14 @@ public:
 	const uint32_t*       packet = nullptr; // GPU thread.
 	uint64_t              dwords = 0;       // Helper.
 	uint32_t              buffers = 0;      // Helper.
+	// Stored last by the helper, which then does not touch the list again until it is resumed.
+	std::atomic_bool ended {false};
+	// Written by the GPU thread while the helper is through with the list.
+	std::vector<std::span<const uint32_t>>     rest;
+	std::vector<std::pair<uint32_t, uint32_t>> rest_registers;
+	uint64_t                                   rest_dispatch_base = 0;
+	// GPU thread: where it was resumed last, and from where on it may be again.
+	uint32_t resumed_at = 0, resume_from = 0, resume_gap = 1;
 };
 
 struct TableReadAhead::Shader {
@@ -272,7 +300,7 @@ TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mut
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
       m_results(std::make_unique<Result[]>(ResultSlots)),
       m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)), m_readers(readers),
-      m_registers(std::make_unique<Registers[]>(QueueCount)),
+      m_registers(std::make_unique<Registers[]>(QueueCount + 1u)),
       m_log(std::make_unique<Log>(m_memory)) {
 	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
 }
@@ -378,12 +406,41 @@ void TableReadAhead::End(bool complete) {
 	m_list = nullptr;
 }
 
-void TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
+bool TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
 	// A suspended packet runs again.
-	if (m_list != nullptr && m_list->packet != packet && (IsDraw(opcode) || IsDispatch(opcode))) {
-		m_list->packet = packet;
-		m_list->current.fetch_add(1, std::memory_order_relaxed);
+	if (m_list == nullptr || m_list->packet == packet || (!IsDraw(opcode) && !IsDispatch(opcode))) {
+		return false;
 	}
+	m_list->packet     = packet;
+	const auto current = m_list->current.fetch_add(1, std::memory_order_relaxed) + 1u;
+	return g_resume && m_list->ended.load(std::memory_order_acquire) &&
+	       m_list->seen.load(std::memory_order_relaxed) < current && current >= m_list->resume_from;
+}
+
+void TableReadAhead::Resume(std::vector<std::span<const uint32_t>>     rest,
+                            std::vector<std::pair<uint32_t, uint32_t>> registers,
+                            uint64_t                                   dispatch_base) {
+	EXIT_IF(m_list == nullptr || !m_list->ended.load(std::memory_order_relaxed));
+	auto&      list    = *m_list;
+	const auto current = list.current.load(std::memory_order_relaxed);
+	const auto read    = list.seen.load(std::memory_order_relaxed) - list.resumed_at;
+	list.resume_gap    = read >= UsefulResume ? 1u : std::min(list.resume_gap * 2u, MaxResumeGap);
+	list.resume_from   = current + list.resume_gap;
+	list.resumed_at    = current - 1u;
+	list.seen.store(current - 1u, std::memory_order_relaxed);
+	list.rest               = std::move(rest);
+	list.rest_registers     = std::move(registers);
+	list.rest_dispatch_base = dispatch_base;
+	list.ended.store(false, std::memory_order_relaxed);
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopped) {
+			return;
+		}
+		// The GPU thread is on this list now, and on the others later.
+		m_lists.push_front(list.shared_from_this());
+	}
+	m_ready.notify_one();
 }
 
 TableReadAhead::Place TableReadAhead::Here() const {
@@ -539,7 +596,8 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 			}
 			now = m_memory.compare(range.address, known);
 			if constexpr (!GpuThread) {
-				if (now == Words::GpuWritten) {
+				// Nothing tells of a later change to words without a stamp but another comparison.
+				if (now == Words::GpuWritten || (now == Words::Same && stamp == 0)) {
 					read->open.push_back(range);
 					read->open_words.insert(read->open_words.end(), known.begin(), known.end());
 					now = Words::Same;
@@ -685,6 +743,10 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 	counts.no_room       = take(NoRoom);
 	counts.lists         = take(Lists);
 	counts.cut_lists     = take(CutLists);
+	counts.resumed       = take(Resumed);
+	for (size_t i = 0; i < counts.cuts.size(); ++i) {
+		counts.cuts[i] = m_cuts[i].exchange(0, std::memory_order_relaxed);
+	}
 	counts.busy_ns       = take(BusyNs);
 	return counts;
 }
@@ -713,6 +775,11 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             static_cast<double>(c.busy_ns) / 1e6 / seconds, n(c.lists), n(c.cut_lists),
 	             n(c.read), n(c.passed), n(c.no_program), n(c.no_registers), n(c.skipped),
 	             n(c.gave_up), n(c.failed_checks), n(c.no_room));
+	std::fprintf(out,
+	             "    lists left early: GPU thread done %llu, limit %llu, unmapped buffer %llu, packet "
+	             "%llu, register list %llu, branch %llu, failed %llu | resumed %llu\n",
+	             n(c.cuts[0]), n(c.cuts[1]), n(c.cuts[2]), n(c.cuts[3]), n(c.cuts[4]), n(c.cuts[5]),
+	             n(c.cuts[6]), n(c.resumed));
 	if (m_check) {
 		std::fprintf(out,
 		             "    command buffers %llu, on pages with GPU-written bytes %llu, themselves "
@@ -752,23 +819,58 @@ void TableReadAhead::Run(const std::stop_token& stop) {
 #else
 		m_memory.close_written();
 #endif
-		auto&      registers = m_registers[list->queue];
-		bool       complete  = false;
+		// The queue's own registers may be those of a later list by the time one is resumed.
+		auto& registers = m_registers[list->rest.empty() ? list->queue : QueueCount];
+		bool  complete  = false;
 		try {
-			complete = ReadBuffer(*list, registers, reinterpret_cast<uint64_t>(list->commands.data()),
-			                      static_cast<uint32_t>(list->commands.size()), 0, stop);
+			complete = ReadList(*list, registers, stop);
 		} catch (const Common::CheckFailed&) {
 			Count(FailedChecks);
+			Leave(Cut::Failed);
 		} catch (const std::exception&) {
+			Leave(Cut::Failed);
 		}
 		if (!complete) {
 			// The queue's next list may take registers over from the part not read.
 			registers.Forget();
 			Count(CutLists);
 		}
+		list->ended.store(true, std::memory_order_release);
 		Count(Lists);
 		Count(BusyNs, ElapsedNs(start));
 	}
+}
+
+bool TableReadAhead::ReadList(List& list, Registers& registers, const std::stop_token& stop) {
+	const auto read = [&](std::span<const uint32_t> commands) {
+		return ReadBuffer(list, registers, reinterpret_cast<uint64_t>(commands.data()),
+		                  static_cast<uint32_t>(commands.size()), 0, stop);
+	};
+	if (list.rest.empty()) [[likely]] {
+		return read(list.commands);
+	}
+	Count(Resumed);
+	list.dwords = list.buffers = 0;
+	registers.Forget();
+	for (const auto& [offset, value]: list.rest_registers) registers.SetShader(offset, value);
+	registers.dispatch_base = list.rest_dispatch_base;
+	return std::ranges::all_of(list.rest, read);
+}
+
+bool TableReadAhead::ReadPackets(uint64_t address, void* data, uint64_t size) const {
+	return m_memory.read(address, data, size) || m_memory.read_host(address, data, size);
+}
+
+bool TableReadAhead::Leave(Cut reason, uint64_t address, uint32_t header) {
+	constexpr std::array names {"done", "limit", "unmapped buffer", "packet", "register list", "branch", "failed"};
+	constexpr uint32_t   MaxTold = 24;
+	m_cuts[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+	if (reason != Cut::Done && m_cuts_told < MaxTold) {
+		m_cuts_told++;
+		std::fprintf(stderr, "TableReadAhead: left a list at 0x%llx, header 0x%08x: %s\n",
+		             static_cast<unsigned long long>(address), header, names[static_cast<size_t>(reason)]);
+	}
+	return false;
 }
 
 // Follows a command buffer and those it calls. False when the rest of the list is not read.
@@ -779,16 +881,16 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 	for (;;) {
 		list.dwords += count;
 		if (depth > MaxCallDepth || ++list.buffers > MaxListBuffers || list.dwords > MaxListDwords) {
-			return false;
+			return Leave(Cut::Limit, address, count);
 		}
 		commands.resize(count);
-		if (count != 0 && !m_memory.read(address, commands.data(), uint64_t {count} * 4u)) {
-			return false;
+		if (count != 0 && !ReadPackets(address, commands.data(), uint64_t {count} * 4u)) {
+			return Leave(Cut::Unmapped, address, count);
 		}
 		bool chained = false;
 		for (uint32_t offset = 0; offset < count && !chained;) {
 			if (stop.stop_requested() || list.done.load(std::memory_order_acquire)) {
-				return false;
+				return Leave(Cut::Done);
 			}
 			const auto* packet = commands.data() + offset;
 			const auto  header = packet[0];
@@ -797,8 +899,9 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 				offset++;
 				continue;
 			}
+			const auto at = address + uint64_t {offset} * 4u;
 			if ((header >> 30u) != 3u || length > count - offset) {
-				return false;
+				return Leave(Cut::Packet, at, header);
 			}
 			const auto* payload = packet + 1;
 			const auto  values  = length - 1u;
@@ -806,8 +909,8 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 			const auto  read_pairs = [&](auto&& set) {
 				const auto entries = values >= 4u ? payload[3] & 0x3fffu : 0u;
 				pairs.resize(size_t {entries} * 2u);
-				if (entries != 0 && !m_memory.read(Address(payload[0], payload[1]), pairs.data(),
-				                                   uint64_t {entries} * 8u)) {
+				if (entries != 0 && !ReadPackets(Address(payload[0], payload[1]), pairs.data(),
+				                                 uint64_t {entries} * 8u)) {
 					return false;
 				}
 				for (uint32_t i = 0; i < entries; ++i) {
@@ -821,7 +924,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					break;
 				case Pm4::IT_SET_SH_REG_INDIRECT:
 					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetShader(reg, data); }))
-						return false;
+						return Leave(Cut::RegisterList, at, header);
 					break;
 				case Pm4::IT_SET_CONTEXT_REG:
 					for (uint32_t i = 1; i < values; ++i)
@@ -829,7 +932,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					break;
 				case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetContext(reg, data); }))
-						return false;
+						return Leave(Cut::RegisterList, at, header);
 					break;
 				case Pm4::IT_CLEAR_STATE: registers.ForgetContext(); break;
 				case Pm4::IT_NOP:
@@ -861,7 +964,9 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 						// As CpOpBranch: the taken side runs in place of the rest.
 						uint64_t   value = 0;
 						const auto compare = (payload[1] & ~7u) | (uint64_t {payload[2]} << 32u);
-						if (!m_memory.read(compare, &value, sizeof(value))) return false;
+						if (!ReadPackets(compare, &value, sizeof(value))) {
+							return Leave(Cut::Branch, at, header);
+						}
 						const auto mask      = payload[3] | (uint64_t {payload[4]} << 32u);
 						const auto reference = payload[5] | (uint64_t {payload[6]} << 32u);
 						const bool taken =
@@ -869,7 +974,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 						if (!taken && ((payload[0] & 3u) != 2u || (payload[12] & 0xfffffu) == 0)) break;
 						target += taken ? 7u : 10u;
 					} else if (length != 4u) {
-						return false;
+						return Leave(Cut::Packet, at, header);
 					} else {
 						chain = (payload[2] & (1u << 20u)) != 0;
 					}
@@ -919,6 +1024,13 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 							dispatch.indirect_args_address = length == 4u
 							    ? payload[0] | (uint64_t {payload[1]} << 32u)
 							    : registers.dispatch_base + payload[0];
+							const auto mode = payload[length == 4u ? 2u : 1u];
+							if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+								for (uint32_t axis = 0; axis < 3u; ++axis) {
+									dispatch.indirect_group_size[axis] =
+									    std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u);
+								}
+							}
 						}
 						ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
 						          Pm4::COMPUTE_USER_DATA_0, dispatch);
@@ -999,6 +1111,9 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		result->resources      = {};
 		result->specialization = {};
 	}
+	if (result->ranges.capacity() > MaxKeptRanges && FreesRanges()) [[unlikely]] {
+		std::vector<Range>().swap(result->ranges);
+	}
 	result->list            = list.shared_from_this();
 	result->plan            = plan;
 	result->shader          = shader;
@@ -1072,6 +1187,7 @@ bool TableReadAhead::Materialize(Result& result, const SrtRuntime& dispatch) {
 	    .read_specialization_memory = Log::ReadTable,
 	    .workgroup_counts           = dispatch.workgroup_counts,
 	    .indirect_args_address      = dispatch.indirect_args_address,
+	    .indirect_group_size        = dispatch.indirect_group_size,
 	    .image_heap                 = &heap,
 	    .page_watchers              = IR::SrtServeAll,
 	    .serve_load                 = Log::Serve,

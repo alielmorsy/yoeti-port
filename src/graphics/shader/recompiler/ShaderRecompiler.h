@@ -31,6 +31,7 @@ struct CompileOptions {
 
 struct TranslateResult {
 	IR::Program program;
+	Spirv::Profile profile; // The translation depends on it too.
 	std::string decoded_dump;
 	std::string cfg_dump;
 };
@@ -69,6 +70,8 @@ struct ShaderSource {
 };
 
 [[nodiscard]] const char* StageName(ShaderType stage);
+// How many programs were compiled for another profile than they were translated for.
+[[nodiscard]] uint32_t ProfileMismatches();
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);

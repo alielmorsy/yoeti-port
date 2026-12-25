@@ -1,10 +1,12 @@
 #include "FileTimeTestUtil.h"
 #include "common/assert.h"
+#include "common/compileLimit.h"
 #include "common/config.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/mappedOutput.h"
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -352,6 +355,88 @@ TEST(Thread, ReservesTheFastestCoreAndRestoresTheProcessAffinity) {
 	EXPECT_TRUE(CPU_EQUAL(&restored, &reserved));
 }
 #endif
+
+TEST(MappedOutput, HoldsWhatWasWrittenAndEndsWhereItIsCut) {
+	const auto path = std::filesystem::temp_directory_path() / "kyty_mapped_output_test.bin";
+	const auto read = [&path] {
+		std::ifstream file(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	const auto byte = [](size_t i, unsigned seed) { return static_cast<uint8_t>(i * 31 + (i >> 9) + seed); };
+
+	// The second file is shorter than the first and replaces it.
+	for (const size_t size: {size_t {3'000'001}, size_t {70'000}}) {
+		Common::MappedOutput output;
+		ASSERT_TRUE(output.Create(path, size + 100'000));
+		const auto bytes = output.Bytes();
+		ASSERT_EQ(bytes.size(), size + 100'000);
+		for (size_t i = 0; i < size; i++) {
+			bytes[i] = byte(i, static_cast<unsigned>(size));
+		}
+		EXPECT_FALSE(output.Finish(size + 100'001));
+		EXPECT_TRUE(output.Finish(size));
+		EXPECT_FALSE(output.Finish(size));
+		EXPECT_TRUE(output.Bytes().empty());
+		const auto content = read();
+		ASSERT_EQ(content.size(), size);
+		size_t wrong = 0;
+		for (size_t i = 0; i < size; i++) {
+			wrong += static_cast<uint8_t>(content[i]) != byte(i, static_cast<unsigned>(size));
+		}
+		EXPECT_EQ(wrong, 0u);
+	}
+	Common::MappedOutput output;
+	EXPECT_FALSE(output.Create(path, 0));
+	EXPECT_FALSE(output.Create(path / "below_a_file.bin", 1000));
+	std::filesystem::remove(path);
+}
+
+uint64_t g_free_commit = 0;
+
+TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
+	using Common::CompileLimit;
+	constexpr uint64_t GB = 1ull << 30u, Large = 200'000, Giant = 2'000'000, Small = 1000;
+	const auto         free_commit = [] { return g_free_commit; };
+
+	// Plenty: several large ones, each counted with what the others may still take.
+	CompileLimit limit(true, free_commit);
+	g_free_commit = CompileLimit::KeepFree + 3 * CompileLimit::Bytes(Large);
+	EXPECT_TRUE(limit.TryStart(Large));
+	EXPECT_TRUE(limit.TryStart(Large));
+	EXPECT_TRUE(limit.TryStart(Large));
+	EXPECT_FALSE(limit.TryStart(Large));
+	limit.Finish(Large);
+	EXPECT_TRUE(limit.TryStart(Large));
+	for (int i = 0; i < 3; i++) {
+		limit.Finish(Large);
+	}
+
+	// Nearly none: one of each kind still runs, so nothing waits forever.
+	g_free_commit = GB / 4;
+	EXPECT_TRUE(limit.TryStart(Giant));
+	EXPECT_FALSE(limit.TryStart(Large));
+	EXPECT_TRUE(limit.TryStart(Small));
+	EXPECT_FALSE(limit.TryStart(Small));
+	EXPECT_TRUE(limit.TryStart(0));
+	limit.Finish(Small);
+	EXPECT_TRUE(limit.TryStart(Small));
+	limit.Finish(Giant);
+	EXPECT_TRUE(limit.TryStart(Large));
+	limit.Finish(Small);
+	limit.Finish(Large);
+
+	// Everything finished is forgotten.
+	g_free_commit = CompileLimit::KeepFree + 2 * CompileLimit::Bytes(Large);
+	EXPECT_TRUE(limit.TryStart(Large));
+	EXPECT_TRUE(limit.TryStart(Large));
+
+	CompileLimit off(false, free_commit);
+	g_free_commit = 0;
+	for (int i = 0; i < 20; i++) {
+		EXPECT_TRUE(off.TryStart(Giant));
+	}
+	EXPECT_GT(Common::FreeCommitBytes(), 0u);
+}
 
 } // namespace
 

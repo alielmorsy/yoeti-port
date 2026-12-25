@@ -22,7 +22,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <fmt/format.h>
 #include <map>
 #include <span>
@@ -507,6 +510,12 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	return TranslateProgram(source.decoded, options);
 }
 
+static std::atomic<uint32_t> g_profile_mismatches {0};
+
+uint32_t ProfileMismatches() {
+	return g_profile_mismatches.load();
+}
+
 TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileOptions& options) {
 	EXIT_IF(decoded.instructions.empty());
 	if (decoded.has_swap_pc) {
@@ -625,6 +634,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);
+	result.profile = *options.profile;
 	if (options.dump_ir) {
 		result.decoded_dump = std::move(decoded_dump);
 		result.cfg_dump     = std::move(cfg_dump);
@@ -638,6 +648,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	const auto emit_begin = std::chrono::steady_clock::now();
 	auto& ir = translated.program;
 	const auto* stage = StageName(ir.stage);
+	if (translated.profile != *options.profile && g_profile_mismatches.fetch_add(1) == 0) [[unlikely]] {
+		std::fprintf(stderr,
+		             "ShaderRecompiler warning: %s 0x%016" PRIx64 " was translated for another profile "
+		             "than it is compiled for (native f16 %d, then %d); more are not reported\n",
+		             stage, ir.shader_hash, translated.profile.native_f16, options.profile->native_f16);
+	}
 	IR::ApplyResourceSpecialization(ir, specialization);
 	// The resource plan owns host descriptor evaluation now. Keep only dependencies consumed
 	// by GPU memory operations; bound descriptor dwords must not retain shader instructions.

@@ -437,7 +437,8 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	const vk::FenceCreateInfo fence_info {};
 	RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &fence), "create texture bind fence");
 	if (ready_transfer_queue != nullptr) {
-		// Its copies never wait for the GPU, so neither does this. Used by the GPU thread only.
+		// Its copies never wait for the GPU, so neither does this.
+		Common::LockGuard lock(transfer_queue_mutex);
 		RequireVulkanSuccess(ready_transfer_queue.bindSparse(1, &bind_info, fence), "bind texture memory");
 	} else {
 		CommandRecorder::SyncQueue();

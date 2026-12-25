@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/emitterCount.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
@@ -30,6 +31,7 @@
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -632,6 +634,30 @@ static CpuOnlyLoads g_cpu_only_loads;
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const auto hook = EmitterCount::g_hook.load(std::memory_order_relaxed);
+	    hook != 0 && info->exception_address == hook) [[unlikely]] {
+		const auto closed = Libs::LibKernel::Memory::IsClosedForGpu;
+		EmitterCount::Count(
+		    info->rdi, hook - EmitterCount::HookOffset + EmitterCount::BudgetOffset,
+		    [closed](uint64_t vaddr, auto& value) {
+			    if (Libs::LibKernel::Memory::TryReadBacking(vaddr, &value, sizeof(value))) {
+				    return true;
+			    }
+			    if (closed(vaddr, sizeof(value))) {
+				    return false;
+			    }
+			    std::memcpy(&value, reinterpret_cast<const void*>(vaddr), sizeof(value));
+			    return true;
+		    },
+		    closed);
+		auto* context = static_cast<PCONTEXT>(info->native_context);
+		context->Rbx  = context->Rdi; // The instruction the hook replaced.
+		context->Rip += 3;
+		return true;
+	}
+#endif
+
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::EmulatedInstructions);
@@ -681,6 +707,23 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				Loader::X64InstructionEmulator::CompleteLoad(
 				    info->native_context, CpuOnlyLoads::LoadLength, value, edx);
 				return true;
+			}
+		}
+		if (access == GpuAccess::Write) {
+			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
+			        info->native_context, info->access_violation_vaddr, IsReadableRange);
+			    end != 0) {
+				using Libs::LibKernel::Memory::LoopStore;
+				const auto way =
+				    Libs::LibKernel::Memory::PrepareLoopStore(info->access_violation_vaddr, end);
+				if (way == LoopStore::Opened ||
+				    (way == LoopStore::InPlace &&
+				     Loader::X64InstructionEmulator::TryEmulateLoop(
+				         info->native_context, end, IsReadableRange,
+				         Libs::LibKernel::Memory::StoreInPlace))) {
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+					return true;
+				}
 			}
 		}
 		if (access == GpuAccess::Write &&
@@ -1336,6 +1379,23 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 			EXIT("Failed to apply game cheat\n");
 		}
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (std::string title_id, version;
+	    EmitterCount::Enabled() && !m_programs.empty() &&
+	    SystemContentParamSfoGetString("TITLE_ID", &title_id) && title_id == "PPSA26344" &&
+	    SystemContentParamSfoGetString("APP_VER", &version) && version == "01.512.000") {
+		constexpr std::array<uint8_t, 3> code {0x48, 0x89, 0xfb};
+		const auto*                      game = m_programs.front();
+		if (const auto hook = game->base_vaddr + EmitterCount::HookOffset;
+		    EmitterCount::BudgetOffset < game->mapped_size &&
+		    std::memcmp(reinterpret_cast<const void*>(hook), code.data(), code.size()) == 0) {
+			EmitterCount::g_hook             = hook;
+			*reinterpret_cast<uint8_t*>(hook) = 0x06; // No instruction in 64-bit code.
+			(void)Common::VirtualMemory::FlushInstructionCache(hook, 1);
+			Log::WriteToConsoleAndLog("Game: counts its particle emitters.\n");
+		}
+	}
+#endif
 	// Off until a run has compared every value with the one a copy brings: KYTY_EMITTER_LOADS=1.
 	const char* emitter_loads = std::getenv("KYTY_EMITTER_LOADS");
 	if (std::string title_id, version;

@@ -2512,6 +2512,10 @@ void TestShaderCacheRecords() {
 
 } // namespace
 
+namespace Common::Thread {
+bool SetCurrentPriorityHighest() { return true; }
+} // namespace Common::Thread
+
 namespace Common {
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }

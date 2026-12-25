@@ -1275,6 +1275,11 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		const auto  reason = !image.WasFilled()         ? PerfDiag::UploadReason::New
+		                     : image.IsBufferModified() ? PerfDiag::UploadReason::GpuWrite
+		                                                : PerfDiag::UploadReason::CpuWrite;
+		const auto& bytes  = PerfDiag::GetStats().texture_upload_bytes;
+		const auto  before = bytes.load(std::memory_order_relaxed);
 		if (image.block_alias) {
 			PublishBlockAliases(image);
 		}
@@ -1285,6 +1290,12 @@ void TextureCache::InitializeImage(ImageId id) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
 			}
 			UploadImage(image, *source, source_offset);
+		}
+		if (auto& name = PerfDiag::RecordImageUpload(image.info.data.address, image.info.data.size,
+		                                             static_cast<uint32_t>(image.info.pixel_format), reason,
+		                                             bytes.load(std::memory_order_relaxed) - before);
+		    name.empty()) {
+			name = DescribeImage(image.info);
 		}
 		image.ClearBufferModified();
 	}
@@ -2939,6 +2950,7 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::fprintf(out, "    retired images: %zu kept (%.1f MB) %.1f/s reused\n", m_retired_images.size(),
 	             retired_bytes / (1024.0 * 1024.0), std::exchange(m_reused_images, 0) / seconds);
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
+	PerfDiag::PrintImageUploads(out);
 }
 
 void TextureCache::RunGarbageCollector() {
@@ -2959,6 +2971,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
+	uint64_t downloaded = 0;
 	const auto collect = [&](bool allow_aggressive) {
 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
@@ -2980,6 +2993,22 @@ void TextureCache::RunGarbageCollector() {
 		// first.
 		m_lru_cache.ForEachItemBelow(tick - texture_age,
 		                             [&](ImageId id) { candidates.push_back(id); });
+		if (m_card_full) {
+			// The limit counts images: thousands of tiny ones that a loading screen left kept 1 GB of
+			// idle targets waiting behind them. Without the table textures, which stay anyway, there is
+			// little to sort.
+			std::erase_if(candidates, [&](ImageId id) {
+				auto& image = m_slot_images[id];
+				if (image.heap_refs.load(std::memory_order_relaxed) == 0u) {
+					return false;
+				}
+				TouchImage(image);
+				return true;
+			});
+			std::ranges::stable_sort(candidates, std::greater {}, [&](ImageId id) {
+				return m_slot_images[id].AccountedSize();
+			});
+		}
 		for (const auto id: candidates) {
 			if (deletions == 0) {
 				break;
@@ -2997,13 +3026,24 @@ void TextureCache::RunGarbageCollector() {
 			    (!owner->info.IsBlock() || owner->SafeToDownload())) {
 				continue;
 			}
+			// Largest first, one frame could otherwise copy hundreds of MB. One image always goes. A
+			// quarter of the download ring: more would wrap it while the GPU still fills it, and then
+			// this thread waits. Checked before the edges are hashed, as the skipped come every frame.
+			constexpr uint64_t MaxDownload = 16ull << 20u;
+			const auto         size        = owner->AccountedSize();
+			if (m_card_full && downloaded != 0 && downloaded + size > MaxDownload &&
+			    owner->SafeToDownload()) {
+				continue;
+			}
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
+			const bool download = owner->SafeToDownload();
 			// DownloadImageMemory drops m_lock for the copy, so owner is not used after this.
-			if (owner->SafeToDownload() &&
+			if (download &&
 			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
 				continue;
 			}
+			downloaded += download ? size : 0;
 			--deletions;
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
