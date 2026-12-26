@@ -27,7 +27,7 @@ namespace Libs::Graphics::DrawStats {
 [[nodiscard]] inline bool Enabled() noexcept {
 	static const bool enabled = [] {
 		const char* env = std::getenv("KYTY_DRAW_STATS");
-		return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+		return PerfDiag::g_enabled && env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 	}();
 	return enabled;
 }

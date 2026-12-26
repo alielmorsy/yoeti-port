@@ -48,24 +48,6 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	return flags;
 }
 
-// The finest level of a texture that is worth its memory. Smaller textures keep all levels.
-constexpr uint32_t LARGE_TEXTURE_SIZE = 2048;
-
-[[nodiscard]] uint32_t FirstLoadedLevel(const GraphicContext& graphics, const ImageInfo& info) {
-	if (info.all_levels || !info.IsBlock() || !info.IsTiled() || info.HasMetadata() ||
-	    info.type != Prospero::ImageType::kColor2D || info.resources.layers != 1 ||
-	    info.samples != 1) {
-		return 0;
-	}
-	const auto size  = std::max(info.extent.width, info.extent.height);
-	uint32_t   level = 0;
-	while (level < graphics.skipped_texture_levels && level + 1 < info.resources.levels &&
-	       size >> level >= LARGE_TEXTURE_SIZE) {
-		level++;
-	}
-	return level;
-}
-
 [[nodiscard]] bool HasFormatFeature(vk::FormatProperties      properties,
                                     vk::FormatFeatureFlagBits feature) {
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
@@ -752,6 +734,24 @@ static bool GetProperties(GraphicContext& graphics, const ImageInfo& info, vk::I
 	       static_cast<bool>(properties.sampleCounts & vulkan_sample_count(info.samples));
 }
 
+// The finest level of a texture that is worth its memory. Smaller textures keep all levels.
+static constexpr uint32_t LARGE_TEXTURE_SIZE = 2048;
+
+uint32_t FirstLoadedLevel(const GraphicContext& graphics, const ImageInfo& info) {
+	if (info.all_levels || !info.IsBlock() || !info.IsTiled() || info.HasMetadata() ||
+	    info.type != Prospero::ImageType::kColor2D || info.resources.layers != 1 ||
+	    info.samples != 1) {
+		return 0;
+	}
+	const auto size  = std::max(info.extent.width, info.extent.height);
+	uint32_t   level = 0;
+	while (level < graphics.skipped_texture_levels && level + 1 < info.resources.levels &&
+	       size >> level >= LARGE_TEXTURE_SIZE) {
+		level++;
+	}
+	return level;
+}
+
 bool Supported(GraphicContext& graphics, const ImageInfo& info) {
 	const auto                usage = ImageUsageFlags(graphics, info);
 	vk::ImageFormatProperties limits {};
@@ -808,7 +808,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	const auto first_level = FirstLoadedLevel(graphics, info);
+	const auto first_level = ImageOps::FirstLoadedLevel(graphics, info);
 	if ((first_level == 0 || !graphics.CreateImageFromLevel(create, first_level, backing)) &&
 	    !graphics.CreateImage(create, backing, info.IsBlock())) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",

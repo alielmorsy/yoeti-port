@@ -739,7 +739,7 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 #endif
 	g_gpu_state = gpu;
-	PerfDiag::t_counts_gpu_thread = true;
+	PerfDiag::t_counts_gpu_thread = PerfDiag::g_enabled;
 	gpu->m_renderer.GetPageManager().CloseLateHere(true);
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -1785,7 +1785,7 @@ void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 		if (!ready) {
 			return;
 		}
-		if (!missing.empty()) {
+		if (PerfDiag::g_enabled && !missing.empty()) {
 			const auto [address, size] = missing[execution->m_missing_last];
 			const auto write           = PerfDiag::LatestGpuWrite(address, size);
 			auto&      read            = PerfDiag::GetWriteHistory().suspended_reads[

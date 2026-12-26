@@ -1,0 +1,83 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei"
+        x:Class="Yotei.MainWindow" x:DataType="ui:Model" Title="Yōtei Launcher"
+        Width="1280" Height="800" MinWidth="1040" MinHeight="680" WindowStartupLocation="CenterScreen"
+        ExtendClientAreaToDecorationsHint="True" ExtendClientAreaChromeHints="NoChrome" ExtendClientAreaTitleBarHeightHint="-1">
+  <!-- Maximized, Windows lets a window reach a little over the screen. -->
+  <Panel Margin="{Binding $parent[Window].OffScreenMargin}">
+    <Panel x:Name="ArtLayer" IsVisible="False">
+      <ui:MistScene IsVisible="{Binding Art, Converter={x:Static ObjectConverters.IsNull}}"/>
+      <ui:Cover Source="{Binding Art}" FocusPoint="0.86,0.5"/>
+      <Border IsVisible="{Binding Art, Converter={x:Static ObjectConverters.IsNotNull}}">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0%,50%" EndPoint="66%,50%">
+            <GradientStop Offset="0" Color="#F2E0E2E1"/>
+            <GradientStop Offset="0.52" Color="#EAE0E2E1"/>
+            <GradientStop Offset="0.74" Color="#98E0E2E1"/>
+            <GradientStop Offset="1" Color="#00E0E2E1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
+      <Border Height="96" VerticalAlignment="Top" IsVisible="{Binding Art, Converter={x:Static ObjectConverters.IsNotNull}}">
+        <Border.Background><LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%"><GradientStop Offset="0" Color="#C8E0E2E1"/><GradientStop Offset="1" Color="#00E0E2E1"/></LinearGradientBrush></Border.Background>
+      </Border>
+    </Panel>
+
+    <ui:Slant x:Name="Night"/>
+    <ThemeVariantScope RequestedThemeVariant="Dark">
+      <Panel x:Name="StageBox" TextElement.Foreground="{DynamicResource Text}"/>
+    </ThemeVariantScope>
+    <ThemeVariantScope x:Name="MainScope">
+      <ScrollViewer x:Name="Main" Margin="0,58,0,0" HorizontalAlignment="Left" HorizontalScrollBarVisibility="Disabled" TextElement.Foreground="{DynamicResource Text}">
+        <!-- An own layer for the focus ring, or it would be painted over the top bar when scrolled. -->
+        <VisualLayerManager><Border x:Name="PageBox" Padding="38,22,38,48"/></VisualLayerManager>
+      </ScrollViewer>
+    </ThemeVariantScope>
+    <ThemeVariantScope x:Name="GoScope" RequestedThemeVariant="Dark" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,40,34">
+      <Button x:Name="GoButton" Classes="play" Content="{Binding PlayText}" IsEnabled="{Binding CanPlay}" Click="OnPlay"/>
+    </ThemeVariantScope>
+
+    <Border x:Name="Bar" Height="58" VerticalAlignment="Top" Background="Transparent">
+      <DockPanel LastChildFill="False">
+        <ThemeVariantScope x:Name="NavScope" DockPanel.Dock="Left"><StackPanel x:Name="Nav" Orientation="Horizontal" Spacing="4" Margin="38,0,0,0" VerticalAlignment="Center"/></ThemeVariantScope>
+        <ThemeVariantScope x:Name="WinScope" DockPanel.Dock="Right">
+          <StackPanel Orientation="Horizontal">
+            <TextBlock x:Name="ShortcutHint" VerticalAlignment="Center" FontSize="13" Margin="0,0,6,0" Foreground="{DynamicResource Soft}"/>
+            <Button x:Name="PadButton" Classes="plain" Padding="12,6" Margin="0,0,10,0" CornerRadius="16" VerticalAlignment="Center" Click="OnPad">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Ellipse x:Name="PadDot" Width="7" Height="7" Fill="{DynamicResource Good}" VerticalAlignment="Center" IsVisible="False"/>
+                <Path Width="22" Height="16" Stretch="Uniform" Stroke="{DynamicResource Text}" StrokeThickness="1.6" StrokeJoin="Round" StrokeLineCap="Round"
+                      Data="M5 3C9 1.6 15 1.6 19 3c1.6 3.5 3 8 3 10.5 0 3-3 3.2-4 .8L16.5 12h-9L6 14.3c-1 2.4-4 2.2-4-.8C2 11 3.400 6.500 5 3z M8.500 6v3M7 7.500h3M15.500 7.500h.01"/>
+                <TextBlock x:Name="PadText" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Classes="win" AutomationProperties.Name="Minimize" Click="OnMinimize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2 6h8"/></Button>
+            <Button Classes="win" AutomationProperties.Name="Maximize" Click="OnMaximize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2.5 2.5h7v7h-7z"/></Button>
+            <Button Classes="win close" AutomationProperties.Name="Close" Click="OnClose"><Path Width="12" Height="12" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.2" Data="M2.5 2.5l7 7m0-7l-7 7"/></Button>
+          </StackPanel>
+        </ThemeVariantScope>
+      </DockPanel>
+    </Border>
+
+    <ui:Gust x:Name="Leaves"/>
+    <ThemeVariantScope RequestedThemeVariant="Dark" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,60,0,0">
+      <Border x:Name="Shortcuts" Background="{DynamicResource Surface}" CornerRadius="10" Padding="20,12" IsVisible="False"
+              BoxShadow="0 6 16 0 #48000000" IsHitTestVisible="False">
+        <StackPanel Orientation="Horizontal" Spacing="20" TextElement.Foreground="{DynamicResource Text}">
+          <TextBlock FontWeight="Bold" Foreground="{StaticResource Ginkgo}" Text="D-pad"/>
+          <TextBlock Text="Left / right    Change tab"/>
+          <TextBlock Text="Up / down    Scroll"/>
+          <TextBlock x:Name="HomeKey"/>
+          <TextBlock x:Name="LaunchKey" FontWeight="Bold" Foreground="{StaticResource Ginkgo}"/>
+        </StackPanel>
+      </Border>
+    </ThemeVariantScope>
+    <ThemeVariantScope RequestedThemeVariant="Dark" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="38,0,0,28">
+      <Border x:Name="ToastBox" IsVisible="False" Background="#16181B" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="18,12" MaxWidth="640" BoxShadow="0 8 24 0 #48000000" AutomationProperties.LiveSetting="Polite">
+        <DockPanel>
+          <Button x:Name="ToastAction" DockPanel.Dock="Right" Classes="link" Margin="18,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource Ginkgo}"/>
+          <TextBlock x:Name="ToastText" FontWeight="Bold" TextWrapping="Wrap" Foreground="{DynamicResource Text}" VerticalAlignment="Center"/>
+        </DockPanel>
+      </Border>
+    </ThemeVariantScope>
+  </Panel>
+</Window>

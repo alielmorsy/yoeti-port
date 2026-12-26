@@ -598,7 +598,7 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	const bool  resumed     = std::exchange(diag.suspended, 0) == addr;
 	bool        gpu_written = LibKernel::Memory::NeedsGpuReadback(addr, sizeof(uint32_t));
 	if (gpu_written && !resumed) {
-		auto  known = diag.blocks.size() < 32u ? CondExecBlockPackets(block, exec_count) : "";
+		auto  known = PerfDiag::g_enabled && diag.blocks.size() < 32u ? CondExecBlockPackets(block, exec_count) : "";
 		if (!known.empty() && diag.blocks.insert(known).second) {
 			std::fprintf(stderr, "[PERF_DIAG] COND_EXEC on GPU data at 0x%llx, %u dwords, packets:%s\n",
 			             static_cast<unsigned long long>(addr), exec_count, known.c_str());

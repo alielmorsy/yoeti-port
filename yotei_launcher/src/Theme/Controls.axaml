@@ -1,0 +1,254 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei">
+
+  <!-- Two colours, so it shows on the mist and on the night. Only appears for keyboard use. -->
+  <FocusAdornerTemplate x:Key="Ring">
+    <Panel AdornerLayer.IsClipEnabled="False">
+      <Border BorderThickness="2" BorderBrush="#16181B" CornerRadius="10" Margin="-5">
+        <Border BorderThickness="2" BorderBrush="#F2B01E" CornerRadius="8"/>
+      </Border>
+    </Panel>
+  </FocusAdornerTemplate>
+
+  <!-- Classes: (none) outlined, ink, play, plain, link, nav, win -->
+  <ControlTheme x:Key="{x:Type Button}" TargetType="Button">
+    <Setter Property="ClipToBounds" Value="False"/>
+    <Setter Property="Background" Value="{DynamicResource Raised}"/>
+    <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="CornerRadius" Value="8"/>
+    <Setter Property="Padding" Value="16,8"/>
+    <Setter Property="MinHeight" Value="36"/>
+    <Setter Property="FontWeight" Value="Bold"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <ContentPresenter x:Name="PART_ContentPresenter" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                          CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}">
+          <ContentPresenter.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/><BrushTransition Property="BorderBrush" Duration="0:0:0.15"/></Transitions></ContentPresenter.Transitions>
+        </ContentPresenter>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^:pointerover"><Setter Property="Background" Value="{DynamicResource Hover}"/><Setter Property="BorderBrush" Value="{DynamicResource Edge}"/></Style>
+    <Style Selector="^:pressed"><Setter Property="Background" Value="{DynamicResource Pressed}"/><Setter Property="RenderTransform" Value="translateY(1px)"/></Style>
+    <Style Selector="^:disabled"><Setter Property="Opacity" Value="0.48"/></Style>
+
+    <Style Selector="^.ink">
+      <Setter Property="Background" Value="{DynamicResource Chosen}"/>
+      <Setter Property="Foreground" Value="{DynamicResource ChosenText}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource Chosen}"/>
+      <Style Selector="^:pointerover"><Setter Property="Opacity" Value="0.9"/></Style>
+      <Style Selector="^:pressed"><Setter Property="Opacity" Value="0.82"/><Setter Property="RenderTransform" Value="translateY(1px)"/></Style>
+    </Style>
+
+    <Style Selector="^.play">
+      <Setter Property="Background" Value="{StaticResource Ginkgo}"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="FontFamily" Value="{StaticResource Display}"/>
+      <Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="FontSize" Value="19"/>
+      <Setter Property="Padding" Value="36,14"/>
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border x:Name="PART_Border" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}" BoxShadow="0 4 14 0 #2A000000">
+            <Border.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/></Transitions></Border.Transitions>
+            <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"/>
+          </Border>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:pointerover"><Setter Property="Background" Value="{StaticResource GinkgoHot}"/></Style>
+      <Style Selector="^:pressed"><Setter Property="Background" Value="{StaticResource GinkgoPress}"/><Setter Property="RenderTransform" Value="translateY(2px)"/></Style>
+      <Style Selector="^:disabled">
+        <Setter Property="Opacity" Value="1"/>
+        <Setter Property="Background" Value="{DynamicResource Sunk}"/>
+        <Setter Property="Foreground" Value="{DynamicResource Soft}"/>
+        <Style Selector="^ /template/ Border#PART_Border"><Setter Property="BoxShadow" Value="0 0 0 0 #00000000"/></Style>
+      </Style>
+      <Style Selector="^.playing:disabled">
+        <Setter Property="Background" Value="{DynamicResource Chosen}"/>
+        <Setter Property="Foreground" Value="{DynamicResource ChosenText}"/>
+      </Style>
+    </Style>
+
+    <Style Selector="^.plain, ^.nav, ^.win">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="MinHeight" Value="0"/>
+      <Style Selector="^:pointerover"><Setter Property="Background" Value="{DynamicResource Veil}"/><Setter Property="BorderBrush" Value="Transparent"/></Style>
+      <Style Selector="^:pressed"><Setter Property="Background" Value="{DynamicResource Veil}"/><Setter Property="RenderTransform" Value="none"/></Style>
+    </Style>
+    <Style Selector="^.nav">
+      <Setter Property="Foreground" Value="{DynamicResource Soft}"/>
+      <Setter Property="FontSize" Value="14.5"/>
+      <Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="Padding" Value="13,7"/>
+      <Style Selector="^:pointerover"><Setter Property="Foreground" Value="{DynamicResource Text}"/></Style>
+      <Style Selector="^.here">
+        <Setter Property="Background" Value="{DynamicResource Chosen}"/>
+        <Setter Property="Foreground" Value="{DynamicResource ChosenText}"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+      </Style>
+    </Style>
+    <Style Selector="^.win">
+      <Setter Property="CornerRadius" Value="0"/>
+      <Setter Property="Width" Value="46"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="VerticalAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Arrow"/>
+      <Style Selector="^.close:pointerover">
+        <Setter Property="Background" Value="#9C2C1C"/>
+        <Setter Property="Foreground" Value="White"/>
+      </Style>
+    </Style>
+    <Style Selector="^.link">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Ginkgo}"/>
+      <Setter Property="BorderThickness" Value="0,0,0,2"/>
+      <Setter Property="CornerRadius" Value="0"/>
+      <Setter Property="Padding" Value="1,0"/>
+      <Setter Property="MinHeight" Value="0"/>
+      <Style Selector="^:pointerover"><Setter Property="Background" Value="{StaticResource Ginkgo}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="BorderBrush" Value="{StaticResource Ginkgo}"/></Style>
+      <Style Selector="^:pressed"><Setter Property="Background" Value="{StaticResource GinkgoPress}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="RenderTransform" Value="none"/></Style>
+    </Style>
+  </ControlTheme>
+
+  <!-- Every on/off setting is a switch. -->
+  <ControlTheme x:Key="{x:Type CheckBox}" TargetType="CheckBox">
+    <Setter Property="Background" Value="{DynamicResource Edge}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border x:Name="Track" Width="46" Height="26" CornerRadius="13" Background="{TemplateBinding Background}">
+          <Border.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.18"/></Transitions></Border.Transitions>
+          <Border x:Name="Knob" Width="20" Height="20" Margin="3" CornerRadius="10" Background="White" HorizontalAlignment="Left" RenderTransform="translateX(0px)" BoxShadow="0 1 3 0 #33000000">
+            <Border.Transitions><Transitions><TransformOperationsTransition Property="RenderTransform" Duration="{x:Static ui:Motion.SwitchDuration}" Easing="CubicEaseOut"/><BrushTransition Property="Background" Duration="0:0:0.18"/></Transitions></Border.Transitions>
+          </Border>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^:pointerover /template/ Border#Track"><Setter Property="Opacity" Value="0.88"/></Style>
+    <Style Selector="^:checked">
+      <Setter Property="Background" Value="{DynamicResource Chosen}"/>
+      <Style Selector="^ /template/ Border#Knob"><Setter Property="RenderTransform" Value="translateX(20px)"/><Setter Property="Background" Value="{StaticResource Ginkgo}"/></Style>
+    </Style>
+    <Style Selector="^:disabled"><Setter Property="Opacity" Value="0.48"/></Style>
+  </ControlTheme>
+
+  <!-- ListBox Classes="seg": a few choices side by side -->
+  <ControlTheme x:Key="SegItem" TargetType="ListBoxItem">
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="Foreground" Value="{DynamicResource Soft}"/>
+    <Setter Property="FontWeight" Value="Bold"/>
+    <Setter Property="Padding" Value="14,7"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+          <Border.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/></Transitions></Border.Transitions>
+          <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^:pointerover"><Setter Property="Background" Value="{DynamicResource Veil}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/></Style>
+    <Style Selector="^:selected">
+      <Setter Property="Background" Value="{DynamicResource Chosen}"/>
+      <Setter Property="Foreground" Value="{DynamicResource ChosenText}"/>
+    </Style>
+  </ControlTheme>
+  <ControlTheme x:Key="Seg" TargetType="ListBox">
+    <Setter Property="Background" Value="{DynamicResource Sunk}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="ItemContainerTheme" Value="{StaticResource SegItem}"/>
+    <!-- Otherwise every such list scrolls the page to itself when the page opens. -->
+    <Setter Property="AutoScrollToSelectedItem" Value="False"/>
+    <Setter Property="ItemsPanel"><ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate></Setter>
+    <Setter Property="ItemTemplate">
+      <DataTemplate x:DataType="ui:Choice">
+        <StackPanel Spacing="1">
+          <TextBlock Text="{Binding Name}" TextAlignment="Center"/>
+          <TextBlock Text="{Binding Sub}" FontSize="12.5" FontWeight="Medium" TextAlignment="Center" IsVisible="{Binding Sub, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+        </StackPanel>
+      </DataTemplate>
+    </Setter>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9" Padding="3">
+          <ItemsPresenter x:Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}"/>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^:disabled"><Setter Property="Opacity" Value="0.48"/></Style>
+  </ControlTheme>
+
+  <ControlTheme x:Key="SlideTrack" TargetType="RepeatButton">
+    <Setter Property="Template">
+      <ControlTemplate><Border Background="Transparent" Height="28"><Border Background="{TemplateBinding Background}" Height="5" CornerRadius="2.5"/></Border></ControlTemplate>
+    </Setter>
+  </ControlTheme>
+  <ControlTheme x:Key="{x:Type ui:Slide}" TargetType="ui:Slide">
+    <Setter Property="MinWidth" Value="240"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Grid ColumnDefinitions="*,72" Background="Transparent">
+          <Track x:Name="PART_Track" Height="28" Orientation="Horizontal" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" Value="{TemplateBinding Value, Mode=TwoWay}">
+            <Track.DecreaseButton><RepeatButton x:Name="PART_DecreaseButton" Theme="{StaticResource SlideTrack}" Background="{DynamicResource Text}" Focusable="False" Margin="0,0,-4,0"/></Track.DecreaseButton>
+            <Track.IncreaseButton><RepeatButton x:Name="PART_IncreaseButton" Theme="{StaticResource SlideTrack}" Background="{DynamicResource Edge}" Focusable="False" Margin="-4,0,0,0"/></Track.IncreaseButton>
+            <Thumb Width="20" Height="20">
+              <Thumb.Template><ControlTemplate><Ellipse Fill="{StaticResource Ginkgo}" Stroke="{DynamicResource Text}" StrokeThickness="2.5"/></ControlTemplate></Thumb.Template>
+            </Thumb>
+          </Track>
+          <TextBlock Grid.Column="1" Text="{TemplateBinding Text}" FontWeight="Bold" FontSize="14" TextAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^:disabled"><Setter Property="Opacity" Value="0.48"/></Style>
+  </ControlTheme>
+
+  <ControlTheme x:Key="{x:Type ui:Row}" TargetType="ui:Row">
+    <Setter Property="ClipToBounds" Value="False"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Panel>
+          <Border x:Name="Found" Margin="-14,4" CornerRadius="10" Background="{StaticResource GinkgoSoft}" BorderBrush="{StaticResource Ginkgo}" BorderThickness="1.5" Opacity="0"/>
+          <Border x:Name="RowLine" Padding="0,15" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
+              <StackPanel VerticalAlignment="Center" Margin="0,0,28,0" Spacing="3">
+                <TextBlock Text="{TemplateBinding Title}" FontWeight="Bold" TextWrapping="Wrap"/>
+                <TextBlock Classes="help warn" Text="{TemplateBinding Warn}" IsVisible="{TemplateBinding Warn, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+                <TextBlock Classes="help" Text="{TemplateBinding Help}" IsVisible="{TemplateBinding Help, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+              </StackPanel>
+              <ContentPresenter x:Name="PART_ContentPresenter" Grid.Column="1" Content="{TemplateBinding Content}" IsEnabled="{TemplateBinding Usable}" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+        </Panel>
+      </ControlTemplate>
+    </Setter>
+    <Style Selector="^.last /template/ Border#RowLine"><Setter Property="BorderThickness" Value="0"/></Style>
+    <Style Selector="^:tall /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Grid.Row" Value="1"/>
+      <Setter Property="Grid.Column" Value="0"/>
+      <Setter Property="Grid.ColumnSpan" Value="2"/>
+      <Setter Property="Margin" Value="0,10,0,0"/>
+    </Style>
+    <!-- The row a link on the Play page led to -->
+    <Style Selector="^.found /template/ Border#Found">
+      <Style.Animations>
+        <Animation Duration="0:0:1.8"><KeyFrame Cue="0%"><Setter Property="Opacity" Value="1"/></KeyFrame><KeyFrame Cue="45%"><Setter Property="Opacity" Value="1"/></KeyFrame><KeyFrame Cue="100%"><Setter Property="Opacity" Value="0"/></KeyFrame></Animation>
+      </Style.Animations>
+    </Style>
+  </ControlTheme>
+</ResourceDictionary>

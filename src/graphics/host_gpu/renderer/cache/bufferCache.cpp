@@ -742,7 +742,9 @@ void BufferCache::CopyHostStores() {
 	uint64_t                    total_size = 0;
 	const auto                  stores     = m_host_stores.Take();
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
-		PerfDiag::RecordHostStore(begin, m_gpu_modified_ranges.Intersects(begin, end - begin));
+		if (PerfDiag::g_enabled) {
+			PerfDiag::RecordHostStore(begin, m_gpu_modified_ranges.Intersects(begin, end - begin));
+		}
 		m_gpu_modified_ranges.Subtract(begin, end - begin);
 		ForgetColorMetadataChecks(begin, end - begin);
 		auto it = m_buffers.upper_bound(begin);
@@ -1530,6 +1532,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 // Counts how many protection calls would be left if the pages that GPU writes close were closed in
 // one sorted pass before the submission that contains the writes.
 void BufferCache::RecordGpuClose(uint64_t vaddr, uint64_t size) {
+	if (!PerfDiag::g_enabled) {
+		return;
+	}
 	if (const auto tick = m_scheduler.CurrentTick(); tick != m_gpu_closes_tick) {
 		uint64_t runs = 0;
 		m_gpu_closes.ForEach([&](uint64_t, uint64_t) { runs++; });

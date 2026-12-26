@@ -1,12 +1,8 @@
 name: Build and release
 
 on:
+  # Releases the version in the top CMakeLists.txt, the one number of emulator and launcher.
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release, for example 0.3.1 (creates the tag v0.3.1)"
-        required: true
-        type: string
 
 permissions:
   contents: write
@@ -20,26 +16,31 @@ jobs:
     runs-on: windows-2025
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ inputs.version }}
 
     steps:
-      - name: Check the version
-        shell: bash
-        run: |
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must look like 0.3.1"
-            exit 1
-          fi
-          tags="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')"
-          if grep -qxF "refs/tags/v$VERSION" <<< "$tags"; then
-            echo "::error::Tag v$VERSION already exists"
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           persist-credentials: false
+
+      - name: Read the version
+        shell: bash
+        run: |
+          VERSION="$(sed -nE 's/^project\(.* VERSION ([0-9]+\.[0-9]+\.[0-9]+)\)$/\1/p' CMakeLists.txt)"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::No version x.y.z in CMakeLists.txt"
+            exit 1
+          fi
+          tags="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')"
+          if grep -qxF "refs/tags/v$VERSION" <<< "$tags"; then
+            echo "::error::Tag v$VERSION already exists, raise the version in CMakeLists.txt"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
 
       - name: Install glslang
         shell: pwsh
@@ -49,7 +50,7 @@ jobs:
           "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\tools\glslang" >> $env:GITHUB_PATH
 
       # Without the Qt launcher: its updater installs releases of KytyPS5/KytyPS5 over this fork.
-      - name: Build, test and install
+      - name: Build and test
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
@@ -65,20 +66,15 @@ jobs:
             -DKYTY_BUILD_REPOSITORY=%GITHUB_REPOSITORY% || exit /b 1
           cmake --build _Build/windows --parallel --target kyty_emulator kyty_tests psml_tests || exit /b 1
           ctest --test-dir _Build/windows --output-on-failure --no-tests=error -R "^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation|memory_tracker|page_manager|image_page_table|bit_array|build_flags|event_queue_lifetime|sync_on_address|save_data_memory|trophy_system|audio_out_timing|ajm_resample|png_enc|jpeg_dec|jpeg_enc|occlusion_queries|ces|save_data_dialog|psml)$" || exit /b 1
-          cmake --install _Build/windows --prefix _Build/package || exit /b 1
 
       - name: Package
-        shell: pwsh
-        run: |
-          if (-not (Test-Path _Build/package/kyty_emulator.exe)) { throw "kyty_emulator.exe is missing" }
-          # -Force: the install already made licenses/, the same folder as LICENSES/ on Windows.
-          Copy-Item LICENSE, LICENSES, README.md, game_patches _Build/package -Recurse -Force
-          Compress-Archive _Build/package/* "yoeti-port-v$env:VERSION-windows-x64.zip"
+        shell: bash
+        run: bash tools/package.sh _Build/windows _Build/package
 
       - name: Create the tag and release
         shell: bash
         run: |
-          gh release create "v$VERSION" "yoeti-port-v$VERSION-windows-x64.zip" \
+          gh release create "v$VERSION" "_Build/yotei-port-v$VERSION-windows-x64.zip" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "v$VERSION" \

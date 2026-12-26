@@ -181,7 +181,7 @@
         std::memcpy(reinterpret_cast<void *>(slot(index)), &value, sizeof(value));
       };
       const auto bind = [&](u32 index) { return cache.ObtainBuffer(slot(index), block, false); };
-      const auto gained = [](std::atomic<uint64_t> &counter, auto &&work) {
+      const auto gained = [](PerfDiag::Counter &counter, auto &&work) {
         const auto before = counter.load();
         work();
         return counter.load() - before;

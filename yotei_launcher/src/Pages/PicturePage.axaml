@@ -1,0 +1,97 @@
+<ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.PicturePage" x:DataType="ui:Model">
+  <StackPanel>
+    <DockPanel>
+      <Button DockPanel.Dock="Right" Content="Suggest for this PC" VerticalAlignment="Center" Margin="20,0,0,0" Click="OnSuggest"/>
+      <TextBlock Classes="h1" Text="Picture"/>
+    </DockPanel>
+    <TextBlock Classes="lead" Text="{Binding PcLine}" Margin="0,8,0,14"/>
+
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Output" Title="Resolution" Help="{Binding OutputHelp}" Tall="True">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Outputs}" ui:Pick.Value="{Binding S.Output}"/>
+        </ui:Row>
+        <ui:Row x:Name="Scale" Title="Render size" Help="What the game really draws. Smaller is faster, the upscaler fills in the rest." Warn="{Binding ScaleWarn}" Tall="True">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Scales}" ui:Pick.Value="{Binding S.Scale}"/>
+        </ui:Row>
+        <ui:Row x:Name="Upscaler" Classes="last" Title="Upscaler" Help="{Binding UpscalerHelp}" Warn="{Binding UpscalerWarn}">
+          <Panel>
+            <ListBox Classes="seg" IsVisible="{Binding HasDlss}" AutomationProperties.Name="Upscaler" ItemsSource="{x:Static ui:PicturePage.Upscalers}" ui:Pick.Value="{Binding RealUpscaler}"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !HasDlss}">
+              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Dlss}" Click="OnLicence" AutomationProperties.Name="NVIDIA's licence"/>
+              <Button x:Name="GetDlss" Classes="ink" Content="{Binding GetDlssText}" IsEnabled="{Binding MayFetch}" Click="OnGetDlss"/>
+            </StackPanel>
+          </Panel>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Motion"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Fps" Title="Frame rate limit" Help="The game's Quality mode stops at 30. 60 lifts that.">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Limits}" ui:Pick.Value="{Binding S.Fps}"/>
+        </ui:Row>
+        <ui:Row x:Name="FrameGen" Title="Frame generation" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
+          <Panel>
+            <CheckBox IsVisible="{Binding HasFsr}" AutomationProperties.Name="Frame generation" IsChecked="{Binding RealFrameGen}"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !HasFsr}">
+              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence"/>
+              <Button x:Name="GetFsr" Classes="ink" Content="{Binding GetFsrText}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr"/>
+            </StackPanel>
+          </Panel>
+        </ui:Row>
+        <ui:Row x:Name="FrameGenMax" Title="How many" Help="Generated frames for every 100 real ones, at most." Usable="{Binding Generates}">
+          <ui:Slide Minimum="1" Maximum="100" Unit=" %" Value="{Binding S.FrameGenMax}" AutomationProperties.Name="Generated frames for every 100 real ones"/>
+        </ui:Row>
+        <ui:Row x:Name="PresentMode" Classes="last" Title="Screen sync" Help="Mailbox: no tearing, low delay. Fifo: classic V-Sync. Immediate: lowest delay, can tear.">
+          <ComboBox ItemsSource="{x:Static ui:PicturePage.Syncs}" ui:Pick.Value="{Binding S.PresentMode}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Detail"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="RayTracing" Title="Ray tracing on the card" Help="Uses the ray tracing units of your graphics card.">
+          <CheckBox IsChecked="{Binding S.RayTracing}"/>
+        </ui:Row>
+        <ui:Row x:Name="Detail" Title="World detail" Help="Lower means simpler models in the distance and fewer shadows.">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Details}" ui:Pick.Value="{Binding S.Detail}"/>
+        </ui:Row>
+        <ui:Row x:Name="TextureSkip" Classes="last" Title="Texture sharpness" Help="Leaving out the finest level saves a lot of video memory. For 8 GB cards, stay at Sharp.">
+          <ComboBox ItemsSource="{x:Static ui:PicturePage.Textures}" ui:Pick.Value="{Binding S.TextureSkip}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Window"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Fullscreen" Title="Full screen" Help="F11 switches while you play. Better not minimize the game: the picture can stay black until the next start.">
+          <CheckBox IsChecked="{Binding S.Fullscreen}"/>
+        </ui:Row>
+        <ui:Row x:Name="Hdr" Title="HDR" Help="Only for a screen with HDR turned on in Windows.">
+          <CheckBox IsChecked="{Binding S.Hdr}"/>
+        </ui:Row>
+        <ui:Row x:Name="Stretch" Classes="last" Title="Fill the window" Help="Stretches the picture when the shapes do not match.">
+          <CheckBox IsChecked="{Binding S.Stretch}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+
+  <ui:Page.Stage>
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+      <StackPanel MaxWidth="900" HorizontalAlignment="Stretch" Margin="0,0,12,0">
+        <TextBlock Classes="head" Text="{Binding DrawnHead}"/>
+        <TextBlock Classes="soft" Text="{Binding DrawnText}" Margin="0,8,0,0"/>
+        <ui:FrameView Source="{Binding Art}" Drawn="{Binding RenderSize}" Whole="{Binding OutputSize}" Margin="0,16,0,0"/>
+        <Border Height="1" Background="{DynamicResource Line}" Margin="0,20,0,16"/>
+        <TextBlock Text="{Binding FramesText}" FontWeight="Bold" FontSize="16" TextWrapping="Wrap"/>
+        <TextBlock Classes="soft" Text="{Binding FramesNote}" Margin="0,4,0,12"/>
+        <ui:FrameStrip Share="{Binding MadeShare}" AutomationProperties.Name="Real and generated frames" AutomationProperties.ControlTypeOverride="Image"/>
+      </StackPanel>
+    </ScrollViewer>
+  </ui:Page.Stage>
+</ui:Page>

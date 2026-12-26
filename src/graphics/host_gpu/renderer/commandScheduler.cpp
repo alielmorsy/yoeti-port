@@ -403,6 +403,10 @@ bool GpuTimer::GroupsEnabled() {
 }
 
 void GpuTimer::BeginBuffer() {
+	// Only the statistics and SubmitTrial read the times.
+	if (!PerfDiag::g_enabled && g_submit_in_pass != 3) {
+		return;
+	}
 	auto& graphics = m_scheduler.Graphics();
 	if (m_spans == 0) {
 		const auto families = graphics.physical_device.getQueueFamilyProperties();
@@ -732,7 +736,7 @@ void GpuTimer::PrintAsync(FILE* out, double frames) {
 	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
 	const auto ms = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6 / frames; };
 	auto&      stats = PerfDiag::GetStats();
-	const auto take  = [&](std::atomic<uint64_t>& value) {
+	const auto take  = [&](PerfDiag::Counter& value) {
 		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / frames;
 	};
 	const auto signals = take(stats.async_signals);

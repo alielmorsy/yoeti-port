@@ -1,0 +1,114 @@
+<ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.PlayPage" x:DataType="ui:Model">
+  <StackPanel x:Name="Hero" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,0,12">
+    <!-- Two blocks: a LineHeight below the font's own would cut the second line. -->
+    <TextBlock x:Name="Title1" Classes="title" Text="Ghost of" Margin="-2,0,0,0"/>
+    <TextBlock x:Name="Title2" Classes="title" Text="Yōtei" Margin="-2,-38,0,-12"/>
+    <TextBlock x:Name="Intro" FontSize="19" Margin="0,26,0,0" TextWrapping="Wrap"/>
+    <Grid x:Name="Summary" Margin="0,28,0,0" ColumnDefinitions="30,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" HorizontalAlignment="Left">
+      <Grid.Styles>
+        <Style Selector="Path">
+          <Setter Property="Width" Value="19"/><Setter Property="Height" Value="19"/>
+          <Setter Property="Stretch" Value="Uniform"/><Setter Property="Stroke" Value="{DynamicResource Text}"/>
+          <Setter Property="StrokeThickness" Value="1.6"/><Setter Property="StrokeJoin" Value="Round"/><Setter Property="StrokeLineCap" Value="Round"/>
+          <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="TextBlock.caption">
+          <Setter Property="Margin" Value="0,0,24,0"/><Setter Property="Foreground" Value="{DynamicResource Soft}"/>
+          <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="Button.link"><Setter Property="FontSize" Value="17"/><Setter Property="HorizontalAlignment" Value="Left"/></Style>
+      </Grid.Styles>
+      <Path Data="M3 3H21V16H3Z M12 16V21 M7 21H17"/>
+      <TextBlock Grid.Column="1" Classes="caption" Text="Picture"/>
+      <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10">
+        <Button Classes="link" Content="{Binding OutputSize}" Click="OnOutput"/>
+        <Button x:Name="Scaler" Classes="link" Click="OnScaler"/>
+        <TextBlock x:Name="SourceSize" VerticalAlignment="Center"/>
+      </StackPanel>
+      <Path Grid.Row="1" Data="M2 7L12 2L22 7L12 12Z M2 12L12 17L22 12 M2 17L12 22L22 17"/>
+      <TextBlock Grid.Row="1" Grid.Column="1" Classes="caption" Text="Frame generation"/>
+      <Button Grid.Row="1" Grid.Column="2" x:Name="Generation" Classes="link" Click="OnFrames"/>
+      <Path Grid.Row="2" Data="M4 20L10 3L20 20Z M1 15L8 9L16 12L23 7 M16 12L23 12 M16 12L23 17"/>
+      <TextBlock Grid.Row="2" Grid.Column="1" Classes="caption" Text="Ray tracing"/>
+      <Button Grid.Row="2" Grid.Column="2" x:Name="Tracing" Classes="link" Click="OnTracing"/>
+      <Path Grid.Row="3" Data="M6 5H18Q20 5 21 9L23 17Q23 22 19 19L16 16H8L5 19Q1 22 1 17L3 9Q4 5 6 5Z M6 10H10M8 8V12 M16 11H16.4M18 9H18.4"/>
+      <TextBlock Grid.Row="3" Grid.Column="1" Classes="caption" Text="Controls"/>
+      <Button Grid.Row="3" Grid.Column="2" x:Name="InputDevice" Classes="link" Click="OnInput"/>
+    </Grid>
+
+    <Border x:Name="Setup" Background="{DynamicResource Raised}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="12" Padding="22,6" Margin="0,24,0,0" MaxWidth="540" MinWidth="440" HorizontalAlignment="Left" BoxShadow="0 8 24 0 #14000000">
+      <StackPanel>
+        <DockPanel Margin="0,16">
+          <Border x:Name="ExeStep" DockPanel.Dock="Left" Width="28" Height="28" CornerRadius="14" Background="{DynamicResource Sunk}" Margin="0,0,16,0" VerticalAlignment="Center">
+            <TextBlock x:Name="ExeStepText" Text="1" FontWeight="Bold" FontSize="13.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <Panel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="16,0,0,0">
+            <Border x:Name="ExeOk" Background="{DynamicResource GoodBg}" CornerRadius="6" Padding="11,5">
+              <TextBlock Text="Found" FontWeight="Bold" FontSize="13.5" Foreground="{DynamicResource Good}"/>
+            </Border>
+            <Button x:Name="ExeFind" Content="Get it" Click="OnGetExe"/>
+          </Panel>
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="Emulator" FontWeight="Bold"/>
+            <TextBlock x:Name="ExeText" Classes="help" TextWrapping="Wrap"/>
+          </StackPanel>
+        </DockPanel>
+        <Border Height="1" Background="{DynamicResource Line}"/>
+        <DockPanel Margin="0,16">
+          <Border x:Name="GameStep" DockPanel.Dock="Left" Width="28" Height="28" CornerRadius="14" Background="{DynamicResource Sunk}" Margin="0,0,16,0" VerticalAlignment="Center">
+            <TextBlock x:Name="GameStepText" Text="2" FontWeight="Bold" FontSize="13.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <Panel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="16,0,0,0">
+            <Border x:Name="GameOk" Background="{DynamicResource GoodBg}" CornerRadius="6" Padding="11,5">
+              <TextBlock Text="Found" FontWeight="Bold" FontSize="13.5" Foreground="{DynamicResource Good}"/>
+            </Border>
+            <StackPanel x:Name="GameFind" Spacing="8">
+              <Button x:Name="GameOpen" Content="Open folder" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Click="OnGameFolder"/>
+              <Button Content="It is elsewhere" Click="OnFindGame"/>
+            </StackPanel>
+          </Panel>
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="Game" FontWeight="Bold"/>
+            <TextBlock x:Name="GameText" Classes="help" TextWrapping="Wrap"/>
+          </StackPanel>
+        </DockPanel>
+      </StackPanel>
+    </Border>
+
+    <TextBlock x:Name="Wrong" Classes="help warn" Margin="0,14,0,0"/>
+
+    <StackPanel Orientation="Horizontal" Spacing="24" Margin="0,28,0,0">
+      <Button x:Name="PlayBtn" Classes="play" IsEnabled="{Binding CanPlay}" Click="OnPlay" AutomationProperties.Name="{Binding PlayText}">
+        <StackPanel Orientation="Horizontal" Spacing="14">
+          <Path Data="M0 0L16 10L0 20Z" Stretch="Uniform" Width="16" Height="20" VerticalAlignment="Center" Margin="0,3,0,0" Fill="{Binding $parent[Button].Foreground}"/>
+          <TextBlock Text="{Binding PlayText}"/>
+        </StackPanel>
+      </Button>
+      <StackPanel VerticalAlignment="Center" Spacing="2">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <Ellipse x:Name="StateDot" Width="8" Height="8" VerticalAlignment="Center" IsVisible="False"/>
+          <TextBlock x:Name="Line1" FontWeight="Bold"/>
+        </StackPanel>
+        <TextBlock x:Name="Line2" FontSize="14" Foreground="{DynamicResource Soft}"/>
+      </StackPanel>
+    </StackPanel>
+
+    <Border x:Name="Problem" Background="{DynamicResource Raised}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="12" Padding="20,16" Margin="0,20,0,0" MaxWidth="590" HorizontalAlignment="Left" BoxShadow="0 10 28 0 #1E000000" AutomationProperties.LiveSetting="Assertive">
+      <StackPanel Spacing="12">
+        <TextBlock x:Name="ProblemHead" Classes="warn" FontSize="15.5" TextWrapping="Wrap"/>
+        <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10">
+          <ScrollViewer MaxHeight="88" HorizontalScrollBarVisibility="Disabled">
+            <SelectableTextBlock x:Name="ProblemText" FontFamily="{StaticResource Mono}" FontSize="12.5" FontWeight="Normal" TextWrapping="Wrap"/>
+          </ScrollViewer>
+        </Border>
+        <TextBlock x:Name="ProblemHelp" FontSize="14" Foreground="{DynamicResource Soft}" TextWrapping="Wrap"/>
+        <WrapPanel Margin="0,2,0,0" ItemSpacing="10" LineSpacing="10">
+          <Button x:Name="ToKeys" Classes="ink" Content="Open Controls" Click="OnKeys"/>
+          <Button x:Name="Retry" Classes="ink" Content="Turn on logs and try again" Click="OnRetry"/>
+          <Button Content="Copy message" Click="OnCopy"/>
+          <Button Content="Open folder" Click="OnFolder"/>
+        </WrapPanel>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</ui:Page>

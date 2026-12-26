@@ -46,31 +46,37 @@ These are real frames, without generated ones, from our own play sessions. Your 
 
 ## Running it
 
-Get a build from the [releases](https://github.com/alielmorsy/yoeti-port/releases) if there is one, or build it as described in [Building](#building). This is the setup we play with, in PowerShell:
+1. Download the zip from the [releases](https://github.com/alielmorsy/yotei-port/releases) and unpack it into a folder of its own.
+2. Start `YoteiLauncher.exe`. Put your game into the empty `game` folder beside it, or choose the folder where you have it.
+3. With an NVIDIA RTX card, get DLSS with the button on the launcher's Versions page. It comes from NVIDIA and is not part of the zip.
+4. Press Play.
+
+Everything stays in that one folder:
+
+| Name | What it is |
+|---|---|
+| `YoteiLauncher.exe` | The launcher. It also finds new versions and can install older ones. |
+| `kyty_emulator.exe` | The emulator. It can be started without the launcher and uses the same settings. |
+| `config.json` | All settings, see [docs/config.md](docs/config.md) |
+| `game` | Your game |
+| `game_patches` | Extra patches, see [game_patches](game_patches/README.md) |
+| `fsr`, `dlss` | AMD's and NVIDIA's libraries |
+| `versions` | Other versions of the emulator |
+| `_SaveData`, `_PipelineCache` | Your saves; compiled shaders and the list of shaders. All versions share them. |
+
+### Without the launcher
+
+`kyty_emulator.exe` reads `config.json` in the folder it is started in. Environment variables win over that file, and options on the command line win over both. For example:
 
 ```powershell
-$env:KYTY_READ_AHEAD = "1"
-$env:KYTY_ASYNC_COMPUTE = "1"
-.\kyty_emulator.exe --game "<path to your game>" `
-  --game-patch game_patches/q60-res1440-render1792x1008.json `
-  --no-splash --skip-notice-screen --readback-linear-images `
-  --shader-cache --shader-list --auto-pause-on-compile `
-  --native-rt --fsr3-to-dlss --perf-overlay
+.\kyty_emulator.exe --game "<path to your game>" --no-fullscreen
 ```
-
-Leave out `--fsr3-to-dlss` without an NVIDIA RTX card and `--native-rt` without ray tracing hardware. If something looks wrong, leave out options one at a time.
-
-**Files you need to get yourself**
-
-| For | Files | Where to put them |
-|---|---|---|
-| DLSS | `nvngx_dlss.dll` from NVIDIA | a `dlss` folder next to the executable, or `--dlss-folder <folder>` |
-| Frame generation | the `amd_fidelityfx_*_vk.dll` files from AMD's FidelityFX SDK | a `fsr` folder next to the executable, or `--fsr-folder <folder>` |
 
 ### Options
 
 | Option | What it does |
 |---|---|
+| `--config <file>` | Another settings file than `config.json` |
 | `--game <folder>` | The game's folder |
 | `--game-patch <file>` | One of the files in [game_patches](game_patches/README.md) |
 | `--fsr3-to-dlss` | Runs DLSS in place of the game's FSR 3 |
@@ -89,7 +95,7 @@ Leave out `--fsr3-to-dlss` without an NVIDIA RTX card and `--native-rt` without 
 | `--perf-overlay` | Shows FPS and transfers |
 | `--printf-direction <Silent, Console or File>` | The game's own log, off by default. It gets large. |
 
-`--help` lists all of them.
+`--help` lists all of them. Every on/off option has an opposite, such as `--no-fullscreen`.
 
 Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F7` lets the mouse move the camera, `F8` changes which player the keyboard controls.
 
@@ -126,14 +132,23 @@ Windows, 64 bit. You need:
 In an **x64 Native Tools Command Prompt for VS 2022**:
 
 ```bat
-git clone --recursive https://github.com/alielmorsy/yoeti-port.git
-cd yoeti-port
+git clone --recursive https://github.com/alielmorsy/yotei-port.git
+cd yotei-port
 cmake -S . -B _Build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_ENABLE_LTO=ON
 cmake --build _Build/windows --parallel --target kyty_emulator
 cmake --install _Build/windows --prefix _Build/package
 ```
 
-The program is in `_Build/package`. Copy the `game_patches` folder next to it.
+The emulator is in `_Build/package`.
+
+The launcher is a C# program in `yotei_launcher` with targets of its own. It needs the .NET SDK 8 or newer:
+
+```bat
+cmake --build _Build/windows --target yotei_launcher
+cmake --build _Build/windows --target run_yotei_launcher
+```
+
+The first builds it next to `kyty_emulator.exe`, the second builds both and starts it. In Git Bash, `tools/package.sh _Build/windows <new folder>` makes the complete folder and the zip.
 
 ## Credits and license
 

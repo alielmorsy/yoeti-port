@@ -276,6 +276,9 @@ void TestDisabledMappingTabs() {
 	Check(mapped.Custom() && mapped.FindKey(SDLK_J) == ControlFromName("Cross") &&
 	          mapped.PadControl(south) == ControlFromName("Circle"),
 	      "explicit mappings no longer override defaults");
+	options.keymap = {"Options=Escape"};
+	Config::Load(options);
+	Check(InputMap().FindKey(SDLK_ESCAPE) == ControlFromName("Options"), "Esc cannot be mapped");
 }
 } // namespace
 

@@ -1,0 +1,32 @@
+// Numbers instead of winver.h, so the resource compiler needs no SDK include folders.
+#cmakedefine KYTY_ICON_FILE
+#ifdef KYTY_ICON_FILE
+1 ICON "@KYTY_ICON_FILE@"
+#endif
+
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+	BLOCK "StringFileInfo"
+	BEGIN
+		BLOCK "040904b0"
+		BEGIN
+			VALUE "FileDescription", "KytyPS5 emulator"
+			VALUE "FileVersion", "@KYTY_VERSION@"
+			VALUE "InternalName", "kyty_emulator"
+			VALUE "OriginalFilename", "kyty_emulator.exe"
+			VALUE "ProductName", "KytyPS5"
+			VALUE "ProductVersion", "@KYTY_VERSION@"
+		END
+	END
+	BLOCK "VarFileInfo"
+	BEGIN
+		VALUE "Translation", 0x409, 1200
+	END
+END

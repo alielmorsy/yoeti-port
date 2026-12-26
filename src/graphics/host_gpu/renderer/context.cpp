@@ -117,10 +117,12 @@ vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
 
 void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
 	GpuTimer::NoteBarrier(cause);
-	for (const auto* readers: {&m_compute_group.Earlier().address_readers,
-	                           &m_compute_group.Current().address_readers}) {
-		for (const auto shader: *readers) {
-			PerfDiag::GetWriteHistory().address_readers[shader].barriers[static_cast<size_t>(cause)]++;
+	if (PerfDiag::g_enabled) {
+		for (const auto* readers: {&m_compute_group.Earlier().address_readers,
+		                           &m_compute_group.Current().address_readers}) {
+			for (const auto shader: *readers) {
+				PerfDiag::GetWriteHistory().address_readers[shader].barriers[static_cast<size_t>(cause)]++;
+			}
 		}
 	}
 	m_compute_pending = false;
@@ -174,7 +176,7 @@ static void DescribeConflict(const ComputeAccesses<RangeSet>& earlier, const Com
 
 void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes,
                                  bool joins) const {
-	const auto count = [](std::atomic<uint64_t>& counter) {
+	const auto count = [](PerfDiag::Counter& counter) {
 		counter.fetch_add(1, std::memory_order_relaxed);
 	};
 	auto& stats = PerfDiag::GetStats();
@@ -183,7 +185,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		count(stats.compute_unordered);
 	}
 	const bool overlapped = m_compute_pending && joins;
-	if (access != nullptr) {
+	if (PerfDiag::g_enabled && access != nullptr) {
 		for (const auto shader: access->address_readers) {
 			auto& reader = PerfDiag::GetWriteHistory().address_readers[shader];
 			reader.count++;
@@ -195,7 +197,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		// shortcut: one in 128 counts for all, as the number is only printed; count all to tell
 		// single dispatches apart.
 		static uint32_t overlaps = 0; // GPU thread.
-		if (++overlaps % 128u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
+		if (PerfDiag::g_enabled && ++overlaps % 128u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
 			stats.compute_guest_overlaps.fetch_add(128, std::memory_order_relaxed);
 		}
 		return;

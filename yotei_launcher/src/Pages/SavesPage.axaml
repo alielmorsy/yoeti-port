@@ -1,0 +1,46 @@
+<ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.SavesPage" x:DataType="ui:Model">
+  <StackPanel>
+    <DockPanel Margin="0,0,0,10">
+      <Button DockPanel.Dock="Right" Classes="ink" Content="Copy now" IsEnabled="{Binding Still}" VerticalAlignment="Center" Margin="20,0,0,0" Click="OnCopy"/>
+      <TextBlock Classes="h1" Text="Saves"/>
+    </DockPanel>
+    <ui:Row x:Name="Backup" Title="Copy before every start" Help="A bad session can never cost you more than that session.">
+      <CheckBox IsChecked="{Binding S.Backup}"/>
+    </ui:Row>
+
+    <TextBlock Classes="h2" Text="Copies"/>
+    <TextBlock x:Name="Reading" Classes="soft" Text="Reading the list" Margin="0,6,0,0"/>
+    <Border x:Name="Empty" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="20,18" Margin="0,6,0,0" IsVisible="False">
+      <TextBlock Classes="soft" Text="{Binding NoCopies}"/>
+    </Border>
+    <ItemsControl x:Name="List" Margin="0,4,0,0">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="ui:SaveLine">
+          <Border Background="{DynamicResource Raised}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="18,14" Margin="0,0,0,10">
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="Bring back" VerticalAlignment="Center" Margin="18,0,0,0"
+                      IsEnabled="{Binding $parent[ItemsControl].((ui:Model)DataContext).Still}" Click="OnBringBack"
+                      AutomationProperties.Name="{Binding When, StringFormat='Bring back {0}'}"/>
+              <StackPanel VerticalAlignment="Center" Spacing="2">
+                <TextBlock Text="{Binding When}" FontWeight="Bold" TextWrapping="Wrap"/>
+                <TextBlock Classes="help" Text="{Binding Size}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+  </StackPanel>
+
+  <ui:Page.Stage>
+    <Panel>
+      <!-- Out to the edges of the dark half; the stage keeps 84, 84, 40 and 104 free. -->
+      <ui:SaveArt Source="{Binding Art}" FocusPoint="0.78,1" Margin="-84,-84,-56,-104"/>
+      <StackPanel MaxWidth="520" HorizontalAlignment="Left">
+        <TextBlock x:Name="Total" Classes="head"/>
+        <TextBlock Classes="soft" Text="Bringing one back copies your present save first, so you can always go the other way. The launcher never deletes a copy." Margin="0,10,0,22"/>
+        <Button Content="Open folder" HorizontalAlignment="Left" Click="OnFolder"/>
+      </StackPanel>
+    </Panel>
+  </ui:Page.Stage>
+</ui:Page>

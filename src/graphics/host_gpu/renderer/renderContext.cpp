@@ -795,8 +795,8 @@ void RenderContext::RunGarbageCollector() {
 	if (EmitterCount::Enabled()) [[unlikely]] {
 		EmitterCount::EndFrame();
 	}
-	if (PerfDiag::TakePrintInterval(diag_sec)) {
-		FILE* const out = PerfDiag::PrintTarget();
+	if (PerfDiag::g_enabled && PerfDiag::TakePrintInterval(diag_sec)) {
+		FILE* const out = stderr;
 		m_page_manager.PrintLateCloses(out, PerfDiag::GetStats().gc_calls.load());
 		if (EmitterCount::Enabled()) [[unlikely]] {
 			EmitterCount::Print(out);

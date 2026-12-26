@@ -26,10 +26,14 @@ namespace {
 
 namespace IR = ShaderRecompiler::IR;
 
-// Smaller tables leave after one idle frame, larger ones after LargeTableIdleFrames.
+// Tables below MinTableBytes leave after SmallTableIdleFrames, larger ones after LargeTableIdleFrames.
+// FindMovable only takes over tables that idled a frame, so small ones have to outlive their first.
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
+constexpr uint32_t SmallTableIdleFrames = 2;
 constexpr uint32_t LargeTableIdleFrames = 32;
-constexpr uint32_t PressedTableIdleFrames = 8; // While device memory exceeds its budget.
+// While device memory exceeds its budget.
+constexpr uint32_t PressedSmallTableIdleFrames = 1;
+constexpr uint32_t PressedTableIdleFrames      = 8;
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
 
 template <typename Pred, typename Fn>
@@ -60,6 +64,11 @@ uint64_t Probes(uint64_t size, uint64_t first, uint64_t step) {
 
 uint64_t Hash(const IR::DescriptorValue& value) {
 	return XXH3_64bits(value.dwords.data(), sizeof(value.dwords));
+}
+
+// Which part of the statistics a table of this size counts for.
+size_t SizeClass(uint64_t size) {
+	return size < MinTableBytes ? 0u : 1u;
 }
 
 // Tables grow a little on most frames, so their slot words get room to double.
@@ -157,12 +166,15 @@ void ImageHeap::DumpDiagStats(FILE* out) {
 	}
 	std::fprintf(out, "  IMAGE_HEAP: tables=%zu views=%zu elements=%zu (live=%zu stale=%zu buried=%zu retired=%zu)\n",
 	             m_memories.size(), views, m_elements.size(), live, stale, buried, m_retired.size());
-	std::fprintf(out, "    tables copied anew %llu, moved from an older one %llu, "
-	                  "descriptors looked up %llu, wrong slots %llu\n",
-	             static_cast<unsigned long long>(std::exchange(m_made, 0)),
-	             static_cast<unsigned long long>(std::exchange(m_moved, 0)),
-	             static_cast<unsigned long long>(std::exchange(m_probed, 0)),
-	             static_cast<unsigned long long>(m_wrong));
+	for (const size_t size_class: {0u, 1u}) {
+		std::fprintf(out, "    tables %s %llu KiB: copied anew %llu, moved from an older one %llu, "
+		                  "descriptors looked up %llu\n",
+		             size_class == 0u ? "<" : ">=", static_cast<unsigned long long>(MinTableBytes / 1024u),
+		             static_cast<unsigned long long>(std::exchange(m_made[size_class], 0)),
+		             static_cast<unsigned long long>(std::exchange(m_moved[size_class], 0)),
+		             static_cast<unsigned long long>(std::exchange(m_probed[size_class], 0)));
+	}
+	std::fprintf(out, "    wrong slots %llu\n", static_cast<unsigned long long>(m_wrong));
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
@@ -180,10 +192,10 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		if (memory == m_memories.end()) {
 			// The guest republishes tables at new bases.
 			memory = std::ranges::find(m_memories, FindMovable(size), &std::unique_ptr<Memory>::get);
-			m_moved += memory != m_memories.end() ? 1u : 0u;
+			m_moved[SizeClass(size)] += memory != m_memories.end() ? 1u : 0u;
 		}
 		if (memory == m_memories.end()) {
-			m_made++;
+			m_made[SizeClass(size)]++;
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
 		}
@@ -454,7 +466,8 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	// A probe reads its descriptor from first + probe * step.
 	const uint64_t bytes = view.root.r128 ? 16u : 32u;
 	auto probe = begin < view.first + bytes ? 0u : (begin - view.first - bytes) / view.step + 1u;
-	for (; probe < view.count && view.first + probe * view.step < end; ++probe, ++m_probed) {
+	auto& probed = m_probed[SizeClass(view.memory.size)];
+	for (; probe < view.count && view.first + probe * view.step < end; ++probe, ++probed) {
 		UpdateProbe(view, probe);
 	}
 }
@@ -684,7 +697,7 @@ uint32_t ImageHeap::Allocate() {
 }
 
 void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
-	if (g_heap_moves != 0 && memory.base != base) {
+	if (memory.base != base) {
 		for (auto& view: memory.views) view->moved = true;
 	}
 	{
@@ -910,15 +923,15 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::RunGarbageCollector() {
-	const auto& graphics    = m_context.GetGraphics();
-	const auto  idle_frames = graphics.CanReportMemoryUsage() &&
-	                                 graphics.GetCacheMemoryUsage() > graphics.GetTotalMemoryBudget()
-	                              ? PressedTableIdleFrames
-	                              : LargeTableIdleFrames;
+	const auto& graphics     = m_context.GetGraphics();
+	const bool  pressed      = graphics.CanReportMemoryUsage() &&
+	                     graphics.GetCacheMemoryUsage() > graphics.GetTotalMemoryBudget();
+	const auto  small_frames = pressed ? PressedSmallTableIdleFrames : SmallTableIdleFrames;
+	const auto  large_frames = pressed ? PressedTableIdleFrames : LargeTableIdleFrames;
 	std::scoped_lock lock {m_mutex};
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
-		if (memory->idle < (memory->size < MinTableBytes ? 1u : idle_frames)) {
+		if (memory->idle < (memory->size < MinTableBytes ? small_frames : large_frames)) {
 			return false;
 		}
 		Drop(*memory);

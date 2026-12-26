@@ -117,156 +117,203 @@ enum class GpuThreadTime : uint8_t {
 	Count
 };
 
+// KYTY_PERF_LOG=0: no statistics, and nothing is collected for them. Not constant for the tests.
+inline bool g_enabled = [] {
+	const char* value = std::getenv("KYTY_PERF_LOG");
+	return value == nullptr || value[0] != '0';
+}();
+
+// Stands still without statistics. What the emulator acts on, and the faults that check modes report,
+// have to be std::atomic instead.
+class Counter {
+public:
+	constexpr Counter(uint64_t value = 0) noexcept: m_value(value) {}
+	uint64_t fetch_add(uint64_t value, std::memory_order order = std::memory_order_seq_cst) noexcept {
+		return g_enabled ? m_value.fetch_add(value, order) : 0;
+	}
+	void store(uint64_t value, std::memory_order order = std::memory_order_seq_cst) noexcept {
+		if (g_enabled) {
+			m_value.store(value, order);
+		}
+	}
+	uint64_t exchange(uint64_t value, std::memory_order order = std::memory_order_seq_cst) noexcept {
+		return m_value.exchange(value, order);
+	}
+	[[nodiscard]] uint64_t load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+		return m_value.load(order);
+	}
+	operator uint64_t() const noexcept { return load(); }
+	uint64_t operator=(uint64_t value) noexcept {
+		store(value);
+		return value;
+	}
+	// Raises it to value if that is more.
+	void Raise(uint64_t value) noexcept {
+		if (!g_enabled) {
+			return;
+		}
+		auto known = load(std::memory_order_relaxed);
+		while (known < value && !m_value.compare_exchange_weak(known, value, std::memory_order_relaxed)) {
+		}
+	}
+
+private:
+	std::atomic<uint64_t> m_value;
+};
+
 struct Stats {
-	std::array<std::atomic<uint64_t>, static_cast<size_t>(AsyncWait::Count)> async_waits {};
-	std::atomic<uint64_t>                           async_submits {0};
-	std::atomic<uint64_t>                           async_dispatches {0};
-	std::atomic<uint64_t>                           async_signals {0}; // Held back until the work is done.
-	std::atomic<uint64_t>                           async_signal_ns {0};
-	std::array<std::atomic<uint64_t>, kPathCount>   readback_paths {};
-	std::array<std::atomic<uint64_t>, kReasonCount> wait_count {};
-	std::array<std::atomic<uint64_t>, kReasonCount> wait_ns {};
-	std::array<std::atomic<uint64_t>, kReasonCount> dl_count {};
-	std::array<std::atomic<uint64_t>, kReasonCount> dl_bytes {};
-	std::atomic<uint64_t>                           ordered_append_dispatches {0};
+	std::array<Counter, static_cast<size_t>(AsyncWait::Count)> async_waits {};
+	Counter                           async_submits {0};
+	Counter                           async_dispatches {0};
+	Counter                           async_signals {0}; // Held back until the work is done.
+	Counter                           async_signal_ns {0};
+	std::array<Counter, kPathCount>   readback_paths {};
+	std::array<Counter, kReasonCount> wait_count {};
+	std::array<Counter, kReasonCount> wait_ns {};
+	std::array<Counter, kReasonCount> dl_count {};
+	std::array<Counter, kReasonCount> dl_bytes {};
+	Counter                           ordered_append_dispatches {0};
 	// Ray tracing dispatches whose readback arrived: all instances traced, some left to the walk,
 	// all walked; the instances left and why instances had no structure.
-	std::atomic<uint64_t> rays_traced {0}, rays_partly {0}, rays_walked {0}, rays_left {0};
-	std::atomic<uint64_t> rays_new {0}, rays_changed {0}, rays_other {0};
-	std::atomic<uint64_t> rays_held {0}, rays_held_wrong {0}; // KYTY_RT_EARLY=2.
-	std::atomic<uint64_t>                           ordered_append_groups {0};
+	Counter rays_traced {0}, rays_partly {0}, rays_walked {0}, rays_left {0};
+	Counter rays_new {0}, rays_changed {0}, rays_other {0};
+	Counter               rays_held {0}; // KYTY_RT_EARLY=2.
+	std::atomic<uint64_t> rays_held_wrong {0};
+	Counter                           ordered_append_groups {0};
 	// Write faults on pages with GPU-written bytes, by what became of them.
-	std::atomic<uint64_t>                           host_store_faults {0};
-	std::atomic<uint64_t>                           host_stores {0};       // Stored in place.
-	std::atomic<uint64_t>                           stores_past {0};       // See RepeatedFaults.
-	std::atomic<uint64_t>                           loops_opened {0};      // See PrepareLoopStore.
-	std::atomic<uint64_t>                           loops_in_place {0};
-	std::atomic<uint64_t>                           waits_released {0};    // See FindsReadyCompute.
-	// Never reset: the GPU thread's time without recording, and what SubmitTrial compares.
-	std::array<std::atomic<uint64_t>, static_cast<size_t>(GpuThreadTime::Count)> gpu_thread_ns {};
+	Counter                           host_store_faults {0};
+	Counter                           host_stores {0};       // Stored in place.
+	Counter                           stores_past {0};       // See RepeatedFaults.
+	Counter                           loops_opened {0};      // See PrepareLoopStore.
+	Counter                           loops_in_place {0};
+	Counter                           waits_released {0};    // See FindsReadyCompute.
+	// Never reset: the GPU thread's time without recording.
+	std::array<Counter, static_cast<size_t>(GpuThreadTime::Count)> gpu_thread_ns {};
+	// Never reset, and counted in any case: SubmitTrial compares them.
 	std::atomic<uint64_t>                           bda_sync_ns {0}, write_faults {0};
 	// Sleeps of the GPU thread while every list waits for a label.
-	std::atomic<uint64_t>                           label_sleeps {0}, label_sleep_ns {0};
-	std::atomic<uint64_t>                           labels_seen {0}; // By watching instead.
+	Counter                           label_sleeps {0}, label_sleep_ns {0};
+	Counter                           labels_seen {0}; // By watching instead.
 	// Stores over the limit: read back without a wait, waited for the GPU, still made in place.
-	std::atomic<uint64_t>                           host_store_finished {0};
-	std::atomic<uint64_t>                           host_store_waits {0};
-	std::atomic<uint64_t>                           host_store_kept {0};
-	std::atomic<uint64_t>                           host_store_copies {0}; // Into cached buffers.
-	std::atomic<uint64_t>                           host_store_reads {0};  // Later reads that wait.
-	std::atomic<uint64_t>                           cpu_only_loads {0};    // See CpuOnlyLoads.
+	Counter                           host_store_finished {0};
+	Counter                           host_store_waits {0};
+	Counter                           host_store_kept {0};
+	Counter                           host_store_copies {0}; // Into cached buffers.
+	Counter                           host_store_reads {0};  // Later reads that wait.
+	Counter                           cpu_only_loads {0};    // See CpuOnlyLoads.
 	// By place, never reset: loads compared before and after the wait, and those that differed.
-	std::array<std::atomic<uint64_t>, 3>            cpu_only_checks {}, cpu_only_wrong {};
+	std::array<Counter, 3>               cpu_only_checks {};
+	std::array<std::atomic<uint64_t>, 3> cpu_only_wrong {};
 	// Clean-byte read faults on pages with GPU-written bytes.
-	std::atomic<uint64_t>                           host_load_faults {0};
-	std::atomic<uint64_t>                           host_loads {0};
-	std::atomic<uint64_t>                           host_load_bulk {0};
-	std::atomic<uint64_t>                           host_load_checks {0};
+	Counter                           host_load_faults {0};
+	Counter                           host_loads {0};
+	Counter                           host_load_bulk {0};
+	Counter                           host_load_checks {0};
 	std::atomic<uint64_t>                           host_load_wrong {0};
 	// Host-mediated direct writes through the backing alias (KYTY_FAST_WRITES).
-	std::atomic<uint64_t>                           fast_writes_libc_calls {0};
-	std::atomic<uint64_t>                           fast_writes_libc_bytes {0};
-	std::atomic<uint64_t>                           fast_writes_agc_calls {0};
-	std::atomic<uint64_t>                           fast_writes_agc_bytes {0};
-	std::atomic<uint64_t>                           fast_writes_ro {0};
-	std::atomic<uint64_t>                           fast_writes_gpu {0};
-	std::atomic<uint64_t>                           fast_writes_opened {0};
-	std::atomic<uint64_t>                           fast_writes_invalidated {0};
-	std::atomic<uint64_t>                           fast_writes_fallback {0};
-	std::atomic<uint64_t>                           fast_writes_checked {0};
+	Counter                           fast_writes_libc_calls {0};
+	Counter                           fast_writes_libc_bytes {0};
+	Counter                           fast_writes_agc_calls {0};
+	Counter                           fast_writes_agc_bytes {0};
+	Counter                           fast_writes_ro {0};
+	Counter                           fast_writes_gpu {0};
+	Counter                           fast_writes_opened {0};
+	Counter                           fast_writes_invalidated {0};
+	Counter                           fast_writes_fallback {0};
+	Counter                           fast_writes_checked {0};
 	std::atomic<uint64_t>                           fast_writes_wrong {0};
 	// Bone matrices written at once, see SkinMatrixWrites. Those to open pages are left to the game.
-	std::atomic<uint64_t>                           skin_writes {0};
-	std::atomic<uint64_t>                           skin_bytes {0};
-	std::atomic<uint64_t>                           skin_open {0};
-	std::atomic<uint64_t>                           skin_fallback {0}; // The rest by plain stores.
-	std::atomic<uint64_t>                           skin_refused {0};  // Overlap or too many.
-	std::atomic<uint64_t>                           skin_checked {0};
+	Counter                           skin_writes {0};
+	Counter                           skin_bytes {0};
+	Counter                           skin_open {0};
+	Counter                           skin_fallback {0}; // The rest by plain stores.
+	Counter                           skin_refused {0};  // Overlap or too many.
+	Counter                           skin_checked {0};
 	std::atomic<uint64_t>                           skin_wrong {0};
-	std::atomic<uint64_t>                           texture_upload_bytes {0};
-	std::atomic<uint64_t>                           gc_calls {0};
-	std::atomic<uint64_t>                           idle_submits {0};
-	std::atomic<uint64_t>                           pass_submits {0}; // Of these: inside a pass.
-	std::atomic<uint64_t>                           readbacks_inside {0}; // Served within a packet.
-	std::atomic<uint64_t>                           readbacks_joined {0}; // Shared a copy.
-	std::atomic<uint64_t>                           readbacks_recorded {0}; // Of unsubmitted writes.
-	std::atomic<uint64_t>                           readbacks_beside {0}; // Of other bytes' pages.
-	std::atomic<uint64_t>                           hot_submits {0};
-	std::atomic<uint64_t>                           gpu_srt_words {0}; // Copied on the GPU.
-	std::atomic<uint64_t>                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
-	std::atomic<uint64_t>                           srt_load_exceptions {0};
-	std::atomic<uint64_t>                           gpu_draw_counts {0};
-	std::atomic<uint64_t>                           gpu_instance_counts {0};
-	std::atomic<uint64_t>                           hot_copies {0}; // Copied before a read.
-	std::atomic<uint64_t>                           hot_pages {0};
+	Counter                           texture_upload_bytes {0};
+	Counter                           gc_calls {0};
+	Counter                           idle_submits {0};
+	Counter                           pass_submits {0}; // Of these: inside a pass.
+	Counter                           readbacks_inside {0}; // Served within a packet.
+	Counter                           readbacks_joined {0}; // Shared a copy.
+	Counter                           readbacks_recorded {0}; // Of unsubmitted writes.
+	Counter                           readbacks_beside {0}; // Of other bytes' pages.
+	Counter                           hot_submits {0};
+	Counter                           gpu_srt_words {0}; // Copied on the GPU.
+	Counter                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
+	Counter                           srt_load_exceptions {0};
+	Counter                           gpu_draw_counts {0};
+	Counter                           gpu_instance_counts {0};
+	Counter                           hot_copies {0}; // Copied before a read.
+	Counter                           hot_pages {0};
 	// Transfer-queue copies whose writes were finished at submission, and the others.
-	std::atomic<uint64_t>                           finished_copies {0};
-	std::atomic<uint64_t>                           unfinished_copies {0};
-	std::atomic<uint64_t>                           requests {0}; // Of SendReadbackSync.
-	std::atomic<uint64_t>                           requests_awake {0}; // Answered before the thread slept.
-	std::atomic<uint64_t>                           held_up_copies {0}; // Not waited for: see IsHeldUp.
-	std::atomic<uint64_t>                           transfer_thread_submits {0};
-	std::atomic<uint64_t>                           transfer_thread_ns {0};
+	Counter                           finished_copies {0};
+	Counter                           unfinished_copies {0};
+	Counter                           requests {0}; // Of SendReadbackSync.
+	Counter                           requests_awake {0}; // Answered before the thread slept.
+	Counter                           held_up_copies {0}; // Not waited for: see IsHeldUp.
+	Counter                           transfer_thread_submits {0};
+	Counter                           transfer_thread_ns {0};
 	std::atomic<uint64_t>                           transfer_wrong {0}; // Since the start.
 	// What threads waited for a copy of finished writes.
-	std::atomic<uint64_t>                           finished_waits {0};
-	std::atomic<uint64_t>                           finished_wait_ns {0};
-	std::atomic<uint64_t>                           finished_wait_peak {0}; // Since the last print.
-	std::array<std::atomic<uint64_t>, kComputeBarrierNames.size()> compute_barriers {};
-	std::atomic<uint64_t>                           compute_dispatches {0};
-	std::atomic<uint64_t>                           compute_overlaps {0};
-	std::atomic<uint64_t>                           compute_unordered {0}; // By the guest.
-	std::atomic<uint64_t>                           compute_guest_overlaps {0}; // Only thanks to it.
+	Counter                           finished_waits {0};
+	Counter                           finished_wait_ns {0};
+	Counter                           finished_wait_peak {0}; // Since the last print.
+	std::array<Counter, kComputeBarrierNames.size()> compute_barriers {};
+	Counter                           compute_dispatches {0};
+	Counter                           compute_overlaps {0};
+	Counter                           compute_unordered {0}; // By the guest.
+	Counter                           compute_guest_overlaps {0}; // Only thanks to it.
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
-	std::atomic<uint64_t>                           compute_image_barriers {0};
+	Counter                           compute_image_barriers {0};
 	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
-	std::atomic<uint64_t> uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0};
-	std::atomic<uint64_t> words_first {0}; // Calls that copied shader words ahead.
+	Counter uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0};
+	Counter words_first {0}; // Calls that copied shader words ahead.
 	std::atomic<uint64_t> front_wrong {0}; // Since the start.
-	std::atomic<uint64_t>                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
-	std::atomic<uint64_t>                           compute_write_barriers {0}; // Before a writer.
-	std::atomic<uint64_t>                           compute_bda_reused {0}; // Of the same window.
-	std::atomic<uint64_t>                           compute_bda_kept {0}; // After another command.
-	std::atomic<uint64_t>                           compute_bda_late {0}; // See KYTY_KEEP_BDA_WINDOW=2.
-	std::atomic<uint64_t>                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
-	std::atomic<uint64_t>                           dispatches_prepared {0};
+	Counter                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
+	Counter                           compute_write_barriers {0}; // Before a writer.
+	Counter                           compute_bda_reused {0}; // Of the same window.
+	Counter                           compute_bda_kept {0}; // After another command.
+	Counter                           compute_bda_late {0}; // See KYTY_KEEP_BDA_WINDOW=2.
+	Counter                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
+	Counter                           dispatches_prepared {0};
 	std::atomic<uint64_t>                           dispatches_wrong {0};
 	// Stages whose images or buffers LookUpAhead found: used as they were, or checked one by one since
 	// something had changed or was not known.
-	std::atomic<uint64_t>                           ahead_images {0};
-	std::atomic<uint64_t>                           ahead_images_checked {0};
-	std::atomic<uint64_t>                           ahead_buffers {0};
-	std::atomic<uint64_t>                           ahead_buffers_checked {0};
+	Counter                           ahead_images {0};
+	Counter                           ahead_images_checked {0};
+	Counter                           ahead_buffers {0};
+	Counter                           ahead_buffers_checked {0};
 	std::atomic<uint64_t>                           ahead_wrong {0}; // See KYTY_LOOK_AHEAD=2.
-	std::atomic<uint64_t>                           textures_kept {0}; // Found in ResolveCache's table.
-	std::atomic<uint64_t>                           textures_resolved {0};
-	std::atomic<uint64_t>                           textures_refused {0};
-	std::atomic<uint64_t>                           image_fills_consumed {0}; // Without a dispatch.
-	std::atomic<uint64_t>                           image_fills_cleared {0};  // See KYTY_IMAGE_FILLS.
-	std::atomic<uint64_t>                           image_fills_dcc {0};
-	std::atomic<uint64_t>                           image_fill_bytes {0};
-	std::atomic<uint64_t>                           image_fills_loaded {0};
-	std::atomic<uint64_t>                           image_fills_other {0};
-	std::atomic<uint64_t>                           image_fills_checked {0};
+	Counter                           textures_kept {0}; // Found in ResolveCache's table.
+	Counter                           textures_resolved {0};
+	Counter                           textures_refused {0};
+	Counter                           image_fills_consumed {0}; // Without a dispatch.
+	Counter                           image_fills_cleared {0};  // See KYTY_IMAGE_FILLS.
+	Counter                           image_fills_dcc {0};
+	Counter                           image_fill_bytes {0};
+	Counter                           image_fills_loaded {0};
+	Counter                           image_fills_other {0};
+	Counter                           image_fills_checked {0};
 	std::atomic<uint64_t>                           image_fills_wrong {0};
-	std::atomic<uint64_t>                           fetched_ahead {0}; // Draws and dispatches, see FetchAhead.
-	std::atomic<uint64_t>                           run_waits {0}; // For a thread that prepares one.
-	std::atomic<uint64_t>                           run_wait_ns {0};
-	std::atomic<uint64_t>                           run_wait_peak {0};
-	std::atomic<uint64_t>                           draws_noted {0}; // See KYTY_WORKER_READS.
-	std::atomic<uint64_t>                           draws_prepared {0};
+	Counter                           fetched_ahead {0}; // Draws and dispatches, see FetchAhead.
+	Counter                           run_waits {0}; // For a thread that prepares one.
+	Counter                           run_wait_ns {0};
+	Counter                           run_wait_peak {0};
+	Counter                           draws_noted {0}; // See KYTY_WORKER_READS.
+	Counter                           draws_prepared {0};
 	std::atomic<uint64_t>                           draws_wrong {0};
 	// Draws whose own buffers replaced some of those bound already, and those whose targets did, which goes
 	// unmended, see ExecutePreparedDraw.
-	std::atomic<uint64_t>                           draws_rebound {0};
-	std::atomic<uint64_t>                           draws_outdated {0};
-	std::atomic<uint64_t>                           plain_reads {0}; // KYTY_PLAIN_TABLE_READS=2.
+	Counter                           draws_rebound {0};
+	Counter                           draws_outdated {0};
+	Counter                           plain_reads {0}; // KYTY_PLAIN_TABLE_READS=2.
 	std::atomic<uint64_t>                           plain_reads_wrong {0};
-	std::atomic<uint64_t>                           gpu_closes {0}; // See RecordGpuClose.
-	std::atomic<uint64_t>                           gpu_close_runs {0};
-	std::atomic<uint64_t>                           upload_frame_peak {0};
-	std::atomic<uint64_t>                           lds_peak {0};
-	std::atomic<uint64_t>                           scratch_peak {0};
+	Counter                           gpu_closes {0}; // See RecordGpuClose.
+	Counter                           gpu_close_runs {0};
+	Counter                           upload_frame_peak {0};
+	Counter                           lds_peak {0};
+	Counter                           scratch_peak {0};
 };
 
 // What wrote GPU-modified buffer bytes.
@@ -279,7 +326,8 @@ struct GpuWrite {
 	Writer   writer = Writer::Unknown;
 };
 
-// The latest noted writes, and what the GPU thread read back. GPU thread only.
+// The latest noted writes, and what the GPU thread read back. Empty without statistics, except for the
+// predicate a queue is suspended for. GPU thread only.
 struct WriteHistory {
 	struct Reads {
 		uint32_t count     = 0;
@@ -355,6 +403,9 @@ inline WriteHistory& GetWriteHistory() {
 }
 
 inline void NoteBdaCause(WriteHistory::BdaCause cause, uint32_t opcode = 0) {
+	if (!g_enabled) {
+		return;
+	}
 	auto& history     = GetWriteHistory();
 	history.bda_cause = std::min(history.bda_cause, cause);
 	if (cause == WriteHistory::Packet) {
@@ -367,6 +418,9 @@ inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time)
 	GetStats().bda_sync_ns.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time).count()),
 	    std::memory_order_relaxed);
+	if (!g_enabled) {
+		return;
+	}
 	auto&      history = GetWriteHistory();
 	const auto cause   = std::exchange(history.bda_cause, WriteHistory::Nothing);
 	const auto add     = [&](WriteHistory::BdaSyncs& syncs) {
@@ -381,6 +435,9 @@ inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time)
 }
 
 inline void RecordCpRead(uint64_t vaddr) {
+	if (!g_enabled) {
+		return;
+	}
 	auto& [count, last] = GetWriteHistory().cp_reads[g_cp_opcode];
 	count++;
 	last = vaddr;
@@ -403,6 +460,9 @@ struct ScopedWriter {
 };
 
 inline void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept {
+	if (!g_enabled) {
+		return;
+	}
 	auto& history = GetWriteHistory();
 	history.writes[history.next++ % history.writes.size()] = {vaddr, size, g_writer_hash, g_writer};
 }
@@ -436,7 +496,7 @@ struct ScopedWaitReasonIfUnknown {
 	~ScopedWaitReasonIfUnknown() noexcept { g_current_reason = prev; }
 };
 
-// Set on the GPU thread, except where the time already counts for something else.
+// Set on the GPU thread with statistics on, except where the time already counts for something else.
 inline thread_local bool t_counts_gpu_thread = false;
 
 inline void AddGpuThreadTime(GpuThreadTime what, uint64_t ns) noexcept {
@@ -506,11 +566,17 @@ inline std::map<uint64_t, std::pair<uint32_t, uint32_t>>& HostStoreSites() {
 }
 
 inline void RecordHostStore(uint64_t vaddr, bool over_gpu_bytes) {
+	if (!g_enabled) {
+		return;
+	}
 	auto& [beside, over] = HostStoreSites()[vaddr >> 16u];
 	++(over_gpu_bytes ? over : beside);
 }
 
 inline void RecordReadbackSite(uint64_t vaddr) {
+	if (!g_enabled) {
+		return;
+	}
 	++ReadbackSites()[{vaddr >> 16u, g_current_reason}];
 }
 
@@ -526,6 +592,9 @@ inline GpuWrite LatestGpuWrite(uint64_t vaddr, uint64_t size) {
 }
 
 inline void RecordGpuRead(uint64_t vaddr, uint64_t size, bool changed, uint32_t value) {
+	if (!g_enabled) {
+		return;
+	}
 	auto&      history = GetWriteHistory();
 	const auto found   = LatestGpuWrite(vaddr, size);
 	const std::tuple key {g_current_reason, found.writer, found.hash, g_reader.shader, g_reader.uses};
@@ -666,10 +735,8 @@ inline void PrintImageUploads(FILE* out) {
 	uploads.clear();
 }
 
-inline void RecordPeak(std::atomic<uint64_t>& peak, uint64_t value) noexcept {
-	auto known = peak.load(std::memory_order_relaxed);
-	while (known < value && !peak.compare_exchange_weak(known, value, std::memory_order_relaxed)) {
-	}
+inline void RecordPeak(Counter& peak, uint64_t value) noexcept {
+	peak.Raise(value);
 }
 
 inline void RecordFinishedCopyWait(uint64_t ns) noexcept {
@@ -685,22 +752,12 @@ inline void RecordOrderedAppend(uint64_t groups) noexcept {
 	s.ordered_append_groups.fetch_add(groups, std::memory_order_relaxed);
 }
 
-// KYTY_PERF_LOG=0: no statistics. They are still taken now and then, as that empties what they count.
-inline FILE* PrintTarget() noexcept {
-	static FILE* const target = [] {
-		const char* env = std::getenv("KYTY_PERF_LOG");
-		FILE*       off = env != nullptr && *env == '0' ? std::fopen("NUL", "w") : nullptr;
-		return off != nullptr ? off : stderr;
-	}();
-	return target;
-}
-
 inline bool TakePrintInterval(double& out_seconds) noexcept {
 	using Clock = std::chrono::steady_clock;
 	static Clock::time_point last = Clock::now();
 	const auto               now  = Clock::now();
 	const double             sec  = std::chrono::duration<double>(now - last).count();
-	if (sec < (PrintTarget() == stderr ? 2.0 : 60.0)) {
+	if (sec < 2.0) {
 		return false;
 	}
 	last        = now;

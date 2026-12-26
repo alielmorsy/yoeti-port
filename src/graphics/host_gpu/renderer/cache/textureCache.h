@@ -428,6 +428,7 @@ private:
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_kept_textures; // Not in m_lru_cache.
 	uint64_t m_kept_bytes = 0, m_max_kept_bytes = 512ull << 20u;
+	uint64_t m_kept_cut   = 0; // How far a full card has lowered the limit, at most by half.
 	uint64_t m_lru_uses = 0, m_lru_moves = 0; // Since the last statistics.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.
@@ -449,6 +450,7 @@ private:
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
+	uint64_t m_full_gc_memory          = 4ull * 1024 * 1024 * 1024; // The whole budget.
 	uint64_t m_gc_tick                 = 0;
 	bool     m_card_full               = false;
 	// Frames in about 3 s, from 20 to 80, counted anew every 3 s.

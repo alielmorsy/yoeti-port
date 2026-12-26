@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <memory>
@@ -28,8 +29,8 @@ struct ImageHeapTestAccess;
 // element serves each host binding across views. CPU writes to a table fault in its
 // snapshot, which each draw refreshes once; a view takes the changes when a draw first acquires
 // it. Images behind elements report their changes through Image::heap_changes. A smaller table
-// leaves at a suspend point if the frame did not acquire it, a larger one after
-// LargeTableIdleFrames such frames.
+// leaves at the suspend point after SmallTableIdleFrames frames that did not acquire it, a larger
+// one after LargeTableIdleFrames such frames, both sooner while device memory exceeds its budget.
 class ImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
 public:
 	ImageHeap(RenderContext& context, PageManager& page_manager);
@@ -194,7 +195,9 @@ private:
 	vk::DescriptorSetLayout                           m_layout = nullptr;
 	vk::DescriptorPool                                m_pool   = nullptr;
 	vk::DescriptorSet                                 m_set    = nullptr;
-	uint64_t m_made = 0, m_moved = 0, m_probed = 0, m_wrong = 0; // Statistics: tables, and slots.
+	// Statistics: tables, and slots. The arrays: tables below MinTableBytes, and the others.
+	std::array<uint64_t, 2> m_made {}, m_moved {}, m_probed {};
+	uint64_t                m_wrong = 0;
 
 	friend struct ImageHeapTestAccess;
 };

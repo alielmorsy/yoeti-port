@@ -268,6 +268,8 @@ namespace ImageOps {
 void                                 Validate(const ImageInfo& info);
 // Whether the device has images of this kind and size, with the usage that Image asks for.
 [[nodiscard]] bool                   Supported(GraphicContext& graphics, const ImageInfo& info);
+// The finest level that an Image of this kind gets memory for.
+[[nodiscard]] uint32_t               FirstLoadedLevel(const GraphicContext& graphics, const ImageInfo& info);
 [[nodiscard]] Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element);
 
 } // namespace ImageOps

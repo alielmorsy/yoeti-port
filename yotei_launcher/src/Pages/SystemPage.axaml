@@ -1,0 +1,143 @@
+<ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.SystemPage" x:DataType="ui:Model">
+  <StackPanel>
+    <TextBlock Classes="h1" Text="System" Margin="0,-4,0,14"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="EmulatorDir" Title="Folder" Help="{Binding EmulatorPlace}" Warn="{Binding EmulatorMissing}">
+          <Button Content="Open" Click="OnFolder" AutomationProperties.Name="Open the folder"/>
+        </ui:Row>
+        <ui:Row x:Name="EmulatorExe" Title="Emulator version" Help="{Binding VersionHelp}">
+          <ComboBox x:Name="Versions" PlaceholderText="Always the newest" MaxWidth="360" ui:Pick.Value="{Binding S.EmulatorExe}"/>
+        </ui:Row>
+        <ui:Row x:Name="GameDir" Title="Game" Help="{Binding GamePlace}" Warn="{Binding GameMissing}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="Automatic" Tag="gameDir" IsVisible="{Binding S.GameDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find the game automatically"/>
+            <Button Content="Choose" Tag="gameDir" Click="OnChoose" AutomationProperties.Name="Choose the game"/>
+          </StackPanel>
+        </ui:Row>
+        <ui:Row x:Name="DlssDir" Title="DLSS" Help="{Binding DlssPlace}" Warn="{Binding DlssMissing}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="Automatic" Tag="dlssDir" IsVisible="{Binding S.DlssDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find the DLSS file automatically"/>
+            <Button Content="Choose" Tag="dlssDir" Click="OnChoose" AutomationProperties.Name="Choose the DLSS file"/>
+          </StackPanel>
+        </ui:Row>
+        <ui:Row x:Name="FsrDir" Classes="last" Title="Frame generation" Help="{Binding FsrPlace}" Warn="{Binding FsrMissing}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="Automatic" Tag="fsrDir" IsVisible="{Binding S.FsrDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find the FidelityFX files automatically"/>
+            <Button Content="Choose" Tag="fsrDir" Click="OnChoose" AutomationProperties.Name="Choose the FidelityFX files"/>
+          </StackPanel>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Loading"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Compile" Title="While new effects are prepared" Help="New places need work from your processor. Holding the game avoids missing objects.">
+          <ComboBox ItemsSource="{x:Static ui:SystemPage.Holds}" ui:Pick.Value="{Binding S.Compile}"/>
+        </ui:Row>
+        <Border x:Name="PauseValues" IsVisible="{Binding HoldsForBig}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+          <!-- They belong to the choice above. -->
+          <StackPanel Margin="24,0,0,0">
+            <ui:Row x:Name="WaitWords" Title="Hold for one effect from this size" Help="Smaller ones are prepared while you play. A smaller number holds more often.&#x0a;waitWords, in words of shader code">
+              <ui:Slide Minimum="0" Maximum="1000000" Step="5000" Value="{Binding S.WaitWords}"/>
+            </ui:Row>
+            <ui:Row x:Name="SumWords" Title="Hold for several from this size together" Help="Many small ones at once take long too.&#x0a;sumWords, in words of shader code">
+              <ui:Slide Minimum="0" Maximum="1000000" Step="10000" Value="{Binding S.SumWords}"/>
+            </ui:Row>
+            <ui:Row x:Name="LeaveOutDraws" Title="Let objects appear a moment later" Help="Instead of making the game wait for each of them.&#x0a;leaveOutDraws">
+              <CheckBox IsChecked="{Binding S.LeaveOutDraws}"/>
+            </ui:Row>
+            <ui:Row x:Name="DrawWords" Title="Only objects up to this size" Help="The game waits for larger ones.&#x0a;drawWords, in words of shader code" Usable="{Binding S.LeaveOutDraws}">
+              <ui:Slide Minimum="0" Maximum="1000000" Step="5000" Value="{Binding S.DrawWords}"/>
+            </ui:Row>
+            <ui:Row x:Name="SkipNonPausing" Title="Also when the wait would be short" Help="Fewer small stutters, but more objects appear late.&#x0a;skipNonPausing" Usable="{Binding S.LeaveOutDraws}">
+              <CheckBox IsChecked="{Binding S.SkipNonPausing}"/>
+            </ui:Row>
+            <ui:Row x:Name="PauseReset" Classes="last" Title="{Binding PauseTitle}" Help="The standard ones come with this launcher." Usable="{Binding PauseChanged}">
+              <Button Content="Back to standard" Click="OnPauseReset" AutomationProperties.Name="Back to the standard values"/>
+            </ui:Row>
+          </StackPanel>
+        </Border>
+        <ui:Row x:Name="ShaderThreads" Title="Processor threads for it" Help="{Binding ThreadsHelp}">
+          <ui:Slide x:Name="Threads" Minimum="1" Value="{Binding S.ShaderThreads}"/>
+        </ui:Row>
+        <ui:Row x:Name="SkipIntro" Classes="last" Title="Skip logos at the start">
+          <CheckBox IsChecked="{Binding S.SkipIntro}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Game"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Language" Title="Console language">
+          <ComboBox ItemsSource="{x:Static ui:SystemPage.Languages}" ui:Pick.Value="{Binding S.Language}"/>
+        </ui:Row>
+        <ui:Row x:Name="Audio" Title="Sound output">
+          <ComboBox ItemsSource="{x:Static ui:SystemPage.Outputs}" ui:Pick.Value="{Binding S.Audio}"/>
+        </ui:Row>
+        <ui:Row x:Name="Audio3d" Title="3D audio">
+          <CheckBox IsChecked="{Binding S.Audio3d}"/>
+        </ui:Row>
+        <ui:Row x:Name="TrophyNotice" Title="Message for a new trophy">
+          <CheckBox IsChecked="{Binding S.TrophyNotice}"/>
+        </ui:Row>
+        <ui:Row x:Name="TrophySeconds" Classes="last" Title="Message time" Usable="{Binding S.TrophyNotice}">
+          <ui:Slide Minimum="5" Maximum="10" Unit=" s" Value="{Binding S.TrophySeconds}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="Game patches"/>
+    <TextBlock Classes="lead" Text="Extra changes to the game, from the folder game_patches. They count from the next start." Margin="0,0,0,4"/>
+    <Border Classes="group"><StackPanel x:Name="PatchRows"/></Border>
+
+    <TextBlock Classes="h2" Text="Technical"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Gpu" Title="Graphics card" Help="Order can differ from Windows. Automatic is right for most." IsVisible="{Binding AskForGpu}">
+          <ComboBox x:Name="Cards" PlaceholderText="Not found" MaxWidth="360" ui:Pick.Value="{Binding S.Gpu}"/>
+        </ui:Row>
+        <ui:Row x:Name="Overlay" Title="Speed display" Help="F2 switches while you play.">
+          <CheckBox IsChecked="{Binding S.Overlay}"/>
+        </ui:Row>
+        <ui:Row x:Name="Minimize" Title="Rest the launcher while playing" Help="Minimizes it and frees almost all of its memory until the game ends.">
+          <CheckBox IsChecked="{Binding S.Minimize}"/>
+        </ui:Row>
+        <ui:Row x:Name="Above" Title="Give the game more priority" Help="Helps only when other programs keep the processor busy.">
+          <CheckBox IsChecked="{Binding S.Above}"/>
+        </ui:Row>
+        <ui:Row x:Name="AmdCpu" Title="AMD processor fix" Help="Only if the game stops right after the start on an AMD processor.">
+          <CheckBox IsChecked="{Binding S.AmdCpu}"/>
+        </ui:Row>
+        <ui:Row x:Name="Logs" Title="Write logs" Help="Slower. For finding a fault.">
+          <CheckBox IsChecked="{Binding S.Logs}"/>
+        </ui:Row>
+        <ui:Row x:Name="Extra" Classes="last" Title="More options" Help="Given to the emulator as they are." Tall="True">
+          <TextBox Text="{Binding S.Extra}"/>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+
+  <ui:Page.Stage>
+    <Grid RowDefinitions="Auto,Auto,*" MaxWidth="900" HorizontalAlignment="Stretch">
+      <TextBlock Classes="head" Text="What Play runs"/>
+      <TextBlock Grid.Row="1" Classes="soft" Text="{Binding CommandHelp}" Margin="0,8,0,0"/>
+      <Border Grid.Row="2" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Margin="0,18,0,0" ClipToBounds="True">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Background="{DynamicResource Raised}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="14,8">
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="Copy" Padding="12,5" MinHeight="30" FontSize="13.5" Click="OnCopy" AutomationProperties.Name="{Binding CommandName, StringFormat=Copy {0}}"/>
+              <TextBlock Text="{Binding CommandName}" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource Soft}" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
+          <ScrollViewer x:Name="Scroller" HorizontalScrollBarVisibility="Disabled">
+            <SelectableTextBlock x:Name="Command" FontFamily="{StaticResource Mono}" FontSize="12.5" FontWeight="Normal" LineHeight="21" TextWrapping="Wrap" Padding="16,14,16,22" SelectionBrush="{DynamicResource Edge}" AutomationProperties.Name="{Binding CommandName}"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </ui:Page.Stage>
+</ui:Page>

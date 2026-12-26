@@ -191,6 +191,7 @@ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
 option(KYTY_ENABLE_LTO "Optimize the emulator across source files (ThinLTO, clang-cl only)" OFF)
 option(KYTY_PGO_GENERATE "Build an emulator that writes its profile to _Profile, every 30 s and at the end (clang-cl only)" OFF)
+set(KYTY_APP_ICON "" CACHE FILEPATH "Icon of kyty_emulator.exe, a .ico or a square .png; empty for none (Windows only)")
 set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata to optimize the emulator with (clang-cl only)")
 
 config_compiler_and_linker()
@@ -579,6 +580,10 @@ target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
 
+add_executable(config_file_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ConfigFileTests.cpp")
+target_link_libraries(config_file_tests common kyty_git_version kyty_test_gtest)
+target_include_directories(config_file_tests PRIVATE ${inc_headers})
+
 add_executable(guest_pause_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GuestPauseTests.cpp")
 target_link_libraries(guest_pause_tests common Vulkan::Headers kyty_test_gtest)
 target_include_directories(guest_pause_tests PRIVATE ${inc_headers})
@@ -953,6 +958,11 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
+	# Run beside a config.json, which has to be read before the static initializers.
+	set(config_file_test_dir "${PROJECT_BINARY_DIR}/config_file_tests")
+	file(WRITE "${config_file_test_dir}/config.json" "{ \"environment\": { \"KYTY_TEST_EARLY\": \"1\" } }\n")
+	add_test(NAME config_file COMMAND $<TARGET_FILE:config_file_tests>
+	         WORKING_DIRECTORY "${config_file_test_dir}")
 	add_test(NAME guest_pause COMMAND $<TARGET_FILE:guest_pause_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
@@ -1080,6 +1090,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		lru_cache_tests
 		common_tests
+		config_file_tests
 		guest_pause_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
@@ -1131,6 +1142,28 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp")
 target_compile_options(kyty_emulator PRIVATE ${kyty_optimize_options})
+
+if(WIN32)
+	# The icon is made in the build folder: it can be a picture that must not be published.
+	set(KYTY_ICON_FILE "")
+	if(KYTY_APP_ICON)
+		set(KYTY_ICON_FILE "kyty_emulator.ico")
+		set(kyty_icon "${PROJECT_BINARY_DIR}/${KYTY_ICON_FILE}")
+		if(KYTY_APP_ICON MATCHES "\\.[iI][cC][oO]$")
+			set(kyty_icon_command ${CMAKE_COMMAND} -E copy "${KYTY_APP_ICON}" "${kyty_icon}")
+		else()
+			set(kyty_icon_command powershell -NoProfile -ExecutionPolicy Bypass
+				-File "${KYTY_SOURCE_DIR}/png_to_ico.ps1" "${KYTY_APP_ICON}" "${kyty_icon}")
+		endif()
+		add_custom_command(OUTPUT "${kyty_icon}" COMMAND ${kyty_icon_command}
+			DEPENDS "${KYTY_APP_ICON}" "${KYTY_SOURCE_DIR}/png_to_ico.ps1" VERBATIM)
+		set_source_files_properties("${PROJECT_BINARY_DIR}/kyty_emulator.rc" PROPERTIES OBJECT_DEPENDS "${kyty_icon}")
+	endif()
+	configure_file("${KYTY_SOURCE_DIR}/kyty_emulator.rc.in" "${PROJECT_BINARY_DIR}/kyty_emulator.rc" @ONLY)
+	# A target of its own, away from the emulator's compiler options.
+	add_library(kyty_emulator_resource OBJECT "${PROJECT_BINARY_DIR}/kyty_emulator.rc")
+	target_link_libraries(kyty_emulator kyty_emulator_resource)
+endif()
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound
@@ -1224,6 +1257,7 @@ if(APPLE)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+add_subdirectory(yotei_launcher)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

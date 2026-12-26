@@ -457,7 +457,7 @@ struct ImageHeapTestAccess {
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
   static uint64_t WrongSlots(const ImageHeap &heap) { return heap.m_wrong; }
-  static uint64_t Probed(const ImageHeap &heap) { return heap.m_probed; }
+  static uint64_t Probed(const ImageHeap &heap) { return heap.m_probed[0] + heap.m_probed[1]; }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
   }
@@ -532,6 +532,13 @@ struct TextureCacheTestAccess {
     cache.m_frames_of_3s = frames_of_3s;
     cache.m_3s_start = std::chrono::steady_clock::now();
   }
+
+  static void SetCriticalRange(TextureCache &cache, uint64_t critical, uint64_t full) {
+    cache.m_critical_gc_memory = critical;
+    cache.m_full_gc_memory = full;
+  }
+
+  static size_t RetiredImages(const TextureCache &cache) { return cache.m_retired_images.size(); }
 
   static void SetMaxKeptBytes(TextureCache &cache, uint64_t bytes) {
     cache.m_max_kept_bytes = bytes;
@@ -8238,7 +8245,7 @@ public:
       heap.UnmapMemory(table, table_size);
       heap.UnmapMemory(republished, table_size);
       heap.UnmapMemory(copy_table, table_size);
-      // A smaller table leaves at the suspend point after a frame that did not acquire it, a
+      // A smaller table leaves at the suspend point after two frames that did not acquire it, a
       // larger one after 32 such frames.
       const IR::ImageHeapRequest small_request{table, table_size / 2u, 32u, 0u, table_size / 64u, &sampled};
       Require(name, "small table",
@@ -8252,11 +8259,36 @@ public:
               "a table left at the suspend point of a frame that acquired it");
       draw();
       context.RunGarbageCollector();
-      Require(name, "idle frame",
+      Require(name, "idle frame", ImageHeapTestAccess::MemoryCount(heap) == 2u,
+              "a smaller table left after one idle frame");
+      // Republished at a new base, it takes over the idle copy, also without KYTY_HEAP_MOVES, and
+      // the kinds are those of a new view: here another descriptor is the first of its kind.
+      const auto small_slots = view.slots;
+      const auto small_moves = std::exchange(g_heap_moves, 0);
+      const auto first = descriptor(41, Format::k8_8_8_8UNorm);
+      std::memcpy(reinterpret_cast<void *>(copy_table), reinterpret_cast<void *>(table), table_size / 2u);
+      std::memcpy(reinterpret_cast<void *>(copy_table), first.data(), sizeof(first));
+      auto small_next = small_request;
+      small_next.base = copy_table;
+      heap.BeginDraw();
+      Require(name, "republished small table",
+              heap.Acquire(small_next, view) && view.slots == small_slots &&
+                  ImageHeapTestAccess::MemoryCount(heap) == 2u,
+              "a republished smaller table did not take over its idle copy");
+      Require(name, "republished small kinds",
+              !view.kinds.empty() && view.kinds[0].dwords == first,
+              "a table that took over a copy of its size kept the old kinds");
+      g_heap_moves = small_moves;
+      draw();
+      for (uint32_t frame = 0; frame < 2u; ++frame) context.RunGarbageCollector();
+      Require(name, "first idle frame again", ImageHeapTestAccess::MemoryCount(heap) == 2u,
+              "a republished table kept the idle frames of its copy");
+      context.RunGarbageCollector();
+      Require(name, "second idle frame",
               ImageHeapTestAccess::MemoryCount(heap) == 1u &&
                   textures.GetImage(resident).heap_refs.load() == 0u,
               "a suspend point kept an idle smaller table pinned or dropped a larger one");
-      for (uint32_t frame = 2; frame < 32u; ++frame) heap.RunGarbageCollector();
+      for (uint32_t frame = 5; frame < 32u; ++frame) heap.RunGarbageCollector();
       Require(name, "idle larger table", ImageHeapTestAccess::MemoryCount(heap) == 1u,
               "a larger table left before 32 idle frames");
       heap.RunGarbageCollector();
@@ -11407,7 +11439,7 @@ public:
         LibKernel::Memory::TryReadBacking(base + slot * block, &value, sizeof(value));
         return value;
       };
-      const auto gained = [](std::atomic<uint64_t> &counter, auto &&work) {
+      const auto gained = [](auto &counter, auto &&work) {
         const auto before = counter.load();
         work();
         return counter.load() - before;
@@ -17279,6 +17311,58 @@ public:
     Require(name, "full card", collect(true, 30) == std::array{false, true, true},
             "the idle block texture stayed, or a table's texture or another image left");
 
+    // Between the critical amount and the whole budget, the age falls from 80 frames to 20.
+    const auto collect_critical = [&](uint64_t full) {
+      TextureCacheTestAccess::ConfigureGarbageCollection(cache, {}, 1000, 0);
+      TextureCacheTestAccess::SetCriticalRange(cache, 0, full);
+      TextureCacheTestAccess::SkipFrames(cache, 30);
+      TextureCacheTestAccess::SetCardFull(cache, false, 80);
+      cache.RunGarbageCollector();
+      TextureCacheTestAccess::SetCriticalRange(cache, UINT64_MAX, 4ull << 30u);
+      return TextureCacheTestAccess::Contains(cache, other);
+    };
+    Require(name, "just critical", collect_critical(1ull << 50u),
+            "an image left after 30 frames though the budget was hardly used");
+    Require(name, "budget used up", !collect_critical(1),
+            "an image stayed for 30 frames though the budget was used up");
+
+    // A streamed texture that the guest unmaps and maps again gets its old image, with the new contents.
+    const auto streamed = create(0x6000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    const auto native = cache.GetImage(streamed).backing.image;
+    cache.UnmapMemory(base + 0x6000, 0x1000);
+    Require(name, "unmapped texture", !TextureCacheTestAccess::Contains(cache, streamed),
+            "an unmapped texture can still be found");
+    std::memset(memory + 0x6000, 0x5a, 0x1000);
+    const auto again = create(0x6000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    Require(name, "unmapped texture reused",
+            cache.GetImage(again).backing.image == native &&
+                ReadCachedTexel(name, context, again, {}, {4, 4, 1}, 0, 0).front() == 0x5a5a5a5au,
+            "a texture mapped again got another image, or its old contents");
+    cache.UnmapMemory(base + 0x6000, 0x1000);
+    const auto retired = TextureCacheTestAccess::RetiredImages(cache);
+    TextureCacheTestAccess::SkipFrames(cache, 17);
+    cache.RunGarbageCollector();
+    Require(name, "unmapped texture let go",
+            retired != 0 && TextureCacheTestAccess::RetiredImages(cache) == 0,
+            "an unmapped texture stayed though the guest did not map it again");
+
+    // KYTY_PERF_LOG=0 collects nothing, but SubmitTrial's numbers and the faults of check modes count.
+    const auto enabled = std::exchange(PerfDiag::g_enabled, false);
+    auto &stats = PerfDiag::GetStats();
+    const auto uploaded = stats.texture_upload_bytes.load();
+    const auto uploads = PerfDiag::GetImageUploads().size();
+    const auto synced = stats.bda_sync_ns.load();
+    const auto noted = PerfDiag::GetWriteHistory().next;
+    (void)create(0x7000, vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm, 4);
+    PerfDiag::RecordGpuWrite(base, 4);
+    PerfDiag::RecordBdaSync(true, std::chrono::nanoseconds(5));
+    PerfDiag::g_enabled = enabled;
+    Require(name, "statistics off",
+            stats.texture_upload_bytes.load() == uploaded &&
+                PerfDiag::GetImageUploads().size() == uploads &&
+                PerfDiag::GetWriteHistory().next == noted && stats.bda_sync_ns.load() == synced + 5,
+            "statistics were collected though they are off, or a number the emulator needs was not");
+
     // 45 small idle images are older than a large one, and 20 images may leave per collection.
     cache.UnmapMemory(base + 0x8000, 0x78000);
     std::vector<ImageId> idle;
@@ -19373,7 +19457,8 @@ public:
             "resolve fixed mapping failed");
 
     for (const bool mip : {false, true}) {
-      std::memset(mapped, 0, allocation_size);
+      // Not zero, as a new image can hold zeros by chance.
+      std::memset(mapped, 0x5a, allocation_size);
       RenderContext context(m_runtime_context);
       auto &scheduler = context.GetCommandScheduler();
       HW::Context registers{};
@@ -19422,9 +19507,11 @@ public:
               "the resolve draw was not consumed");
       Require(name, "placed subresource",
               ReadCachedTexel(name, context, whole.image_id, {}, {1, 1, 1}, mip ? 0 : 1,
-                              mip ? 1 : 0) == std::vector<u32>{0xff0000ffu} &&
-                  ReadCachedTexel(name, context, whole.image_id) == std::vector<u32>{0u},
-              "the resolve wrote the register level and layer, not the placed ones");
+                              mip ? 1 : 0) == std::vector<u32>{0xff0000ffu},
+              "the resolve did not write the placed level and layer");
+      Require(name, "other subresource",
+              ReadCachedTexel(name, context, whole.image_id) == std::vector<u32>{0x5a5a5a5au},
+              "the resolve wrote the register level and layer, or lost what the guest had there");
 
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
@@ -67862,6 +67949,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-lookup-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferLookups();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--color-resolve-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckColorResolvePlacedTarget();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--resolve-cache-only") == 0) {

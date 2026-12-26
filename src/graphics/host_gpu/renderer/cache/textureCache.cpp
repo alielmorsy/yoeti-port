@@ -42,6 +42,10 @@ namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 constexpr uint64_t RetiredImageFrames     = 4;
+// The guest unmaps streamed textures and maps the same ones about ten frames later. Past
+// RetiredImageFrames, only this much stays for them.
+constexpr uint64_t UnmappedImageFrames = 16;
+constexpr uint64_t MaxUnmappedBytes    = 64ull << 20u;
 // Color metadata slices consist of complete blocks of this size.
 constexpr uint64_t MetadataBlockSize = 0x1000;
 // The DCC code of a block of one color, which its first texel holds.
@@ -184,6 +188,8 @@ void TextureCache::ConfigureGarbageCollectionBudget(uint64_t available_budget) {
 	    std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
 	m_critical_gc_memory = static_cast<uint64_t>(
 	    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
+	m_full_gc_memory =
+	    std::max(static_cast<uint64_t>(budget), m_critical_gc_memory + static_cast<uint64_t>(GiB / 2));
 	// Keep reusable images resident until memory is actually under pressure.
 	m_trigger_gc_memory = m_pressure_gc_memory;
 	if (const auto* legacy = std::getenv("KYTY_TEXTURE_CACHE_EARLY_GC");
@@ -261,6 +267,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	}
 	RegisterImage(id);
+	if (!PerfDiag::g_enabled) {
+		return id;
+	}
 	auto& frees = PerfDiag::GetImageFrees();
 	if (const auto freed = frees.freed.find(
 	        {info.data.address, info.data.size, static_cast<uint32_t>(info.pixel_format)});
@@ -281,7 +290,8 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 		       (backing.image_type == vk::ImageType::e3D) == info.IsVolume() &&
 		       backing.extent == info.extent && backing.mip_levels == info.resources.levels &&
 		       backing.layers == (info.IsVolume() ? 1u : info.resources.layers) &&
-		       backing.samples == info.samples;
+		       backing.samples == info.samples &&
+		       backing.first_level == ImageOps::FirstLoadedLevel(m_graphics, info);
 	});
 	if (retired == m_retired_images.end()) {
 		return {};
@@ -290,6 +300,12 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 	m_retired_images.erase(retired);
 	auto& image = m_slot_images[id];
 	image.Reuse(info);
+	// Image heap elements without an image retry as they do for a new one.
+	Image::serials.fetch_add(1u, std::memory_order_relaxed);
+	m_reused_images++;
+	if (info.IsBlock()) {
+		return id; // Cannot be cleared, and starts with an upload of all it holds.
+	}
 	m_scheduler.EndRendering();
 	const auto command = m_scheduler.Current().Handle();
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
@@ -307,9 +323,6 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 		command.clearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                               &zero, 1, &all);
 	}
-	// Image heap elements without an image retry as they do for a new one.
-	Image::serials.fetch_add(1u, std::memory_order_relaxed);
-	m_reused_images++;
 	return id;
 }
 
@@ -319,9 +332,22 @@ void TextureCache::RetireImage(ImageId id) {
 }
 
 void TextureCache::TrimRetiredImages() {
-	std::erase_if(m_retired_images, [&](const auto& entry) {
-		if (m_gc_tick - entry.second <= RetiredImageFrames) {
+	uint64_t bytes = 0;
+	for (const auto& [id, retired_tick]: m_retired_images) {
+		const auto& image = m_slot_images[id];
+		if (image.info.IsBlock()) {
+			bytes += KeptSize(image);
+		}
+	}
+	std::erase_if(m_retired_images, [&](const auto& entry) { // Oldest first.
+		const auto& image = m_slot_images[entry.first];
+		const auto  age   = m_gc_tick - entry.second;
+		if (age <= RetiredImageFrames ||
+		    (image.info.IsBlock() && age <= UnmappedImageFrames && bytes <= MaxUnmappedBytes)) {
 			return false;
+		}
+		if (image.info.IsBlock()) {
+			bytes -= KeptSize(image);
 		}
 		if (m_scheduler.Active()) {
 			m_scheduler.DeferOperation([this, id = entry.first] { m_slot_images.erase(id); });
@@ -422,7 +448,7 @@ void TextureCache::DeleteImage(ImageId id, bool retire) {
 
 void TextureCache::FreeImage(ImageId id, std::source_location from) {
 	auto& image = m_slot_images[id];
-	if (image.registered) {
+	if (PerfDiag::g_enabled && image.registered) {
 		auto& frees = PerfDiag::GetImageFrees();
 		auto& site  = frees.sites[from.line()];
 		site.count++;
@@ -514,7 +540,12 @@ void TextureCache::UnparkImage(ImageId id, Image& image) {
 }
 
 void TextureCache::TrimKeptTextures() {
-	const uint64_t limit = m_card_full ? m_max_kept_bytes / 2 : m_max_kept_bytes;
+	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
+	// whenever the card's usage crossed its budget.
+	constexpr uint64_t CutPerFrame = 8ull << 20u;
+	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, m_max_kept_bytes / 2)
+	                         : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
+	const uint64_t limit = m_max_kept_bytes - std::min(m_kept_cut, m_max_kept_bytes / 2);
 	if (m_kept_bytes <= limit) [[likely]] {
 		return;
 	}
@@ -1401,11 +1432,13 @@ void TextureCache::InitializeImage(ImageId id) {
 			UploadImage(image, *source, source_offset);
 			missed = false;
 		}
-		if (auto& name = PerfDiag::RecordImageUpload(image.info.data.address, image.info.data.size,
-		                                             static_cast<uint32_t>(image.info.pixel_format), reason,
-		                                             bytes.load(std::memory_order_relaxed) - before);
-		    name.empty()) {
-			name = DescribeImage(image.info);
+		if (PerfDiag::g_enabled) {
+			auto& name = PerfDiag::RecordImageUpload(image.info.data.address, image.info.data.size,
+			                                         static_cast<uint32_t>(image.info.pixel_format), reason,
+			                                         bytes.load(std::memory_order_relaxed) - before);
+			if (name.empty()) {
+				name = DescribeImage(image.info);
+			}
 		}
 		image.ClearBufferModified();
 	}
@@ -3143,7 +3176,12 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
-		FreeImage(id);
+		// A table that selects the image has to notice that it is gone.
+		if (owner->info.IsBlock() && owner->heap_refs.load(std::memory_order_relaxed) == 0u) {
+			RetireImage(id);
+		} else {
+			FreeImage(id);
+		}
 	}
 }
 
@@ -3320,104 +3358,97 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
-	uint64_t downloaded = 0;
-	const auto collect = [&](bool allow_aggressive) {
-		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
-		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
-		uint64_t age        = 16;
-		size_t   deletions  = 10;
-		if (aggressive) {
-			age       = 20;
-			deletions = 40;
-		} else if (pressured) {
-			age       = 80;
-			deletions = 20;
+	bool pressured = m_total_used_memory >= m_pressure_gc_memory;
+	// From the critical amount to the whole budget, images leave ever sooner and in greater numbers. A
+	// step to 20 frames at the critical amount freed 40 images a frame, of which the game made 2 of 3 again
+	// about 40 frames later, so the usage stayed where it was.
+	const uint64_t room = m_full_gc_memory - m_critical_gc_memory;
+	const uint64_t over = m_total_used_memory > m_critical_gc_memory
+	                          ? std::min(m_total_used_memory - m_critical_gc_memory, room)
+	                          : 0;
+	const uint64_t age  = std::min<uint64_t>(pressured ? 80 - 60 * over / room : 16, tick);
+	size_t         deletions = pressured ? 20 + 40 * over / room : 10;
+	uint64_t       downloaded = 0, freed = 0;
+	// 80 frames are 10 s at 8 FPS, so a full card held the textures of two scenes. Those the
+	// guest still has in memory go after 3 s there; everything else keeps its age.
+	const uint64_t texture_age = m_card_full ? std::min(age, m_frames_of_3s) : age;
+	std::vector<ImageId> candidates;
+	// Deleting depth recursively deletes its stencil association, so finish LRU traversal
+	// first.
+	m_lru_cache.ForEachItemBelow(tick - texture_age,
+	                             [&](ImageId id) { candidates.push_back(id); });
+	// The list only tells about when, see TouchImage. Looked at where the image is loaded anyway.
+	const auto in_use = [&](const Image& image) { return image.used_tick > tick - texture_age; };
+	if (m_card_full) {
+		// The limit counts images: thousands of tiny ones that a loading screen left kept 1 GB of
+		// idle targets waiting behind them. Without the table textures, which stay anyway, there is
+		// little to sort.
+		std::erase_if(candidates, [&](ImageId id) {
+			auto& image = m_slot_images[id];
+			if (image.heap_refs.load(std::memory_order_relaxed) == 0u) {
+				return in_use(image);
+			}
+			ParkImage(image);
+			return true;
+		});
+		std::ranges::stable_sort(candidates, std::greater {}, [&](ImageId id) {
+			return m_slot_images[id].AccountedSize();
+		});
+	}
+	for (const auto id: candidates) {
+		if (deletions == 0) {
+			break;
 		}
-		age = std::min(age, tick);
-		// 80 frames are 10 s at 8 FPS, so a full card held the textures of two scenes. Those the
-		// guest still has in memory go after 3 s there; everything else keeps its age.
-		const uint64_t texture_age = m_card_full ? std::min(age, m_frames_of_3s) : age;
-		std::vector<ImageId> candidates;
-		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
-		// first.
-		m_lru_cache.ForEachItemBelow(tick - texture_age,
-		                             [&](ImageId id) { candidates.push_back(id); });
-		// The list only tells about when, see TouchImage. Looked at where the image is loaded anyway.
-		const auto in_use = [&](const Image& image) { return image.used_tick > tick - texture_age; };
-		if (m_card_full) {
-			// The limit counts images: thousands of tiny ones that a loading screen left kept 1 GB of
-			// idle targets waiting behind them. Without the table textures, which stay anyway, there is
-			// little to sort.
-			std::erase_if(candidates, [&](ImageId id) {
-				auto& image = m_slot_images[id];
-				if (image.heap_refs.load(std::memory_order_relaxed) == 0u) {
-					return in_use(image);
-				}
-				ParkImage(image);
-				return true;
-			});
-			std::ranges::stable_sort(candidates, std::greater {}, [&](ImageId id) {
-				return m_slot_images[id].AccountedSize();
-			});
+		auto owner = m_slot_images.try_get(id);
+		if (owner == nullptr || !owner->registered || owner->depth_id || in_use(*owner)) {
+			continue;
 		}
-		for (const auto id: candidates) {
-			if (deletions == 0) {
-				break;
-			}
-			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id || in_use(*owner)) {
-				continue;
-			}
-			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
-				// Resident heaps sample it without touching it.
-				ParkImage(*owner);
-				continue;
-			}
-			if (tick - owner->used_tick < age &&
-			    (!owner->info.IsBlock() || owner->SafeToDownload())) {
-				continue;
-			}
-			// The game turns back to what it showed seconds ago: in a walk through a town 3 of 4 textures
-			// made in the slow frames had left shortly before, 20 a frame, with room on the card.
-			if (m_max_kept_bytes != 0 && owner->info.IsBlock() && !owner->IsGpuModified() &&
-			    !owner->IsCpuDirty() && !owner->missed_write) {
-				KeepTexture(id, *owner);
-				continue;
-			}
-			// Largest first, one frame could otherwise copy hundreds of MB. One image always goes. A
-			// quarter of the download ring: more would wrap it while the GPU still fills it, and then
-			// this thread waits. Checked before the edges are hashed, as the skipped come every frame.
-			constexpr uint64_t MaxDownload = 16ull << 20u;
-			const auto         size        = owner->AccountedSize();
-			if (m_card_full && downloaded != 0 && downloaded + size > MaxDownload &&
-			    owner->SafeToDownload()) {
-				continue;
-			}
-			// An edge write means the guest reused the memory: free the image without download.
-			MarkDirtyIfEdgesModified(*owner);
-			const bool download = owner->SafeToDownload();
-			// DownloadImageMemory drops m_lock for the copy, so owner is not used after this.
-			if (download &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
-				continue;
-			}
-			downloaded += download ? size : 0;
-			--deletions;
-			FreeImage(id);
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
-			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
-				deletions >>= 2;
-				aggressive = false;
-			}
-			if (m_total_used_memory < m_pressure_gc_memory && pressured) {
-				deletions >>= 1;
-				pressured = false;
-			}
+		if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
+			// Resident heaps sample it without touching it.
+			ParkImage(*owner);
+			continue;
 		}
-	};
-	collect(false);
-	if (m_total_used_memory >= m_critical_gc_memory) {
-		collect(true);
+		if (tick - owner->used_tick < age &&
+		    (!owner->info.IsBlock() || owner->SafeToDownload())) {
+			continue;
+		}
+		// The game turns back to what it showed seconds ago: in a walk through a town 3 of 4 textures
+		// made in the slow frames had left shortly before, 20 a frame, with room on the card.
+		if (m_max_kept_bytes != 0 && owner->info.IsBlock() && !owner->IsGpuModified() &&
+		    !owner->IsCpuDirty() && !owner->missed_write) {
+			KeepTexture(id, *owner);
+			continue;
+		}
+		// Largest first, one frame could otherwise copy hundreds of MB. One image always goes. A
+		// quarter of the download ring: more would wrap it while the GPU still fills it, and then
+		// this thread waits. Checked before the edges are hashed, as the skipped come every frame.
+		constexpr uint64_t MaxDownload = 16ull << 20u;
+		const auto         size        = owner->AccountedSize();
+		if (downloaded != 0 && downloaded + size > MaxDownload && owner->SafeToDownload()) {
+			continue;
+		}
+		// More would make this thread wait for the one that frees, see GraphicContext::Free.
+		constexpr uint64_t MaxFreed = 128ull << 20u;
+		if (over < room && freed != 0 && freed + size > MaxFreed) {
+			continue;
+		}
+		// An edge write means the guest reused the memory: free the image without download.
+		MarkDirtyIfEdgesModified(*owner);
+		const bool download = owner->SafeToDownload();
+		// DownloadImageMemory drops m_lock for the copy, so owner is not used after this.
+		if (download &&
+		    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
+			continue;
+		}
+		downloaded += download ? size : 0;
+		freed += size;
+		--deletions;
+		FreeImage(id);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+		if (m_total_used_memory < m_pressure_gc_memory && pressured) {
+			deletions >>= 1;
+			pressured = false;
+		}
 	}
 	TrimKeptTextures();
 }

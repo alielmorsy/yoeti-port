@@ -1,0 +1,79 @@
+<ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.TrophiesPage" x:DataType="ui:Model">
+  <ui:Page.Styles>
+    <Style Selector="RadioButton.tile">
+      <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="10">
+            <Border.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/><BrushTransition Property="BorderBrush" Duration="0:0:0.15"/></Transitions></Border.Transitions>
+            <ContentPresenter x:Name="PART_Tile" Content="{TemplateBinding Content}"/>
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="RadioButton.tile:pointerover"><Setter Property="Background" Value="{DynamicResource Surface}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/></Style>
+    <Style Selector="RadioButton.tile:checked"><Setter Property="Background" Value="{DynamicResource Chosen}"/><Setter Property="BorderBrush" Value="{DynamicResource Chosen}"/><Setter Property="Foreground" Value="{DynamicResource ChosenText}"/></Style>
+    <Style Selector="RadioButton.tile:checked TextBlock.help"><Setter Property="Foreground" Value="{DynamicResource ChosenText}"/><Setter Property="Opacity" Value="0.82"/></Style>
+  </ui:Page.Styles>
+  <StackPanel>
+    <TextBlock Classes="h1" Text="Trophies"/>
+    <TextBlock x:Name="Lead" Classes="lead" Text="Reading the list"/>
+    <ListBox x:Name="Filter" Classes="seg" ItemsSource="{x:Static ui:TrophiesPage.Filters}" ui:Pick.Value="all" IsVisible="False" HorizontalAlignment="Left" Margin="0,16,0,0" AutomationProperties.Name="Show"/>
+    <Border x:Name="Nothing" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="20,16" IsVisible="False" Margin="0,16,0,0">
+      <TextBlock Classes="soft" Text="Nothing here yet."/>
+    </Border>
+    <ItemsControl x:Name="Tiles" Margin="-10,14,-10,0" XYFocus.NavigationModes="Keyboard" AutomationProperties.Name="Trophies">
+      <ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="2" ColumnSpacing="10" RowSpacing="4"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="ui:Tile">
+          <RadioButton Classes="tile" IsChecked="{Binding Chosen, Mode=OneWay}" Click="OnTile" AutomationProperties.Name="{Binding Spoken}">
+            <Grid ColumnDefinitions="50,*" ColumnSpacing="13">
+              <Border Width="50" Height="50" CornerRadius="8" Background="{DynamicResource Sunk}" BorderBrush="{DynamicResource Line}" BorderThickness="1" IsVisible="{Binding Masked}">
+                <TextBlock Text="?" FontFamily="{StaticResource Display}" FontWeight="Normal" FontSize="20" Opacity="0.55" Foreground="{DynamicResource Soft}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <Border Width="50" Height="50" CornerRadius="8" ClipToBounds="True" IsVisible="{Binding !Masked}">
+                <Image Width="50" Height="50" Source="{Binding Icon}"/>
+              </Border>
+              <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                <TextBlock Text="{Binding Name}" FontWeight="Bold" TextWrapping="Wrap"/>
+                <StackPanel Orientation="Horizontal" Spacing="7">
+                  <Ellipse Width="9" Height="9" Fill="{Binding Colour}" Stroke="#55000000" StrokeThickness="1" VerticalAlignment="Center"/>
+                  <TextBlock Classes="help" Text="{Binding Line}"/>
+                </StackPanel>
+              </StackPanel>
+            </Grid>
+          </RadioButton>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+  </StackPanel>
+
+  <ui:Page.Stage>
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+      <StackPanel MaxWidth="580" HorizontalAlignment="Stretch">
+        <TextBlock x:Name="Count" Classes="head"/>
+        <TextBlock x:Name="StageEmpty" Classes="soft" Text="Set your game folder on Play or System to read your trophies." IsVisible="False" Margin="0,8,0,0"/>
+        <Border x:Name="BarTrack" Height="6" CornerRadius="3" Background="{DynamicResource Raised}" Margin="0,12,0,12" IsVisible="False">
+          <Border x:Name="BarFill" Height="6" CornerRadius="3" Background="{StaticResource Ginkgo}" HorizontalAlignment="Left"/>
+        </Border>
+        <WrapPanel x:Name="Grades" ItemSpacing="16" LineSpacing="6"/>
+        <StackPanel x:Name="One" IsVisible="False" Margin="0,24,0,0" AutomationProperties.LiveSetting="Polite">
+          <Border Height="1" Background="{DynamicResource Line}" Margin="0,0,0,24"/>
+          <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="16" Padding="18" HorizontalAlignment="Left" Margin="0,0,0,20">
+            <Image x:Name="Big" Width="196" Height="196"/>
+          </Border>
+          <TextBlock x:Name="OneName" Classes="head"/>
+          <TextBlock x:Name="OneText" Classes="soft" Margin="0,8,0,0"/>
+          <Border x:Name="StatePill" CornerRadius="6" Padding="11,5" HorizontalAlignment="Left" Margin="0,14,0,0">
+            <TextBlock x:Name="OneState" FontSize="13.5" FontWeight="Bold"/>
+          </Border>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+  </ui:Page.Stage>
+</ui:Page>

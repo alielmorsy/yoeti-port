@@ -1,0 +1,20 @@
+<Application xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Yotei.App" RequestedThemeVariant="Light">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceInclude Source="/Theme/Tokens.axaml"/>
+        <ResourceInclude Source="/Theme/Controls.axaml"/>
+      </ResourceDictionary.MergedDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Light" Accent="#16181B" RegionColor="#E0E2E1"/>
+        <ColorPaletteResources x:Key="Dark" Accent="#F2B01E" RegionColor="#15171A"/>
+      </FluentTheme.Palettes>
+    </FluentTheme>
+    <StyleInclude Source="/Theme/Styles.axaml"/>
+  </Application.Styles>
+</Application>

@@ -2164,6 +2164,9 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	}
 
 	auto& cache = m_context.GetTextureCache();
+	// The resolve can write one level or layer; marking the image written drops what was not loaded.
+	cache.UpdateImage(src.image_id);
+	cache.UpdateImage(dst.image_id);
 	cache.MarkGpuWritten(dst.image_id);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);

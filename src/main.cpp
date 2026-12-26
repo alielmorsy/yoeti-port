@@ -1,5 +1,6 @@
 #include "common/archive.h"
 #include "common/common.h"
+#include "common/configFile.h"
 #include "common/file.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -9,7 +10,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fmt/ranges.h>
 #include <string_view>
 #include <vector>
 #include <magic_enum.hpp>
@@ -22,7 +25,13 @@ static void PrintUsage() {
 	         KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release", KYTY_TOOLCHAIN, KYTY_VERSION,
 	         KYTY_GIT_VERSION, __DATE__);
 	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
+	::printf("Settings come from config.json (docs/config.md), then from KYTY_* variables, then from\n"
+	         "these options; later ones win. Without --game and game.folder, the folder \"game\" is\n"
+	         "loaded. Every option without a value also has a --no-<option> that turns it off, such as\n"
+	         "--no-fullscreen, and --splash and --trophy-notifications undo their --no- options.\n\n");
 	::printf("Options:\n");
+	::printf("  --config <json>                      Settings file. Default: config.json in the working\n"
+	         "                                       directory, if there is one.\n");
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
@@ -46,7 +55,7 @@ static void PrintUsage() {
 	::printf(
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
 	::printf(
-	    "  --gpu <index>                        Vulkan physical device index. Default: auto.\n");
+	    "  --gpu <index>                        Vulkan physical device index. Default: -1, auto.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
@@ -61,7 +70,8 @@ static void PrintUsage() {
 	         "                                       DLSS, or FSR. Default: Linear.\n");
 	::printf("  --fsr3-to-dlss                       Run DLSS in place of the game's own FSR3,\n"
 	         "                                       in games whose FSR3 shaders are known.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
+	::printf("  --dlss-folder <folder>               DLSS model folder. Default: dlss, else the folder\n"
+	         "                                       of config.json, else dlss next to the program.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --frame-generation                   Show generated frames between real ones, in\n"
 	         "                                       games whose FSR3 shaders are known. Needs\n"
@@ -69,8 +79,9 @@ static void PrintUsage() {
 	         "                                       by half a frame. Default: off.\n");
 	::printf("  --frame-generation-max <1-100>       At most this many generated frames per 100\n"
 	         "                                       real ones. Default: 20.\n");
-	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows). Default for\n"
-	         "                                       frame generation: fsr next to the program.\n");
+	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows). Default: fsr, else\n"
+	         "                                       the folder of config.json, else fsr next to the\n"
+	         "                                       program.\n");
 	::printf("  --skip-texture-levels <0-4>          Finest levels of large compressed textures\n"
 	         "                                       to leave out, to save video memory.\n"
 	         "                                       0 loads all. Default: 1.\n");
@@ -91,7 +102,8 @@ static void PrintUsage() {
 	::printf("  --pause-on-compile                   Hold the game while shaders compile, so no scene is missed.\n");
 	::printf("  --auto-pause-on-compile              Hold the game only for large shaders. Small ones\n"
 	         "                                       compile while it runs, and objects can show up\n"
-	         "                                       a few frames late. Wins over --pause-on-compile.\n");
+	         "                                       a few frames late. Wins over --pause-on-compile.\n"
+	         "                                       --no-pause-on-compile turns both off.\n");
 	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
 	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
@@ -127,13 +139,13 @@ static void PrintUsage() {
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
 
-static bool NextArg(int argc, char* argv[], int& index, std::string& out) {
-	if (index + 1 >= argc) {
+static bool NextArg(const std::vector<std::string>& args, size_t& index, std::string& out) {
+	if (index + 1 >= args.size()) {
 		return false;
 	}
 
 	index++;
-	out = argv[index];
+	out = args[index];
 	return true;
 }
 
@@ -257,20 +269,36 @@ static constexpr Flag FLAGS[] = {
 #endif
 };
 
-static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help) {
-	show_help = false;
+static const Flag* FindFlag(std::string_view name) {
+	const auto* flag = std::ranges::find(FLAGS, name, &Flag::name);
+	return flag != std::end(FLAGS) ? flag : nullptr;
+}
 
-	for (int i = 1; i < argc; i++) {
-		std::string arg = std::string(argv[i]);
-		std::string value;
+// Relative paths count from base; an empty one is the working directory.
+static bool ParseArgs(const std::vector<std::string>& args, const std::filesystem::path& base,
+                      RunOptions& options, bool& show_help) {
+	for (size_t i = 0; i < args.size(); i++) {
+		const std::string& arg = args[i];
+		std::string        value;
 
 		if (arg == "--help" || arg == "-h") {
 			show_help = true;
 			continue;
 		}
 
-		if (const auto* flag = std::ranges::find(FLAGS, arg, &Flag::name); flag != std::end(FLAGS)) {
+		if (const auto* flag = FindFlag(arg); flag != nullptr) {
 			options.config.*flag->field = flag->value;
+			continue;
+		}
+		// The opposite: --no-fullscreen for --fullscreen, --splash for --no-splash.
+		if (const auto* flag = FindFlag(arg.starts_with("--no-")  ? "--" + arg.substr(5)
+		                                : arg.starts_with("--") ? "--no-" + arg.substr(2)
+		                                                        : arg);
+		    flag != nullptr) {
+			options.config.*flag->field = !flag->value;
+			if (flag->field == &ConfigOptions::pause_on_compile_enabled) {
+				options.config.auto_pause_on_compile = false;
+			}
 			continue;
 		}
 
@@ -279,21 +307,32 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			return false;
 		}
 
-		if (!NextArg(argc, argv, i, value)) {
+		if (!NextArg(args, i, value)) {
 			::printf("missing value for %s\n", arg.c_str());
 			return false;
 		}
 
-		if (arg == "--game") {
+		if (arg == "--config") {
+			// LoadConfig has read it already.
+			if (!base.empty()) {
+				::printf("--config only works on the command line\n");
+				return false;
+			}
+		} else if (arg == "--game") {
 			if (!options.app0_dir.empty()) {
 				::printf("--game can only be specified once\n");
 				return false;
 			}
 
 			value           = Common::FixFilenameSlash(value);
-			const auto path = Common::PathFromUtf8(value);
+			const auto path = base / Common::PathFromUtf8(value);
 
 			if (Common::File::IsDirectoryExisting(path)) {
+				if (!Common::File::IsFileExisting(path / "eboot.bin")) {
+					::printf("The game folder does not contain eboot.bin: %s\n",
+					         Common::PathToString(path).c_str());
+					return false;
+				}
 				options.app0_dir = path;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(path) && Common::File::IsFileExisting(path)) {
@@ -319,15 +358,16 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			}
 		} else if (arg == "--guest-exec") {
 			options.elf = Common::PathFromUtf8(Common::FixFilenameSlash(value));
-			options.config.guest_arguments.assign(argv + i + 1, argv + argc);
+			options.config.guest_arguments.assign(
+			    args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
 			break;
 		} else if (arg == "--game-patch") {
 			if (!options.game_patch.empty()) {
 				::printf("--game-patch can only be specified once\n");
 				return false;
 			}
-			value = Common::FixFilenameSlash(value);
-			const auto path = Common::PathFromUtf8(value);
+			value           = Common::FixFilenameSlash(value);
+			const auto path = base / Common::PathFromUtf8(value);
 
 			if (!Common::File::IsFileExisting(path)) {
 				::printf("--game-patch must point to an existing file: %s\n", value.c_str());
@@ -339,8 +379,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("--addcont-dir can only be specified once\n");
 				return false;
 			}
-			options.addcont_dir = Common::PathFromUtf8(Common::FixFilenameSlash(value));
+			options.addcont_dir = base / Common::PathFromUtf8(Common::FixFilenameSlash(value));
 		} else if (arg == "--addcont") {
+			if (const auto split = value.find('='); !base.empty() && split != std::string::npos) {
+				value = value.substr(0, split + 1) +
+				        Common::PathToString(base / Common::PathFromUtf8(value.substr(split + 1)));
+			}
 			auto entry = Common::ParseAddContent(value);
 			if (!entry) {
 				::printf("--addcont needs <16-character A-Z/0-9 label>[=<existing folder>]: %s\n",
@@ -422,7 +466,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--dlss-folder") {
-			options.config.dlss_folder = Common::PathFromUtf8(value);
+			options.config.dlss_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--dlss-preset") {
 			if (value.size() != 1 || value[0] < 'A' || value[0] > 'O') {
 				::printf("invalid DLSS preset: %s\n", value.c_str());
@@ -443,7 +487,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--fsr-folder") {
-			options.config.fsr_folder = Common::PathFromUtf8(value);
+			options.config.fsr_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
 				::printf("invalid gpu index: %s\n", value.c_str());
@@ -475,16 +519,16 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--shader-log-folder") {
-			options.config.shader_log_folder = Common::PathFromUtf8(value);
+			options.config.shader_log_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--command-buffer-dump-folder") {
-			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
+			options.config.command_buffer_dump_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--printf-direction") {
 			if (!ParseEnum(value, options.config.printf_direction)) {
 				::printf("invalid printf direction: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--printf-output-file") {
-			options.config.printf_output_file = Common::PathFromUtf8(value);
+			options.config.printf_output_file = base / Common::PathFromUtf8(value);
 		} else if (arg == "--keymap") {
 			const auto split = value.find('=');
 			if (split == std::string::npos || split == 0 || split + 1 == value.size()) {
@@ -498,32 +542,117 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		}
 	}
 
-	if (options.config.gpu_assisted_validation_enabled) {
-		options.config.vulkan_validation_enabled = true;
-	}
-
-	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
+	return true;
 }
 
-static int Main(int argc, char* argv[]) {
+static const Config::File* g_config_file = nullptr;
+
+// Reads the file of --config, else config.json in the working directory if there is one.
+static void LoadConfig(const std::vector<std::string>& args) {
+	std::filesystem::path path  = "config.json";
+	bool                  given = false;
+	for (size_t i = 0; i + 1 < args.size() && args[i] != "--guest-exec"; i++) {
+		if (args[i] == "--config") {
+			path  = Common::PathFromUtf8(args[i + 1]);
+			given = true;
+		}
+	}
+	g_config_file = given || Common::File::IsFileExisting(path)
+	                    ? new Config::File(Config::LoadFile(path))
+	                    : nullptr;
+}
+
+static bool ApplyConfig(const Config::File& file, const RunOptions& command_line,
+                        RunOptions& options, bool& show_help) {
+	const auto name = Common::PathToString(file.path);
+	if (!file.error.empty()) {
+		::printf("%s: %s\n", name.c_str(), file.error.c_str());
+		return false;
+	}
+	if (!file.unknown.empty()) {
+		::printf("%s: unknown settings left out: %s\n", name.c_str(),
+		         fmt::format("{}", fmt::join(file.unknown, ", ")).c_str());
+	}
+	for (const auto& [key, arguments]: file.settings) {
+		// These must exist, unless the command line names another one.
+		if ((key == "game.folder" && !command_line.app0_dir.empty()) ||
+		    (key == "game.patch" && !command_line.game_patch.empty())) {
+			continue;
+		}
+		if (!ParseArgs(arguments, file.path.parent_path(), options, show_help)) {
+			::printf("%s: wrong value for %s\n", name.c_str(), key.c_str());
+			return false;
+		}
+	}
+	return true;
+}
+
+// The folder named after the feature, else the root itself.
+static void FindUpscaler(std::filesystem::path& folder, const std::filesystem::path& root,
+                         const char* name, const char* dll) {
+	if (!folder.empty()) {
+		return;
+	}
+	for (const auto& path: {root / name / dll, root / dll}) {
+		if (Common::File::IsFileExisting(path)) {
+			std::error_code ec;
+			folder = std::filesystem::absolute(path, ec).parent_path();
+			return;
+		}
+	}
+}
+
+static int Main(const std::vector<std::string>& args) {
 	InitializeThreads();
 
 	RunOptions options;
+	RunOptions command_line;
 	bool       show_help = false;
 
-	if (argc < 2) {
-		PrintUsage();
-		return 0;
-	}
-
-	if (!ParseArgs(argc, argv, options, show_help)) {
+	if (!ParseArgs(args, {}, command_line, show_help)) {
 		PrintUsage();
 		return 1;
 	}
 
+	std::filesystem::path root; // Of config.json, else the working directory.
+	if (g_config_file != nullptr) {
+		if (!ApplyConfig(*g_config_file, command_line, options, show_help)) {
+			return 1;
+		}
+		root = g_config_file->path.parent_path();
+	}
+
+	// These may be given once, and the command line's win.
+	if (!command_line.app0_dir.empty()) {
+		options.app0_dir.clear();
+	} else if (options.app0_dir.empty() && Common::File::IsFileExisting(root / "game/eboot.bin")) {
+		options.app0_dir = root / "game";
+		options.elf      = "/app0/eboot.bin";
+	}
+	if (!command_line.game_patch.empty()) {
+		options.game_patch.clear();
+	}
+	if (!command_line.addcont_dir.empty()) {
+		options.addcont_dir.clear();
+	}
+	if (command_line.config.pause_on_compile_enabled) {
+		options.config.auto_pause_on_compile = false;
+	}
+	(void)ParseArgs(args, {}, options, show_help); // Passed before.
+
+	if (options.config.gpu_assisted_validation_enabled) {
+		options.config.vulkan_validation_enabled = true;
+	}
+	FindUpscaler(options.config.dlss_folder, root, "dlss", "nvngx_dlss.dll");
+	FindUpscaler(options.config.fsr_folder, root, "fsr", "amd_fidelityfx_loader_vk.dll");
+
 	if (show_help) {
 		PrintUsage();
 		return 0;
+	}
+	if (options.app0_dir.empty()) {
+		PrintUsage();
+		return args.empty() ? 0 : 1;
 	}
 
 	Run(options);
@@ -531,33 +660,44 @@ static int Main(int argc, char* argv[]) {
 	return 0;
 }
 
+// Static initializers read many KYTY_* variables (KYTY_ASYNC_COMPUTE, for one), so config.json has to
+// set them before those run.
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
+static std::vector<std::string> Utf8Args(int argc, wchar_t* argv[]) {
+	std::vector<std::string> args;
+	for (int index = 1; index < argc; index++) {
+		const std::wstring_view wide(argv[index]);
+		args.push_back(Common::Utf16ToUtf8(std::u16string(wide.begin(), wide.end())));
+	}
+	return args;
+}
+
+#ifdef _MSC_VER
+#pragma init_seg(lib)
+[[maybe_unused]] static const bool g_config_loaded = [] {
+	LoadConfig(Utf8Args(__wargv != nullptr ? __argc : 0, __wargv));
+	return true;
+}();
+#else
+__attribute__((constructor(101))) static void LoadConfigEarly() {
+	LoadConfig(Utf8Args(__wargv != nullptr ? __argc : 0, __wargv));
+}
+#endif
+
 int wmain(int argc, wchar_t* argv[]) {
-    std::vector<std::string> utf8_args;
-    utf8_args.reserve(static_cast<size_t>(argc));
-
-    for (int index = 0; index < argc; index++) {
-        const std::wstring_view wide(argv[index]);
-        const std::u16string utf16(wide.begin(), wide.end());
-
-        utf8_args.push_back(Common::Utf16ToUtf8(utf16));
-    }
-
-    std::vector<char*> utf8_argv;
-    utf8_argv.reserve(utf8_args.size());
-
-    for (auto& argument: utf8_args) {
-        utf8_argv.push_back(argument.data());
-    }
-
-    return Main(argc, utf8_argv.data());
+	return Main(Utf8Args(argc, argv));
 }
 
 #else
 
+// macOS and glibc pass the arguments. On macOS the order is that of the link, where main.cpp is first.
+__attribute__((constructor(101))) static void LoadConfigEarly(int argc, char* argv[]) {
+	LoadConfig({argv + 1, argv + argc});
+}
+
 int main(int argc, char* argv[]) {
-    return Main(argc, argv);
+	return Main({argv + 1, argv + argc});
 }
 
 #endif

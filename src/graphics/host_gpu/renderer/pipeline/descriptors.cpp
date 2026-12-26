@@ -1202,7 +1202,7 @@ void CopyBinding(TextureBinding& to, const TextureBinding& from) {
 }
 
 // Without the lock of fetch_add: nobody else counts there, and a count lost to a print does no harm.
-static void CountOnGpuThread(std::atomic<uint64_t>& count) {
+static void CountOnGpuThread(PerfDiag::Counter& count) {
 	count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
