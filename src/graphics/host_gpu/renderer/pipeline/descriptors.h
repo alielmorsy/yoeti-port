@@ -87,6 +87,10 @@ struct PreparedBindings {
 // The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the
 // texel of its own number. Not constant for the tests, which name one of their own.
 extern uint64_t g_full_writer;
+extern uint64_t g_fill_shader; // The clear shader, see ResolveImageFill.
+// Additional unconditional full-image writer (Ghost of Yotei R32Sfloat target after buffer write).
+// Not constant for the tests.
+extern uint64_t g_extra_full_writer;
 // The shader of Ghost of Yotei that moves some depths of the main depth image and keeps the rest.
 // Not constant for the tests, which name one of their own.
 extern uint64_t g_depth_writer;
@@ -116,6 +120,9 @@ void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view 
                       const ShaderRecompiler::IR::DescriptorValue& used, const Common::CheckFailed& check,
                       bool unsupported, const ShaderRecompiler::IR::DescriptorValue* now);
 
+// Reports a color or depth target outside guest memory, once per address. kind must be a literal.
+void ReportBadTarget(std::string_view kind, uint32_t slot, GuestRange range,
+                     std::span<const std::byte> registers);
 [[nodiscard]] bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor,
                                                    bool r128 = false);
 void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,

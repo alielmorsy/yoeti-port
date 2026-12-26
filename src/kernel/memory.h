@@ -143,6 +143,18 @@ int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+bool                   TryFillBacking(uint64_t vaddr, uint8_t value, uint64_t size);
+[[nodiscard]] bool     IsGuestBacked(uint64_t vaddr, uint64_t size);
+enum class GuestWriteSource : uint8_t { Libc, Agc };
+enum class WatchKind : uint8_t { Unwatched = 0, WriteOnly = 1, Access = 2, Outside = 3 };
+[[nodiscard]] WatchKind PageWatchState(uint64_t vaddr, uint64_t size) noexcept;
+[[nodiscard]] int       FastWritesMode() noexcept;
+// Writes or fills through the backing alias when pages are watched. Returns the number of bytes
+// completed from `vaddr` (0 if the caller should execute its plain store, `size` if fully done).
+[[nodiscard]] size_t    TryStoreGuest(uint64_t vaddr, const void* data, uint64_t size,
+                                      GuestWriteSource source) noexcept;
+[[nodiscard]] size_t    TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
+                                     GuestWriteSource source) noexcept;
 // Copies aligned 4 and 8 bytes in a single access: a guest thread can reset a label as soon as it
 // sees it, and a memcpy may write its target twice.
 inline void StoreOnce(void* target, const void* data, uint64_t size) {
@@ -213,6 +225,8 @@ void                   InstallGpuResources(Graphics::RenderContext* renderer) no
 // See RenderContext.
 [[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+[[nodiscard]] bool CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
+[[nodiscard]] bool LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept;
 [[nodiscard]] bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept; // For EmitterCount.
 // The shader that wrote to the range last, or 0. Asks the GPU thread, so only for messages.
 [[nodiscard]] uint64_t LatestGpuWriter(uint64_t vaddr, uint64_t size);
@@ -296,6 +310,7 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+void     TestSetJoinMaps(int mode);
 void     TestSetGpuRangeCallback(void (*callback)(bool mapped, uint64_t addr, size_t size));
 void     TestBeforeNextBackingMap(callback_func_t callback);
 void     TestSetBackingReadCallback(callback_func_t callback);

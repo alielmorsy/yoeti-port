@@ -537,6 +537,26 @@ struct Context {
 		}
 	}
 
+	[[nodiscard]] uint64_t GetFlags() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return native->EFlags;
+#elif defined(__APPLE__)
+		return static_cast<uint64_t>(native->uc_mcontext->__ss.__rflags);
+#else
+		return static_cast<uint64_t>(native->uc_mcontext.gregs[REG_EFL]);
+#endif
+	}
+
+	void SetFlags(uint64_t flags) const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		native->EFlags = static_cast<DWORD>(flags);
+#elif defined(__APPLE__)
+		native->uc_mcontext->__ss.__rflags = flags;
+#else
+		native->uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(flags);
+#endif
+	}
+
 	void LoadGprs(uint64_t (&gpr)[16]) const {
 		for (uint8_t i = 0; i < 16; ++i) {
 			gpr[i] = static_cast<uint64_t>(Gpr(i));
@@ -998,6 +1018,30 @@ bool TryEmulateStringStore(Context& context, const ZydisDecodedInstruction& inst
 	return true;
 }
 
+bool EmulateExtractStoresEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EMULATE_EXTRACT_STORES");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool IsExtractStore(ZydisMnemonic mnemonic, uint32_t& expected_bytes) noexcept {
+	switch (mnemonic) {
+		case ZYDIS_MNEMONIC_EXTRACTPS:
+		case ZYDIS_MNEMONIC_VEXTRACTPS:
+		case ZYDIS_MNEMONIC_PEXTRD:
+		case ZYDIS_MNEMONIC_VPEXTRD: expected_bytes = 4; return true;
+		case ZYDIS_MNEMONIC_PEXTRB:
+		case ZYDIS_MNEMONIC_VPEXTRB: expected_bytes = 1; return true;
+		case ZYDIS_MNEMONIC_PEXTRW:
+		case ZYDIS_MNEMONIC_VPEXTRW: expected_bytes = 2; return true;
+		case ZYDIS_MNEMONIC_PEXTRQ:
+		case ZYDIS_MNEMONIC_VPEXTRQ: expected_bytes = 8; return true;
+		default: return false;
+	}
+}
+
 bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
                   const ZydisDecodedOperand* operands, uint64_t fault_vaddr, StoreWriter write,
                   bool& decoded) {
@@ -1014,11 +1058,22 @@ bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
 	    target.mem.segment == ZYDIS_REGISTER_GS || instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX) {
 		return false;
 	}
-	const auto& source = operands[1];
+	const auto& source        = operands[1];
 	uint8_t     value[32] {};
-	uint32_t    offset = 0;
-	bool        high   = false;
-	if (instruction.mnemonic == ZYDIS_MNEMONIC_MOV && source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+	uint32_t    offset        = 0;
+	bool        high          = false;
+	uint32_t    extract_bytes = 0;
+	if (IsExtractStore(instruction.mnemonic, extract_bytes)) {
+		if (!EmulateExtractStoresEnabled() || instruction.operand_count_visible != 3 ||
+		    bytes != extract_bytes || source.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+		    ZydisRegisterGetClass(source.reg.value) != ZYDIS_REGCLASS_XMM ||
+		    operands[2].type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+		    !ReadRegister(context, source.reg.value, value)) {
+			return false;
+		}
+		const uint32_t lanes = 16u / bytes;
+		offset = (static_cast<uint32_t>(operands[2].imm.value.u) & (lanes - 1u)) * bytes;
+	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_MOV && source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
 		std::memcpy(value, &source.imm.value.u, sizeof(source.imm.value.u)); // Sign-extended.
 	} else if (source.type != ZYDIS_OPERAND_TYPE_REGISTER ||
 	           !ReadRegister(context, source.reg.value, value)) {
@@ -1053,19 +1108,61 @@ bool EmulateStore(Context& context, const ZydisDecodedInstruction& instruction,
 	return true;
 }
 
+bool DecodeInstruction(const Context& context, ZydisDecodedInstruction& instruction,
+                       ZydisDecodedOperand (&operands)[ZYDIS_MAX_OPERAND_COUNT]) {
+	ZydisDecoder decoder {};
+	return ZYAN_SUCCESS(
+	           ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) &&
+	       ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,
+	                                           reinterpret_cast<const void*>(context.Rip()),
+	                                           ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction, operands));
+}
+
+// The address of a memory operand; false if the access did not fault in it or its kind is not
+// handled here (including EVEX).
+bool FindMemoryAccess(const Context& context, const ZydisDecodedInstruction& instruction,
+                      const ZydisDecodedOperand& operand, uint64_t fault_vaddr, uint64_t& address) {
+	if (operand.mem.type != ZYDIS_MEMOP_TYPE_MEM || operand.mem.segment == ZYDIS_REGISTER_FS ||
+	    operand.mem.segment == ZYDIS_REGISTER_GS ||
+	    instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+		return false;
+	}
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16; ++i) {
+		const auto gpr                           = static_cast<uint64_t>(context.Gpr(i));
+		registers.values[ZYDIS_REGISTER_RAX + i] = gpr;
+		registers.values[ZYDIS_REGISTER_EAX + i] = static_cast<uint32_t>(gpr);
+	}
+	return ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &operand, context.Rip(), &registers,
+	                                               &address)) &&
+	       fault_vaddr >= address && fault_vaddr - address < operand.size / 8u;
+}
+
+uint64_t ComputeCmpFlags(uint64_t lhs, uint64_t rhs, uint32_t bits) {
+	const uint64_t mask     = bits == 64 ? ~0ull : ((1ull << bits) - 1ull);
+	lhs &= mask;
+	rhs &= mask;
+	const uint64_t res      = (lhs - rhs) & mask;
+	const uint32_t sign_bit = bits - 1u;
+	uint64_t       flags    = 0;
+	if (lhs < rhs) flags |= 1u << 0;                                   // CF
+	if ((std::popcount(static_cast<uint8_t>(res)) & 1) == 0) flags |= 1u << 2; // PF
+	if ((((lhs ^ rhs ^ res) >> 4u) & 1u) != 0) flags |= 1u << 4;       // AF
+	if (res == 0) flags |= 1u << 6;                                    // ZF
+	if (((res >> sign_bit) & 1u) != 0) flags |= 1u << 7;               // SF
+	if (((((lhs ^ rhs) & (lhs ^ res)) >> sign_bit) & 1u) != 0) flags |= 1u << 11; // OF
+	return flags;
+}
+
 } // namespace
 
 // The approach and the list of moves follow TryEmulateStore by Jetsku, KytyPS5 25ff9635 (GPL-2.0),
 // from KytyPS5-GT7 21246d78a by usa-ratt.
 bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter write) {
 	Context                 context {static_cast<decltype(Context::native)>(native_context)};
-	ZydisDecoder            decoder {};
 	ZydisDecodedInstruction instruction {};
 	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
-	if (!ZYAN_SUCCESS(
-	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
-	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
-	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction, operands))) {
+	if (!DecodeInstruction(context, instruction, operands)) {
 		return false;
 	}
 	bool decoded = false;
@@ -1079,6 +1176,86 @@ bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter wri
 		             static_cast<unsigned long long>(context.Rip()));
 	}
 	return false;
+}
+
+bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read) {
+	Context                 context {static_cast<decltype(Context::native)>(native_context)};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!DecodeInstruction(context, instruction, operands) ||
+	    instruction.operand_count_visible != 2) {
+		return false;
+	}
+	const auto& op0 = operands[0];
+	const auto& op1 = operands[1];
+	if (instruction.mnemonic == ZYDIS_MNEMONIC_CMP) {
+		const uint32_t bytes = op0.size / 8u;
+		if (op0.type != ZYDIS_OPERAND_TYPE_MEMORY || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+		    (bytes != 4 && bytes != 8)) {
+			return false;
+		}
+		uint64_t address = 0;
+		if (!FindMemoryAccess(context, instruction, op0, fault_vaddr, address)) {
+			return false;
+		}
+		uint64_t lhs = 0;
+		if (!read(address, &lhs, bytes)) {
+			return false;
+		}
+		int64_t rhs_signed = 0;
+		switch (op1.size) {
+			case 8: rhs_signed = static_cast<int8_t>(op1.imm.value.u); break;
+			case 16: rhs_signed = static_cast<int16_t>(op1.imm.value.u); break;
+			case 32: rhs_signed = static_cast<int32_t>(op1.imm.value.u); break;
+			default: rhs_signed = op1.imm.value.s; break;
+		}
+		constexpr uint64_t StatusMask = 0x8d5u; // CF, PF, AF, ZF, SF, OF.
+		const auto         new_flags  = ComputeCmpFlags(lhs, static_cast<uint64_t>(rhs_signed),
+		                                                bytes * 8u);
+		context.SetFlags((context.GetFlags() & ~StatusMask) | new_flags);
+		context.Advance(instruction.length);
+		return true;
+	}
+	if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_MEMORY) {
+		return false;
+	}
+	bool vector = false;
+	bool sign   = false;
+	switch (instruction.mnemonic) {
+		case ZYDIS_MNEMONIC_MOV:
+		case ZYDIS_MNEMONIC_MOVZX: break;
+		case ZYDIS_MNEMONIC_MOVSX:
+		case ZYDIS_MNEMONIC_MOVSXD: sign = true; break;
+		case ZYDIS_MNEMONIC_VMOVSS:
+		case ZYDIS_MNEMONIC_VMOVSD:
+		case ZYDIS_MNEMONIC_VMOVUPS:
+		case ZYDIS_MNEMONIC_VMOVDQU: vector = true; break;
+		default: return false;
+	}
+	const auto     kind  = ZydisRegisterGetClass(op0.reg.value);
+	const uint32_t bytes = op1.size / 8u;
+	const auto     index = static_cast<uint8_t>(ZydisRegisterGetId(op0.reg.value));
+	uint64_t       value[2] {};
+	uint64_t       address = 0;
+	if ((vector ? kind != ZYDIS_REGCLASS_XMM
+	            : kind != ZYDIS_REGCLASS_GPR32 && kind != ZYDIS_REGCLASS_GPR64) ||
+	    index >= 16 || bytes == 0 || bytes > (vector ? 16u : 8u) ||
+	    !FindMemoryAccess(context, instruction, op1, fault_vaddr, address) ||
+	    (vector && context.Xmm(index) == nullptr) || !read(address, value, bytes)) {
+		return false;
+	}
+	if (vector) {
+		std::memcpy(context.Xmm(index), value, sizeof(value));
+		context.ClearUpperYmm(index);
+	} else {
+		if (sign) {
+			const auto shift = 64u - op1.size;
+			value[0] = static_cast<uint64_t>(static_cast<int64_t>(value[0] << shift) >> shift);
+		}
+		context.Gpr(index) = kind == ZYDIS_REGCLASS_GPR32 ? static_cast<uint32_t>(value[0]) : value[0];
+	}
+	context.Advance(instruction.length);
+	return true;
 }
 
 namespace {
@@ -1127,26 +1304,54 @@ FoundLoop FindStoreLoop(uint64_t pc, RangeCheck readable) {
 	if (mode == 3 || displacement % 16u != 0 || index >= StoreOffsets.size()) {
 		return {};
 	}
-	// Stores that look alike but are in no known loop, so that they are not checked at every fault.
-	static std::array<std::atomic<uint64_t>, 256> others {};
-	auto& other = others[(pc ^ (pc >> 8u)) % others.size()];
-	if (other.load(std::memory_order_relaxed) == pc) {
-		return {};
+	const auto hash_code = [](uint64_t head, uint32_t length) {
+		uint64_t hash = 0xcbf29ce484222325;
+		for (uint32_t i = 0; i < length; ++i) {
+			hash = (hash ^ reinterpret_cast<const uint8_t*>(head)[i]) * 0x100000001b3;
+		}
+		return hash;
+	};
+	// Lock-free hit/miss cache: packs (pc[47:0] << 16) | (loop_idx[3:0] << 12) | delta[11:0].
+	// loop_idx == 0xF marks a known miss. Avoids VirtualQuery on repeated hits.
+	static constexpr uint64_t                       kMissIdx = 0xfu;
+	static std::array<std::atomic<uint64_t>, 512>   cache {};
+	const bool                                      cacheable = (pc >> 48u) == 0;
+	auto& slot = cache[(pc ^ (pc >> 9u)) % cache.size()];
+	if (cacheable) [[likely]] {
+		const auto entry = slot.load(std::memory_order_relaxed);
+		if ((entry >> 16u) == pc) [[likely]] {
+			const auto loop_idx = (entry >> 12u) & 0xfu;
+			if (loop_idx == kMissIdx) {
+				return {};
+			}
+			const auto& loop = StoreLoops[loop_idx];
+			const auto  head = pc - (entry & 0xfffu);
+			// If the entire loop lies on the faulting instruction's 4 KiB page, re-verify its
+			// hash without VirtualQuery (catches code buffers reused at the same address).
+			if (((head ^ (head + loop.length - 1u)) >> 12u) != 0 ||
+			    hash_code(head, loop.length) == loop.hash) [[likely]] {
+				return {&loop, head};
+			}
+		}
 	}
-	for (const auto& loop: StoreLoops) {
-		const auto head = pc - loop.first - StoreOffsets[index];
+	for (size_t loop_idx = 0; loop_idx < StoreLoops.size(); ++loop_idx) {
+		const auto& loop = StoreLoops[loop_idx];
+		const auto  head = pc - loop.first - StoreOffsets[index];
 		if (index >= loop.stores || !readable(head, loop.length)) {
 			continue;
 		}
-		uint64_t hash = 0xcbf29ce484222325;
-		for (uint32_t i = 0; i < loop.length; ++i) {
-			hash = (hash ^ reinterpret_cast<const uint8_t*>(head)[i]) * 0x100000001b3;
-		}
-		if (hash == loop.hash) {
+		if (hash_code(head, loop.length) == loop.hash) {
+			const auto delta = pc - head;
+			if (cacheable && delta <= 0xfffu) {
+				slot.store((pc << 16u) | (static_cast<uint64_t>(loop_idx) << 12u) | delta,
+				           std::memory_order_relaxed);
+			}
 			return {&loop, head};
 		}
 	}
-	other.store(pc, std::memory_order_relaxed);
+	if (cacheable) {
+		slot.store((pc << 16u) | (kMissIdx << 12u), std::memory_order_relaxed);
+	}
 	return {};
 }
 

@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
@@ -120,10 +121,16 @@ NotedDraw& DrawRuns::Next() {
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
 		return slot.draw;
 	}
-	auto progress = slot.progress.load(std::memory_order_acquire);
-	while (progress == Progress::Waiting) [[unlikely]] {
-		Pause();
-		progress = slot.progress.load(std::memory_order_acquire);
+	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
+		const auto start = std::chrono::steady_clock::now();
+		while (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) Pause();
+		const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                              std::chrono::steady_clock::now() - start)
+		                                              .count());
+		auto& stats = PerfDiag::GetStats();
+		stats.run_waits.fetch_add(1, std::memory_order_relaxed);
+		stats.run_wait_ns.fetch_add(waited, std::memory_order_relaxed);
+		PerfDiag::RecordPeak(stats.run_wait_peak, waited);
 	}
 	return slot.draw;
 }
@@ -170,6 +177,9 @@ bool DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 			draw.ready = m_context.GetPipelineCache().FindComputeProgram(regs, draw.place, finder,
 			                                                             draw.tables, draw.compute);
 			by_address = draw.ready && reads(draw.compute.stage);
+			if (m_plants_difference && draw.ready) [[unlikely]] {
+				draw.tables.vertex.resources.specialization_reads.emplace_back(0u, 0u); // Of no bytes.
+			}
 			if (draw.ready && m_describes) {
 				auto&                     stage = draw.compute.stage;
 				const ShaderStageRuntime* only  = &stage;

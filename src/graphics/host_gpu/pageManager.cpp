@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -89,6 +90,12 @@ int LateCloseMode() {
 	return mode;
 }
 
+// KYTY_CLOSE_UNLOCKED=0: whoever asks for a late close waits while others of the region are made.
+const bool g_close_unlocked = [] {
+	const char* value = std::getenv("KYTY_CLOSE_UNLOCKED");
+	return value == nullptr || value[0] != '0';
+}();
+
 // The manager whose pages the calling thread closes late.
 thread_local const PageManager* t_closes_late = nullptr;
 
@@ -155,6 +162,9 @@ struct PageManager::Impl {
 	struct Region {
 		std::array<PageState, REGION_PAGES>             pages;
 		std::atomic_flag                                lock = ATOMIC_FLAG_INIT;
+		// Held for every protection call and taken before `lock`. A late close gives `lock` back during its
+		// call, so all that relies on the protections or takes watchers away holds both.
+		std::atomic_flag                                protect = ATOMIC_FLAG_INIT;
 		std::array<std::atomic<uint32_t>, REGION_PAGES> stamps {};
 		// Pages that nobody may read, though the host still lets them. Changed with the lock held.
 		RegionBits                                      late;
@@ -244,7 +254,30 @@ struct PageManager::Impl {
 	template <bool track, bool is_read, bool masked>
 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                          const RegionBits* mask = nullptr, bool late = false) {
+		if (late && g_close_unlocked) {
+			SpinGuard lock(region.lock);
+			// A page open to stores is closed at once, which needs the other lock too.
+			bool all_late = true;
+			for (auto page = first; page < last && all_late; ++page) {
+				all_late = (masked && !mask->Get(page)) ||
+				           region.pages[page].Perms() != Common::VirtualMemory::Mode::ReadWrite;
+			}
+			if (all_late) [[likely]] {
+				if (region.protect.test(std::memory_order_relaxed)) {
+					late_passed.fetch_add(1, std::memory_order_relaxed);
+				}
+				UpdateLocked<track, is_read, masked>(region, base_addr, first, last, mask, true);
+				return;
+			}
+		}
+		SpinGuard protect(region.protect);
 		SpinGuard lock(region.lock);
+		UpdateLocked<track, is_read, masked>(region, base_addr, first, last, mask, late);
+	}
+
+	template <bool track, bool is_read, bool masked>
+	void UpdateLocked(Region& region, uint64_t base_addr, size_t first, size_t last,
+	                  const RegionBits* mask, bool late) {
 		auto      perms                 = region.pages[first].Perms();
 		uint64_t  range_begin           = 0;
 		uint64_t  range_bytes           = 0;
@@ -349,29 +382,43 @@ struct PageManager::Impl {
 		}
 	}
 
-	// Closes everything late of the region, giving its lock back in between.
+	// Closes everything late of the region, giving its locks back in between.
 	void CloseRegion(const LateRegion& entry, bool own_thread) {
 		auto& region = *entry.region;
 		for (;;) {
-			SpinGuard lock(region.lock);
-			auto [first, last] = region.late.FirstRange();
-			if (first == last) {
-				region.queued = false;
-				return;
-			}
-			for (;;) {
-				const auto next = region.late.FirstRangeFrom(last);
-				if (next.first == next.second || next.first - last > MaxGap ||
-				    !std::all_of(region.pages.begin() + static_cast<ptrdiff_t>(last),
-				                 region.pages.begin() + static_cast<ptrdiff_t>(next.first),
-				                 [](const PageState& page) { return page.access_watchers != 0; })) {
-					break;
+			SpinGuard protect(region.protect);
+			size_t    first = 0;
+			size_t    last  = 0;
+			{
+				SpinGuard lock(region.lock);
+				std::tie(first, last) = region.late.FirstRange();
+				if (first == last) {
+					region.queued = false;
+					return;
 				}
-				last = next.second;
+				for (;;) {
+					const auto next = region.late.FirstRangeFrom(last);
+					if (next.first == next.second || next.first - last > MaxGap ||
+					    !std::all_of(region.pages.begin() + static_cast<ptrdiff_t>(last),
+					                 region.pages.begin() + static_cast<ptrdiff_t>(next.first),
+					                 [](const PageState& page) { return page.access_watchers != 0; })) {
+						break;
+					}
+					last = next.second;
+				}
+			}
+			// Every page of the range has a read watcher, which nobody can take away now. More late closes
+			// may be asked for meanwhile, of other pages. Until the call is made these count as late.
+			while (late_hold_call.load(std::memory_order_relaxed)) [[unlikely]] {
+				late_held.store(true);
+				Pause();
 			}
 			const auto address = entry.base_addr + first * PAGE_SIZE;
 			Protect(address, (last - first) * PAGE_SIZE, Common::VirtualMemory::Mode::NoAccess);
-			region.late.UnsetRange(first, last);
+			{
+				SpinGuard lock(region.lock);
+				region.late.UnsetRange(first, last);
+			}
 			late_made.fetch_add(1, std::memory_order_relaxed);
 			late_made_by_thread.fetch_add(own_thread ? 1u : 0u, std::memory_order_relaxed);
 			if (LateCloseMode() == 2) [[unlikely]] {
@@ -509,8 +556,9 @@ struct PageManager::Impl {
 	alignas(64) std::atomic<uint32_t>       late_wake {0};
 	std::atomic<bool>                       late_sleeping {false};
 	std::atomic<bool>                       late_hold {false};
+	std::atomic<bool>                       late_hold_call {false}, late_held {false}; // Tests.
 	std::atomic<uint64_t> late_asked {0}, late_made {0}, late_made_by_thread {0}, late_waits {0},
-	    late_wrong {0};
+	    late_wrong {0}, late_passed {0};
 	std::jthread                            late_thread;
 };
 
@@ -578,7 +626,8 @@ PageManager::LateCloseCounts PageManager::TakeLateCloseCounts() noexcept {
 	        .made           = m_impl->late_made.exchange(0, std::memory_order_relaxed),
 	        .made_by_thread = m_impl->late_made_by_thread.exchange(0, std::memory_order_relaxed),
 	        .waits          = m_impl->late_waits.exchange(0, std::memory_order_relaxed),
-	        .wrong          = m_impl->late_wrong.load(std::memory_order_relaxed)};
+	        .wrong          = m_impl->late_wrong.load(std::memory_order_relaxed),
+	        .passed         = m_impl->late_passed.exchange(0, std::memory_order_relaxed)};
 }
 
 void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
@@ -586,9 +635,10 @@ void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
 	const auto n      = static_cast<double>(std::max<uint64_t>(frames, 1));
 	std::fprintf(out,
 	             "  LATE_CLOSES per frame: %.1f asked for, %.1f calls made, %.1f of them on their own "
-	             "thread | waited for it %.1f times | wrong %llu\n",
+	             "thread | waited for it %.1f times | asked during a call %.1f times | wrong %llu\n",
 	             static_cast<double>(counts.asked) / n, static_cast<double>(counts.made) / n,
 	             static_cast<double>(counts.made_by_thread) / n, static_cast<double>(counts.waits) / n,
+	             static_cast<double>(counts.passed) / n,
 	             static_cast<unsigned long long>(counts.wrong));
 }
 
@@ -596,8 +646,38 @@ void PageManager::HoldLateCloses(bool hold) noexcept {
 	m_impl->late_hold.store(hold);
 }
 
+void PageManager::HoldCloseCall(bool hold) noexcept {
+	m_impl->late_held.store(false);
+	m_impl->late_hold_call.store(hold);
+}
+
+void PageManager::AwaitHeldCall() const noexcept {
+	while (!m_impl->late_held.load()) Pause();
+}
+
 const void* PageManager::Watchers() const noexcept {
 	return m_impl->regions.get();
+}
+
+uint8_t PageManager::MaxWriteWatchers(uint64_t vaddr, uint64_t size) const noexcept {
+	if (size == 0 || vaddr >= ADDRESS_SIZE || size > ADDRESS_SIZE - vaddr) [[unlikely]] {
+		return 0;
+	}
+	uint8_t max_count = 0;
+	for (auto page = vaddr / PAGE_SIZE; page <= (vaddr + size - 1u) / PAGE_SIZE; ++page) {
+		const auto* region = m_impl->FindRegion(page * PAGE_SIZE);
+		if (region == nullptr) {
+			continue;
+		}
+		const uint8_t count = region->pages[page % REGION_PAGES].write_watchers;
+		if (count > max_count) {
+			max_count = count;
+			if (max_count >= 2) {
+				return max_count;
+			}
+		}
+	}
+	return max_count;
 }
 
 uint32_t PageManager::Stamp(uint64_t vaddr) const noexcept {

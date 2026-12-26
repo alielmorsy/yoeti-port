@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,10 @@ public:
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
+	[[nodiscard]] uint64_t WatchEpoch() const noexcept {
+		return m_watch_epoch.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool HasCleanWatchedTable(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();
@@ -163,6 +168,7 @@ private:
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
+	std::atomic<uint64_t>                m_watch_epoch {0};
 	std::vector<std::unique_ptr<Memory>> m_memories;
 	std::vector<View*>                   m_active; // Acquired since the last commit.
 	uint64_t                             m_draw         = 1;

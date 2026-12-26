@@ -24,6 +24,12 @@ using StoreWriter = bool (*)(uint64_t vaddr, const void* data, uint64_t size) no
 // other instructions or if `write` returns false.
 [[nodiscard]] bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter write);
 
+using LoadReader = bool (*)(uint64_t vaddr, void* data, uint64_t size) noexcept;
+// Completes a load or memory-vs-immediate CMP that faulted at fault_vaddr with the bytes `read`
+// gives. Covers MOV, MOVZX and MOVSX(D) to 32/64-bit registers, VEX moves to XMM0..15, and
+// CMP m32/m64, imm. False, with nothing changed, for other instructions or if `read` returns false.
+[[nodiscard]] bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read);
+
 // The copy and fill loops of the guest's libc, known by their code. The loop at the faulting store
 // still writes from there to the address returned; 0 if there is none. `readable` tells whether
 // code can be read.

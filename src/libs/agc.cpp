@@ -247,6 +247,61 @@ static RegisterDefaults* get_internal_register_defaults(uint32_t ver) {
 	return get_register_defaults(g_agc_internal_reg_defaults_by_version[index], &storage[index]);
 }
 
+static void WriteCmdBytes(void* dst, const void* src, size_t bytes) {
+	if (bytes == 0) [[unlikely]] {
+		return;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(dst);
+	if (LibKernel::Memory::FastWritesMode() != 0) [[likely]] {
+		const auto watch = LibKernel::Memory::PageWatchState(vaddr, bytes);
+		if (watch == LibKernel::Memory::WatchKind::WriteOnly ||
+		    watch == LibKernel::Memory::WatchKind::Access) [[unlikely]] {
+			const auto done = LibKernel::Memory::TryStoreGuest(
+			    vaddr, src, bytes, LibKernel::Memory::GuestWriteSource::Agc);
+			if (done == bytes) [[likely]] {
+				return;
+			}
+			if (done > 0) {
+				std::memcpy(static_cast<uint8_t*>(dst) + done,
+				            static_cast<const uint8_t*>(src) + done, bytes - done);
+				return;
+			}
+		}
+	}
+	std::memcpy(dst, src, bytes);
+}
+
+static void WriteCmdDwords(uint32_t* dst, const uint32_t* src, uint32_t count) {
+	WriteCmdBytes(dst, src, static_cast<size_t>(count) * sizeof(uint32_t));
+}
+
+static void WriteCmdDw(uint32_t* dst, uint32_t value) {
+	WriteCmdBytes(dst, &value, sizeof(value));
+}
+
+static void WriteCmdZero(void* dst, size_t bytes) {
+	if (bytes == 0) [[unlikely]] {
+		return;
+	}
+	const auto vaddr = reinterpret_cast<uint64_t>(dst);
+	if (LibKernel::Memory::FastWritesMode() != 0) [[likely]] {
+		const auto watch = LibKernel::Memory::PageWatchState(vaddr, bytes);
+		if (watch == LibKernel::Memory::WatchKind::WriteOnly ||
+		    watch == LibKernel::Memory::WatchKind::Access) [[unlikely]] {
+			const auto done = LibKernel::Memory::TryFillGuest(
+			    vaddr, 0, bytes, LibKernel::Memory::GuestWriteSource::Agc);
+			if (done == bytes) [[likely]] {
+				return;
+			}
+			if (done > 0) {
+				std::memset(static_cast<uint8_t*>(dst) + done, 0, bytes - done);
+				return;
+			}
+		}
+	}
+	std::memset(dst, 0, bytes);
+}
+
 struct CommandBuffer {
 	using Callback = KYTY_SYSV_ABI bool (*)(CommandBuffer*, uint32_t, void*);
 
@@ -884,19 +939,25 @@ static uint32_t reg_indirect_pm4_r(RegIndirectPacket type) {
 
 static void reg_indirect_write_packet(uint32_t* cmd, uint64_t vaddr, uint32_t num_regs,
                                       RegIndirectPacket type) {
-	cmd[0] = KYTY_PM4(RegIndirectPacketSizeDw, reg_indirect_native_op(type), reg_indirect_pm4_r(type));
-	cmd[1] = static_cast<uint32_t>(vaddr) & 0xfffffffcu;
-	cmd[2] = static_cast<uint32_t>(vaddr >> 32u);
-	cmd[3] = 0x80000000u;
-	cmd[4] = num_regs & 0x3fffu;
+	const uint32_t pkt[RegIndirectPacketSizeDw] {
+	    KYTY_PM4(RegIndirectPacketSizeDw, reg_indirect_native_op(type), reg_indirect_pm4_r(type)),
+	    static_cast<uint32_t>(vaddr) & 0xfffffffcu,
+	    static_cast<uint32_t>(vaddr >> 32u),
+	    0x80000000u,
+	    num_regs & 0x3fffu,
+	};
+	WriteCmdDwords(cmd, pkt, RegIndirectPacketSizeDw);
 }
 
 static int reg_indirect_patch_set_address(uint32_t* cmd, uint64_t vaddr, RegIndirectPacket type) {
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
 	if (is_native_reg_indirect_packet(cmd, type)) {
-		cmd[1] = (cmd[1] & 0x3u) | (static_cast<uint32_t>(vaddr) & 0xfffffffcu);
-		cmd[2] = static_cast<uint32_t>(vaddr >> 32u);
+		const uint32_t pair[2] {
+		    (cmd[1] & 0x3u) | (static_cast<uint32_t>(vaddr) & 0xfffffffcu),
+		    static_cast<uint32_t>(vaddr >> 32u),
+		};
+		WriteCmdDwords(cmd + 1, pair, 2);
 		return OK;
 	}
 
@@ -908,7 +969,7 @@ static int reg_indirect_patch_set_num_registers(uint32_t* cmd, uint32_t num_regs
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
 	if (is_native_reg_indirect_packet(cmd, type)) {
-		cmd[4] = (cmd[4] & ~0x3fffu) | (num_regs & 0x3fffu);
+		WriteCmdDw(cmd + 4, (cmd[4] & ~0x3fffu) | (num_regs & 0x3fffu));
 		return OK;
 	}
 
@@ -921,7 +982,7 @@ static int reg_indirect_patch_add_registers(uint32_t* cmd, uint32_t num_regs,
 
 	if (is_native_reg_indirect_packet(cmd, type)) {
 		auto new_num_regs = ((cmd[4] & 0x3fffu) + num_regs) & 0x3fffu;
-		cmd[4]            = (cmd[4] & ~0x3fffu) | new_num_regs;
+		WriteCmdDw(cmd + 4, (cmd[4] & ~0x3fffu) | new_num_regs);
 		return OK;
 	}
 
@@ -1763,11 +1824,14 @@ uint32_t* KYTY_SYSV_ABI AgcCbDispatch(CommandBuffer* buf, uint32_t thread_group_
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0u);
-	cmd[1] = thread_group_x;
-	cmd[2] = thread_group_y;
-	cmd[3] = thread_group_z;
-	cmd[4] = (modifier & 0xa038u) | 0x41u;
+	const uint32_t pkt[5] {
+	    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0u),
+	    thread_group_x,
+	    thread_group_y,
+	    thread_group_z,
+	    (modifier & 0xa038u) | 0x41u,
+	};
+	WriteCmdDwords(cmd, pkt, 5);
 
 	return cmd;
 }
@@ -1874,11 +1938,11 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetShRegisterRangeDirect(CommandBuffer* buf, uint32
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(num_values + 2, Pm4::IT_SET_SH_REG, 0u);
-	cmd[1] = offset & 0xffffu;
+	const uint32_t header[2] {KYTY_PM4(num_values + 2, Pm4::IT_SET_SH_REG, 0u), offset & 0xffffu};
+	WriteCmdDwords(cmd, header, 2);
 
 	if (values != nullptr) {
-		memcpy(cmd + 2, values, static_cast<size_t>(num_values) * 4);
+		WriteCmdBytes(cmd + 2, values, static_cast<size_t>(num_values) * 4);
 	}
 
 	return cmd;
@@ -1931,10 +1995,10 @@ static uint32_t* set_registers_direct(CommandBuffer* buf, const volatile ShaderR
 				first_cmd = cmd;
 			}
 
-			cmd[0] = KYTY_PM4(run_count + 2u, op, 0u);
-			cmd[1] = run_start_offset & 0xffffu;
-			memcpy(cmd + 2, values + run_start_index,
-			       static_cast<size_t>(run_count) * sizeof(uint32_t));
+			const uint32_t header[2] {KYTY_PM4(run_count + 2u, op, 0u), run_start_offset & 0xffffu};
+			WriteCmdDwords(cmd, header, 2);
+			WriteCmdBytes(cmd + 2, values + run_start_index,
+			              static_cast<size_t>(run_count) * sizeof(uint32_t));
 		}
 
 		if (i == num_regs) {
@@ -2023,17 +2087,20 @@ uint32_t* KYTY_SYSV_ABI AgcCbReleaseMem(CommandBuffer* buf, uint8_t action, uint
 	const uint32_t packet_action      = static_cast<uint32_t>(action) & 0x3fu;
 	const uint32_t packet_event_index = (action >= 0x2fu ? 6u : 5u);
 
-	cmd[0] = KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0);
-	cmd[1] = packet_action | (packet_event_index << 8u) | ((packet_gcr_cntl & 0xfffu) << 12u) |
-	         ((static_cast<uint32_t>(cache_policy) & 0x3u) << 25u);
-	cmd[2] = ((static_cast<uint32_t>(dst) & 0x3u) << 16u) |
-	         ((static_cast<uint32_t>(interrupt) & 0x7u) << 24u) |
-	         ((static_cast<uint32_t>(data_sel) & 0x7u) << 29u);
-	cmd[3] = static_cast<uint32_t>(address_value & 0xfffffffcu);
-	cmd[4] = static_cast<uint32_t>((address_value >> 32u) & 0xffffffffu);
-	cmd[5] = static_cast<uint32_t>(packet_data & 0xffffffffu);
-	cmd[6] = static_cast<uint32_t>((packet_data >> 32u) & 0xffffffffu);
-	cmd[7] = interrupt_ctx_id & 0x07ffffffu;
+	const uint32_t pkt[8] {
+	    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0),
+	    packet_action | (packet_event_index << 8u) | ((packet_gcr_cntl & 0xfffu) << 12u) |
+	        ((static_cast<uint32_t>(cache_policy) & 0x3u) << 25u),
+	    ((static_cast<uint32_t>(dst) & 0x3u) << 16u) |
+	        ((static_cast<uint32_t>(interrupt) & 0x7u) << 24u) |
+	        ((static_cast<uint32_t>(data_sel) & 0x7u) << 29u),
+	    static_cast<uint32_t>(address_value & 0xfffffffcu),
+	    static_cast<uint32_t>((address_value >> 32u) & 0xffffffffu),
+	    static_cast<uint32_t>(packet_data & 0xffffffffu),
+	    static_cast<uint32_t>((packet_data >> 32u) & 0xffffffffu),
+	    interrupt_ctx_id & 0x07ffffffu,
+	};
+	WriteCmdDwords(cmd, pkt, 8);
 	return cmd;
 }
 
@@ -2251,9 +2318,8 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegi
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0u);
-	cmd[1] = reg.offset & 0xffffu;
-	cmd[2] = reg.value;
+	const uint32_t pkt[3] {KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0u), reg.offset & 0xffffu, reg.value};
+	WriteCmdDwords(cmd, pkt, 3);
 
 	return cmd;
 }
@@ -2274,9 +2340,9 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetCxRegisterDirect(CommandBuffer* buf, ShaderRegi
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, 0u);
-	cmd[1] = reg.offset & 0xffffu;
-	cmd[2] = reg.value;
+	const uint32_t pkt[3] {KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, 0u), reg.offset & 0xffffu,
+	                       reg.value};
+	WriteCmdDwords(cmd, pkt, 3);
 
 	return cmd;
 }
@@ -2299,9 +2365,9 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetUcRegisterDirect(CommandBuffer* buf, ShaderRegi
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0u);
-	cmd[1] = reg.offset & 0xffffu;
-	cmd[2] = reg.value;
+	const uint32_t pkt[3] {KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0u), reg.offset & 0xffffu,
+	                       reg.value};
+	WriteCmdDwords(cmd, pkt, 3);
 
 	return cmd;
 }
@@ -2583,12 +2649,15 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndex(CommandBuffer* buf, uint32_t index_count
 
 	auto vaddr = reinterpret_cast<uint64_t>(index_addr);
 
-	cmd[0] = KYTY_PM4(6, Pm4::IT_DRAW_INDEX_2, 0u);
-	cmd[1] = (index_count == 0 ? 1u : index_count);
-	cmd[2] = static_cast<uint32_t>(vaddr & 0xffffffffu);
-	cmd[3] = static_cast<uint32_t>((vaddr >> 32u) & 0xffffffffu);
-	cmd[4] = index_count;
-	cmd[5] = decode_draw_index_initiator(modifier);
+	const uint32_t pkt[6] {
+	    KYTY_PM4(6, Pm4::IT_DRAW_INDEX_2, 0u),
+	    (index_count == 0 ? 1u : index_count),
+	    static_cast<uint32_t>(vaddr & 0xffffffffu),
+	    static_cast<uint32_t>((vaddr >> 32u) & 0xffffffffu),
+	    index_count,
+	    decode_draw_index_initiator(modifier),
+	};
+	WriteCmdDwords(cmd, pkt, 6);
 
 	return cmd;
 }
@@ -2686,9 +2755,12 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexAuto(CommandBuffer* buf, uint32_t index_c
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
-	cmd[0] = KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0u);
-	cmd[1] = index_count;
-	cmd[2] = decode_draw_index_initiator(modifier) | 0x2u;
+	const uint32_t pkt[3] {
+	    KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0u),
+	    index_count,
+	    decode_draw_index_initiator(modifier) | 0x2u,
+	};
+	WriteCmdDwords(cmd, pkt, 3);
 
 	return cmd;
 }
@@ -2714,11 +2786,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexOffset(CommandBuffer* buf, uint32_t index
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
-	cmd[0] = KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0u);
-	cmd[1] = (index_count == 0 ? 1u : index_count);
-	cmd[2] = index_offset;
-	cmd[3] = index_count;
-	cmd[4] = decode_draw_index_initiator(modifier);
+	const uint32_t pkt[5] {
+	    KYTY_PM4(5, Pm4::IT_DRAW_INDEX_OFFSET_2, 0u),
+	    (index_count == 0 ? 1u : index_count),
+	    index_offset,
+	    index_count,
+	    decode_draw_index_initiator(modifier),
+	};
+	WriteCmdDwords(cmd, pkt, 5);
 
 	return cmd;
 }
@@ -2771,11 +2846,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
 	const auto patch_offsets = decode_indirect_modifier_patch_offsets(modifier, true) |
 	                           ((modifier & 0x2ull) << 59u);
 
-	cmd[0] = KYTY_PM4(5, Pm4::IT_DRAW_INDEX_INDIRECT, 0u);
-	cmd[1] = data_offset_in_bytes;
-	cmd[2] = static_cast<uint32_t>(patch_offsets);
-	cmd[3] = static_cast<uint32_t>(patch_offsets >> 32u);
-	cmd[4] = decode_draw_index_initiator(modifier);
+	const uint32_t pkt[5] {
+	    KYTY_PM4(5, Pm4::IT_DRAW_INDEX_INDIRECT, 0u),
+	    data_offset_in_bytes,
+	    static_cast<uint32_t>(patch_offsets),
+	    static_cast<uint32_t>(patch_offsets >> 32u),
+	    decode_draw_index_initiator(modifier),
+	};
+	WriteCmdDwords(cmd, pkt, 5);
 
 	return cmd;
 }
@@ -2800,11 +2878,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_off
 
 	const auto patch_offsets = decode_indirect_modifier_patch_offsets(modifier, false);
 
-	cmd[0] = KYTY_PM4(5, Pm4::IT_DRAW_INDIRECT, 0u);
-	cmd[1] = data_offset_in_bytes;
-	cmd[2] = static_cast<uint32_t>(patch_offsets);
-	cmd[3] = static_cast<uint32_t>(patch_offsets >> 32u);
-	cmd[4] = decode_indirect_draw_initiator(modifier);
+	const uint32_t pkt[5] {
+	    KYTY_PM4(5, Pm4::IT_DRAW_INDIRECT, 0u),
+	    data_offset_in_bytes,
+	    static_cast<uint32_t>(patch_offsets),
+	    static_cast<uint32_t>(patch_offsets >> 32u),
+	    decode_indirect_draw_initiator(modifier),
+	};
+	WriteCmdDwords(cmd, pkt, 5);
 
 	return cmd;
 }
@@ -2938,9 +3019,12 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDispatchIndirect(CommandBuffer* buf, uint32_t data
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
-	cmd[0] = KYTY_PM4(3, Pm4::IT_DISPATCH_INDIRECT, 0u);
-	cmd[1] = data_offset_in_bytes;
-	cmd[2] = (flags & 0xa038u) | 0x41u;
+	const uint32_t pkt[3] {
+	    KYTY_PM4(3, Pm4::IT_DISPATCH_INDIRECT, 0u),
+	    data_offset_in_bytes,
+	    (flags & 0xa038u) | 0x41u,
+	};
+	WriteCmdDwords(cmd, pkt, 3);
 
 	return cmd;
 }
@@ -2963,19 +3047,21 @@ uint32_t* KYTY_SYSV_ABI AgcDcbEventWrite(CommandBuffer* buf, uint8_t event_type,
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
-	cmd[0] = KYTY_PM4(addressed_event ? 4u : 2u, Pm4::IT_EVENT_WRITE, 0u);
+	uint32_t pkt[4] {};
+	pkt[0] = KYTY_PM4(addressed_event ? 4u : 2u, Pm4::IT_EVENT_WRITE, 0u);
 
 	if (event_type == 7u || event_type == 15u || event_type == 16u) {
-		cmd[1] = 0x400u | event_type;
+		pkt[1] = 0x400u | event_type;
 	} else if (addressed_event) {
 		auto addr = reinterpret_cast<uint64_t>(address);
 
-		cmd[1] = 0x100u | event_type;
-		cmd[2] = static_cast<uint32_t>(addr) & 0xfffffff8u;
-		cmd[3] = static_cast<uint32_t>(addr >> 32u);
+		pkt[1] = 0x100u | event_type;
+		pkt[2] = static_cast<uint32_t>(addr) & 0xfffffff8u;
+		pkt[3] = static_cast<uint32_t>(addr >> 32u);
 	} else {
-		cmd[1] = event_type & 0x3fu;
+		pkt[1] = event_type & 0x3fu;
 	}
+	WriteCmdDwords(cmd, pkt, addressed_event ? 4u : 2u);
 
 	return cmd;
 }
@@ -3014,8 +3100,11 @@ uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0u);
-	cmd[1] = (static_cast<uint32_t>(event_type) & 0x3fu) | (event_type == 7u ? 0x400u : 0u);
+	const uint32_t pkt[2] {
+	    KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0u),
+	    (static_cast<uint32_t>(event_type) & 0x3fu) | (event_type == 7u ? 0x400u : 0u),
+	};
+	WriteCmdDwords(cmd, pkt, 2);
 
 	return cmd;
 }
@@ -3355,10 +3444,13 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDispatchIndirect(CommandBuffer*       buf,
 
 	const auto args_addr = reinterpret_cast<uint64_t>(indirect_args);
 
-	cmd[0] = KYTY_PM4(4, Pm4::IT_DISPATCH_INDIRECT, 0u);
-	cmd[1] = static_cast<uint32_t>(args_addr & 0xffffffffu);
-	cmd[2] = static_cast<uint32_t>((args_addr >> 32u) & 0xffffffffu);
-	cmd[3] = (modifier & 0xa038u) | 0x41u;
+	const uint32_t pkt[4] {
+	    KYTY_PM4(4, Pm4::IT_DISPATCH_INDIRECT, 0u),
+	    static_cast<uint32_t>(args_addr & 0xffffffffu),
+	    static_cast<uint32_t>((args_addr >> 32u) & 0xffffffffu),
+	    (modifier & 0xa038u) | 0x41u,
+	};
+	WriteCmdDwords(cmd, pkt, 4);
 
 	return cmd;
 }
@@ -3529,11 +3621,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbJump(CommandBuffer* buf, uint8_t mode, uint8_t cac
 
 	auto vaddr = reinterpret_cast<uint64_t>(target);
 
-	cmd[0] = KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0u);
-	cmd[1] = static_cast<uint32_t>(vaddr) & ~0x3u;
-	cmd[2] = static_cast<uint32_t>(vaddr >> 32u);
-	cmd[3] = 0x0f200000u | ((static_cast<uint32_t>(cache_policy) & 0x3u) << 28u) |
-	         ((static_cast<uint32_t>(mode) & 0x1u) << 20u) | (size_in_dwords & 0xfffffu);
+	const uint32_t pkt[4] {
+	    KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0u),
+	    static_cast<uint32_t>(vaddr) & ~0x3u,
+	    static_cast<uint32_t>(vaddr >> 32u),
+	    0x0f200000u | ((static_cast<uint32_t>(cache_policy) & 0x3u) << 28u) |
+	        ((static_cast<uint32_t>(mode) & 0x1u) << 20u) | (size_in_dwords & 0xfffffu),
+	};
+	WriteCmdDwords(cmd, pkt, 4);
 
 	return cmd;
 }
@@ -4082,13 +4177,14 @@ static uint32_t* wait_reg_mem(CommandBuffer* buf, uint8_t size, uint8_t compare_
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, r);
-	cmd[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
-	cmd[2] = (wait32 ? AGC_WAIT_USER_DATA_BEGIN_32_TAG : AGC_WAIT_USER_DATA_BEGIN_64_TAG) |
+	uint32_t pkt[AGC_WAIT_USER_DATA_BEGIN_DW + 9u + AGC_INTERNAL_DATA_PACKET_SIZE_DW] {};
+	pkt[0] = KYTY_PM4(AGC_WAIT_USER_DATA_BEGIN_DW, Pm4::IT_SET_UCONFIG_REG, r);
+	pkt[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
+	pkt[2] = (wait32 ? AGC_WAIT_USER_DATA_BEGIN_32_TAG : AGC_WAIT_USER_DATA_BEGIN_64_TAG) |
 	         static_cast<uint32_t>((address_value >> 32u) & 0xffffu);
-	cmd[3] = static_cast<uint32_t>(address_value);
+	pkt[3] = static_cast<uint32_t>(address_value);
 
-	auto* wait = cmd + AGC_WAIT_USER_DATA_BEGIN_DW;
+	auto* wait = pkt + AGC_WAIT_USER_DATA_BEGIN_DW;
 	auto* end  = wait + wait_dw;
 	write_agc_internal_data_packet(end, AGC_WAIT_USER_DATA_END_TAG, r);
 
@@ -4100,19 +4196,18 @@ static uint32_t* wait_reg_mem(CommandBuffer* buf, uint8_t size, uint8_t compare_
 		wait[4] = static_cast<uint32_t>(reference);
 		wait[5] = static_cast<uint32_t>(mask);
 		wait[6] = poll;
-
-		return cmd;
+	} else {
+		wait[0] = KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0u);
+		wait[1] = wait_reg_mem64_control(compare_function, op, cache_policy);
+		wait[2] = static_cast<uint32_t>(address_value) & ~0x7u;
+		wait[3] = static_cast<uint32_t>(address_value >> 32u) & 0x3ffffu;
+		wait[4] = static_cast<uint32_t>(reference);
+		wait[5] = static_cast<uint32_t>(reference >> 32u);
+		wait[6] = static_cast<uint32_t>(mask);
+		wait[7] = static_cast<uint32_t>(mask >> 32u);
+		wait[8] = poll;
 	}
-
-	wait[0] = KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0u);
-	wait[1] = wait_reg_mem64_control(compare_function, op, cache_policy);
-	wait[2] = static_cast<uint32_t>(address_value) & ~0x7u;
-	wait[3] = static_cast<uint32_t>(address_value >> 32u) & 0x3ffffu;
-	wait[4] = static_cast<uint32_t>(reference);
-	wait[5] = static_cast<uint32_t>(reference >> 32u);
-	wait[6] = static_cast<uint32_t>(mask);
-	wait[7] = static_cast<uint32_t>(mask >> 32u);
-	wait[8] = poll;
+	WriteCmdDwords(cmd, pkt, total_dw);
 
 	return cmd;
 }
@@ -4164,9 +4259,9 @@ uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, ui
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(size, Pm4::IT_NOP, Pm4::R_PUSH_MARKER);
-	memset(cmd + 1, 0, static_cast<size_t>(size - 1) * sizeof(uint32_t));
-	memcpy(cmd + 1, str, len);
+	WriteCmdDw(cmd, KYTY_PM4(size, Pm4::IT_NOP, Pm4::R_PUSH_MARKER));
+	WriteCmdZero(cmd + 1, static_cast<size_t>(size - 1) * sizeof(uint32_t));
+	WriteCmdBytes(cmd + 1, str, len);
 
 	return cmd;
 }
@@ -4194,8 +4289,8 @@ uint32_t* KYTY_SYSV_ABI AgcDcbPopMarker(CommandBuffer* buf) {
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER);
-	cmd[1] = 0;
+	const uint32_t pkt[2] {KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER), 0};
+	WriteCmdDwords(cmd, pkt, 2);
 
 	return cmd;
 }

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <optional>
 #include <string_view>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -68,8 +69,27 @@ struct FullSelectorStats {
 inline FullSelectorStats g_full_selector;
 // Not constant for the tests, which name shaders of their own.
 inline std::array<uint64_t, 2> g_full_selector_shaders {0xb3d44f44c92a0005ull, 0x12c40decbd5c454cull};
-// Selects a row of a table instead of a key of few bits; KYTY_FULL_ROWS.
-inline uint64_t          g_full_row_shader = 0x0423b08f1295468bull;
+// These select a row of a table instead of a key of few bits, see KYTY_FULL_ROWS.
+inline std::array<uint64_t, 4> g_full_row_shaders {0x0423b08f1295468bull, 0x1a9daa944616ca81ull,
+                                                   0x3fa6eac263262a6aull, 0x7c32a755aa5f7c52ull};
+extern int                     g_full_row_mode;
+
+// What offering all rows gains and costs, for each of those shaders. Counts since the last print.
+struct FullRowStats {
+	enum Refusal { Table, Group, Unmapped, Texture, Other, RefusalCount };
+	std::atomic<uint64_t> offered {0}, empty {0}, rows {0}, written {0}, barriers {0}, faults {0};
+	std::array<std::atomic<uint64_t>, RefusalCount> refused {};
+	// The memory that each row was last offered for writing.
+	struct Range {
+		std::atomic<uint64_t> begin {0}, end {0};
+	};
+	std::array<Range, 32> ranges;
+};
+inline std::array<FullRowStats, 4> g_full_rows;
+// None for other shaders.
+FullRowStats* FullRows(uint64_t shader);
+// Counts a CPU fault on data of the GPU if a row was offered for writing there, selected or not. Any thread.
+void NoteFullRowFault(uint64_t page, uint64_t size);
 void                     PrintFullSelectors(std::FILE* out, uint64_t frames);
 
 // Equal for equal specializations, and for no others that ever meet.

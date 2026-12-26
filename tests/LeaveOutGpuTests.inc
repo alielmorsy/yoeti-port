@@ -200,6 +200,55 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
     Require(name, "after the build", stats.draws_left_out == 3 && shows(color.image_id, all(red)),
             "the first draw after the build did not use the pipeline");
 
+    // A pass that is cut in the middle, once by each way, against one that is not: its second draw
+    // passes the depth test only where the first one was, and the HTile clear comes before both.
+    {
+      const auto saved = std::exchange(g_submit_in_pass, 1);
+      const auto split = [&](u32 way) {
+        draw(pixel_address, red);
+        executor.EndFrame();
+        clear_depth();
+        scheduler.Finish();
+        const auto tick = scheduler.CurrentTick();
+        scissor(0, width - 200, height);
+        scheduler.CountWork();
+        draw(other_address, green, 3);
+        const auto pass = scheduler.Current().OpenPass();
+        Require(name, "cut pass, first half", pass != 0 && scheduler.CurrentTick() == tick,
+                "the first draw left no open pass");
+        if (way == 1) {
+          for (u32 work = 0; work < 100 && scheduler.CurrentTick() == tick; ++work) scheduler.CountWork();
+        } else if (way == 2) {
+          scheduler.SubmitRecorded();
+        }
+        Require(name, "cut pass", scheduler.CurrentTick() == tick + (way != 0 ? 1 : 0),
+                "the pass was not cut as intended");
+        scissor(0, width, height);
+        registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                   .zfunc = static_cast<uint8_t>(vk::CompareOp::eEqual)});
+        draw(other_address, blue, 3);
+        registers.SetDepthControl(usual_depth);
+        Require(name, "cut pass, second half",
+                scheduler.Current().OpenPass() != 0 && (way != 0) == (scheduler.Current().OpenPass() != pass),
+                "the second draw did not go on in the pass, or not in one of its own after the cut");
+        return std::pair{vulkan.ReadCachedTexel(name, context, color.image_id, {}, {width, height, 1}),
+                         vulkan.ReadCachedTexel(name, context, depth.image_id, {}, {width, height, 1})};
+      };
+      const auto whole = split(0);
+      const auto expect = [&](const auto &texels, u32 inside, u32 outside) {
+        for (u32 at = 0; at < width * height; ++at)
+          if (texels[at] != (at % width < width - 200 ? inside : outside)) return false;
+        return true;
+      };
+      Require(name, "whole pass", expect(whole.first, blue, red) && expect(whole.second, 0u, 0x3e800000u),
+              "the scene does not show the clear, the first draw and the depth test");
+      for (u32 round = 0; round < 20; ++round) {
+        Require(name, "cut pass, contents", split(1 + round % 2) == whole,
+                "a cut pass lost or repeated its clear, or its second half did not see the first");
+      }
+      g_submit_in_pass = saved;
+    }
+
     // Draws that wait. The build ends on another thread, as only that lets the draw go on.
     const auto waits = [&](const char *what, LeaveOut::Wait reason, u32 vertices, uint64_t words,
                            bool visible, auto &&change) {

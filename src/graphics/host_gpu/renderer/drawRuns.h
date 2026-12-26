@@ -75,6 +75,13 @@ public:
 	// The next draw to record. It stays valid until Done.
 	[[nodiscard]] NotedDraw& Next();
 	void                Done() noexcept { m_recorded++; }
+	// The draw after that of Next, if another thread is through with it; else null.
+	[[nodiscard]] const NotedDraw* Following() const noexcept {
+		if (m_added - m_recorded < 2u) return nullptr;
+		const auto& slot = At(m_recorded + 1u);
+		return slot.progress.load(std::memory_order_acquire) == Progress::Done && slot.draw.ready ? &slot.draw
+		                                                                                        : nullptr;
+	}
 	// Hands what the threads counted to the read-ahead. Only while the run is empty.
 	void                CollectCounts();
 
@@ -106,6 +113,7 @@ private:
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.
 	bool                                                m_describes = true;
+	bool                                                m_plants_difference = false; // Tests, for the check mode.
 	// How long a thread without work looks for some before it sleeps.
 	std::chrono::microseconds                           m_spin_time;
 	alignas(64) std::atomic<uint64_t> m_published {0};

@@ -40,6 +40,29 @@ private:
 #endif
 };
 
+// Read-only memory-mapped view of an existing file, avoiding a full heap copy for multi-GB caches.
+class MappedInput final {
+public:
+	MappedInput() = default;
+	~MappedInput() { Close(); }
+	KYTY_CLASS_NO_COPY(MappedInput);
+
+	[[nodiscard]] bool Open(const std::filesystem::path& path);
+	[[nodiscard]] std::span<const uint8_t> Bytes() const noexcept {
+		return {m_data, static_cast<size_t>(m_size)};
+	}
+	void Close() noexcept;
+
+private:
+	const uint8_t* m_data = nullptr;
+	uint64_t       m_size = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	void* m_file = nullptr;
+#else
+	int m_file = -1;
+#endif
+};
+
 } // namespace Common
 
 #endif // KYTY_COMMON_MAPPED_OUTPUT_H_

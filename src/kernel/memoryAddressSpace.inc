@@ -158,6 +158,17 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	// Callers hold the state lock and verify IsBacked when holes must be rejected.
+	void FillBacking(uint64_t vaddr, uint8_t value, uint64_t size) {
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t, uint64_t bytes) {
+			    EXIT_IF(!EnsureBackingCommitted(offset, bytes));
+			    std::memset(m_backing_base + offset, value, bytes);
+		    },
+		    [](uint64_t, uint64_t) {});
+	}
+
 	// Needs no lock: page entries are atomic and buckets live as long as the store.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
@@ -646,6 +657,19 @@ public:
 			return false;
 		}
 		m_backing->WriteBacking(vaddr, data, size);
+		return true;
+	}
+
+	// Fills a fully backed range that holds no private mappings.
+	bool TryFillBacking(uint64_t vaddr, uint8_t value, uint64_t size) {
+		if (!Owns(vaddr, size)) {
+			return false;
+		}
+		std::shared_lock state(g_memory_state_mutex);
+		if (OverlapsPrivateUnlocked(vaddr, size) || !m_backing->IsBacked(vaddr, size)) {
+			return false;
+		}
+		m_backing->FillBacking(vaddr, value, size);
 		return true;
 	}
 

@@ -271,7 +271,14 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		DepthFatal("unsupported depth-to-color copy state");
 	}
 	if (!m_context.GetResolveCache().FindDepth(z, r.desc, r.image_id)) {
-		r.desc     = MakeDepthTargetDesc(buffer, z);
+		r.desc = MakeDepthTargetDesc(buffer, z);
+		for (const auto range: {r.desc.info.data, r.desc.info.stencil, r.desc.info.metadata.range}) {
+			if (!range.ValidOrEmpty()) [[unlikely]] {
+				ReportBadTarget("depth target", 0, range, std::as_bytes(std::span {&z, 1}));
+				r = {};
+				return;
+			}
+		}
 		r.image_id = m_context.GetTextureCache().FindImage(r.desc);
 		m_context.GetResolveCache().SetDepth(z, r.desc, r.image_id);
 	}

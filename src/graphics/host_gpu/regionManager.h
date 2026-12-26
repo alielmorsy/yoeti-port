@@ -174,10 +174,14 @@ public:
 	}
 
 	// The range was written past its protection. Its clean pages become dirty and stay closed.
-	void MarkStored(uint64_t offset, uint64_t size) {
+	// Returns whether any page transitioned clean -> dirty or was not already in m_closed.
+	[[nodiscard]] bool MarkStored(uint64_t offset, uint64_t size) {
 		const auto [start, end] = GetPageRange(offset, size);
-		m_closed.SetBits(RegionBits(~m_cpu_dirty, start, end));
+		const RegionBits clean(~m_cpu_dirty, start, end);
+		const bool       all_closed = m_closed.All(start, end);
+		m_closed.SetBits(clean);
 		m_cpu_dirty.SetRange(start, end);
+		return !clean.None() || !all_closed;
 	}
 
 	TrackingSpinLock lock;

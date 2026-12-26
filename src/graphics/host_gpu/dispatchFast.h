@@ -1,7 +1,9 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 
+#include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -89,6 +91,73 @@ inline const bool g_thread_count_slots = [] {
 	const char* value = std::getenv("KYTY_THREAD_COUNT_SLOTS");
 	return value == nullptr || value[0] != '0';
 }();
+
+// Additional unconditional full-image compute writers (0x79fc81df74070d1b) skip detile + upload
+// when covering the entire single-mip single-sample image. KYTY_FULL_WRITERS=0 leaves only the
+// original g_full_writer; 2 keeps uploads and logs unexpected shapes. Not constant for tests.
+inline int g_full_writers = [] {
+	const char* value = std::getenv("KYTY_FULL_WRITERS");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// Decode signed-normalized color formats for buffer-clear image clears (e.g. R16G16Snorm targets
+// cleared by 444dcb1ad39517da). Default off; KYTY_SNORM_IMAGE_CLEARS=1 enables this (dword fills
+// only, never DCC/CMASK register clears).
+inline const bool g_snorm_image_clears = [] {
+	const char* value = std::getenv("KYTY_SNORM_IMAGE_CLEARS");
+	return value != nullptr && value[0] != '0';
+}();
+
+// An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
+// of being detiled and loaded whole. KYTY_IMAGE_FILLS=0 loads it; 2 also compares the memory with the
+// fill and counts what differs. Not constant for the tests.
+inline int g_image_fills = [] {
+	const char* value = std::getenv("KYTY_IMAGE_FILLS");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// Skip the pre-copy SyncAll barrier in CopyWordsToStream when the command buffer is already synced
+// and no pending compute dispatch writes any of the source words. KYTY_SKIP_WORD_SYNC=0 restores
+// the unconditional barrier. Not constant for the tests.
+inline bool g_skip_word_sync = [] {
+	const char* value = std::getenv("KYTY_SKIP_WORD_SYNC");
+	return value == nullptr || value[0] != '0';
+}();
+
+// The GPU thread fetches what the next draw or dispatch of a run will look up while it records the one before,
+// and copies of a kept texture binding only what binding it reads. KYTY_FETCH_AHEAD=0 does neither. Fetching
+// changes nothing but the time, so there is nothing to compare.
+inline const bool g_fetch_ahead = [] {
+	const char* value = std::getenv("KYTY_FETCH_AHEAD");
+	return value == nullptr || value[0] != '0';
+}();
+
+// Defer BufferFlush across guest queue switches (WAIT_REG_MEM / yield) when not awaiting a
+// readback or interrupt, so ready queues share one submit. Default off;
+// KYTY_COALESCE_QUEUE_SWITCH=1 enables this. Not constant for the tests.
+inline bool g_coalesce_queue_switch = [] {
+	const char* value = std::getenv("KYTY_COALESCE_QUEUE_SWITCH");
+	return value != nullptr && value[0] != '0';
+}();
+
+// Submit recorded work from inside a render pass once the card has run dry. KYTY_SUBMIT_IN_PASS: 0 and
+// unset never, 1 always, 3 for 10 s in turn, with a comparison in PERF_DIAG. Not constant for the tests.
+inline int g_submit_in_pass = [] {
+	const char* value = std::getenv("KYTY_SUBMIT_IN_PASS");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+
+// Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
+// of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
+// graphics queue. Read when the device is created. Neither is constant for the tests.
+inline int g_async_compute = [] {
+	const char* value = std::getenv("KYTY_ASYNC_COMPUTE");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+
+// The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
+inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
+                                                      0x45901a54018384eaull, 0x666c48a90778606cull};
 
 } // namespace Libs::Graphics
 

@@ -79,7 +79,7 @@ struct DrawAutoArgs {
 };
 
 struct SubmitInfo {
-	static constexpr uint32_t MaxSemaphores = 3;
+	static constexpr uint32_t MaxSemaphores = 4;
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
@@ -220,6 +220,7 @@ public:
 		}
 		m_synced       = false;
 		m_bda_followed = true;
+		m_touched      = true;
 		return m_buffer;
 	}
 	// Handle for copies outside a pass, after one barrier that makes everything before it visible to
@@ -228,7 +229,10 @@ public:
 	[[nodiscard]] vk::CommandBuffer SyncAll(PerfDiag::ComputeBarrier cause) const;
 	// For state and image barriers of the draw or dispatch being recorded, which need no order
 	// against earlier dispatches or bring their own.
-	[[nodiscard]] vk::CommandBuffer Native() const noexcept { return m_buffer; }
+	[[nodiscard]] vk::CommandBuffer Native() const noexcept {
+		m_touched = true;
+		return m_buffer;
+	}
 	// Around the dispatch commands. Consecutive dispatches that need no order share one barrier; a
 	// null access conflicts with everything. storage_writes asks for the order after earlier reads
 	// that a writer needs. joins is JoinsCompute's answer for this dispatch: it holds until a
@@ -236,6 +240,7 @@ public:
 	void BeginCompute(const ComputeAccess* access, bool storage_writes, bool joins) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
+	[[nodiscard]] bool IsSynced() const noexcept { return m_synced; }
 	// Whether a dispatch recorded since the last barrier writes any of the bytes by descriptor. Those that
 	// write by address do not stay pending.
 	[[nodiscard]] bool ComputeWrites(uint64_t address, uint64_t size) const {
@@ -284,6 +289,8 @@ private:
 	mutable bool          m_compute_writes  = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
+	// Whether anything was recorded since the scheduler began the buffer.
+	mutable bool          m_touched         = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;
 	// The draw window, submission and state of the page table PrepareComputeBda last uploaded for.
 	mutable uint64_t          m_bda_window   = NoWindow;
@@ -325,6 +332,8 @@ public:
 	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
+	// Fetches what recording a prepared draw or dispatch of a run will look up. Changes nothing.
+	void FetchAhead(const NotedDraw& draw) const;
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);

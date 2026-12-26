@@ -22,6 +22,7 @@
 #include <numeric>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,23 @@
 #include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+FullRowStats* FullRows(uint64_t shader) {
+	const auto found = std::ranges::find(g_full_row_shaders, shader);
+	return found != g_full_row_shaders.end() ? &g_full_rows[found - g_full_row_shaders.begin()] : nullptr;
+}
+
+void NoteFullRowFault(uint64_t page, uint64_t size) {
+	for (auto& stats: g_full_rows) {
+		for (const auto& range: stats.ranges) {
+			if (range.begin.load(std::memory_order_relaxed) < page + size &&
+			    page < range.end.load(std::memory_order_relaxed)) [[unlikely]] {
+				stats.faults.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+		}
+	}
+}
 
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor) {
 	const auto size = descriptor.GetSize();
@@ -54,6 +72,7 @@ constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 // Set while every key of a table is offered; where that fails, the selectors are read.
 thread_local bool        t_offers_all_keys = false;
 thread_local std::string t_offer_failure; // Why it failed last.
+thread_local auto        t_refusal = FullRowStats::Other;
 
 bool SpecializationFail(std::string_view message) {
 	if (t_offers_all_keys) {
@@ -320,17 +339,15 @@ bool BufferWriteOverlaps(const BufferResource& resource, const DescriptorValue& 
 
 // KYTY_FULL_SELECTOR: 0 reads the GPU-written selectors of every table, 1 offers all entries where that is
 // known to be right, 2 reads the selectors as well and compares what they select.
-// KYTY_FULL_ROWS is the same for the shader that selects rows. Off by default: an image row past the table
-// would select row 0 instead of null.
+// KYTY_FULL_ROWS is the same for the shaders that select rows.
+int ReadMode(const char* name) {
+	const auto* value = std::getenv(name);
+	return value == nullptr ? 1 : std::atoi(value);
+}
+
 int FullSelectorMode(uint64_t shader) {
-	static const auto modes = [] {
-		const auto read = [](const char* name, int standard) {
-			const auto* value = std::getenv(name);
-			return value == nullptr ? standard : std::atoi(value);
-		};
-		return std::array {read("KYTY_FULL_SELECTOR", 1), read("KYTY_FULL_ROWS", 0)};
-	}();
-	return modes[shader == g_full_row_shader ? 1 : 0];
+	static const int mode = ReadMode("KYTY_FULL_SELECTOR");
+	return FullRows(shader) != nullptr ? g_full_row_mode : mode;
 }
 
 // Two shaders of Ghost of Yotei light tiles of the picture. Bits 16 to 20 of a tile's entry select its
@@ -341,25 +358,26 @@ int FullSelectorMode(uint64_t shader) {
 // a constant at 0x230.
 bool HasFullSelectors(const ResourcePlan& program) {
 	return std::ranges::find(g_full_selector_shaders, program.shader_hash) != g_full_selector_shaders.end() ||
-	       program.shader_hash == g_full_row_shader;
+	       FullRows(program.shader_hash) != nullptr;
 }
 
 // How many keys the entries of a table are offered for, from 0 on. None if the selectors have to tell.
-uint32_t OfferedKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect) {
+std::optional<uint32_t> OfferedKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect) {
 	constexpr uint32_t MaxKeys = 32;
-	if (!t_offers_all_keys || !indirect.selector || indirect.workgroup_axis == UINT32_MAX) return 0u;
+	if (!t_offers_all_keys || !indirect.selector || indirect.workgroup_axis == UINT32_MAX) return {};
 	const auto& selector = *indirect.selector;
 	if (!selector.byte_ranges.empty() || selector.bitset || selector.rows || selector.ranks ||
-	    indirect.pointer_table || !indirect.sources.empty()) return 0u;
+	    indirect.pointer_table || !indirect.sources.empty()) return {};
 	const auto highest = std::min(selector.bit_mask, selector.maximum);
 	if (highest < MaxKeys) return highest + 1u;
-	// The first word of a tile of 0x0423b08f1295468b is the row of a table of 196-byte records, whose
+	// The first word of a tile of the row shaders is the row of a table of 196-byte records, whose
 	// descriptor tells how many there are. The shader that writes the tiles reads the same rows.
 	DescriptorValue      value;
 	ShaderBufferResource table;
-	if (program.shader_hash != g_full_row_shader || highest != UINT32_MAX || selector.bit_offset != 0u ||
-	    !WalkedDescriptor(program, indirect.table_source, value) || !DecodeBufferDescriptor(value, table) ||
-	    table.Stride() != indirect.table_stride || table.NumRecords() > MaxKeys) return 0u;
+	if (FullRows(program.shader_hash) == nullptr || highest != UINT32_MAX || selector.bit_offset != 0u ||
+	    !WalkedDescriptor(program, indirect.table_source, value) || !DecodeBufferDescriptor(value, table)) return {};
+	if (table.GetSize() == 0u) return 0u; // Whatever row a tile names, it reads zeros.
+	if (table.Stride() != indirect.table_stride || table.NumRecords() > MaxKeys) return {};
 	return table.NumRecords();
 }
 
@@ -374,13 +392,27 @@ bool OfferBuffer(DescriptorValue& value, const BufferResource& resource, const S
 	if (address == 0u || size == 0u) return true;
 	if (!runtime.can_bind_unreached(address, size, false)) {
 		if (runtime.can_bind_unreached(address, 1u, false)) {
+			t_refusal = FullRowStats::Unmapped;
 			return SpecializationFail("an entry reaches past mapped memory");
 		}
 		value.dwords.fill(0u);
 		return true;
 	}
-	return !(resource.written || resource.atomic) || runtime.can_bind_unreached(address, size, true) ||
-	       SpecializationFail("an entry for writing lies on a texture");
+	if (!(resource.written || resource.atomic) || runtime.can_bind_unreached(address, size, true)) return true;
+	t_refusal = FullRowStats::Texture;
+	return SpecializationFail("an entry for writing lies on a texture");
+}
+
+// shortcut: keeps one range of a row, for the count of faults only. Another member for writing takes its place.
+void NoteWrittenRow(FullRowStats& stats, uint32_t row, const BufferResource& resource,
+                    const DescriptorValue& value) {
+	ShaderBufferResource descriptor;
+	if (!(resource.written || resource.atomic) || !DecodeBufferDescriptor(value, descriptor) ||
+	    descriptor.Base48() == 0u) return;
+	stats.written.fetch_add(1, std::memory_order_relaxed);
+	auto& range = stats.ranges[row % stats.ranges.size()];
+	range.begin.store(descriptor.Base48(), std::memory_order_relaxed);
+	range.end.store(descriptor.Base48() + BufferBindingSize(resource, descriptor), std::memory_order_relaxed);
 }
 
 void OfferImage(DescriptorValue& value, const SrtRuntime& runtime) {
@@ -481,7 +513,7 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 
 bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                          const DescriptorValue& material_value, const SrtRuntime& runtime,
-                         std::vector<uint32_t>& keys, uint32_t offered = 0u) {
+                         std::vector<uint32_t>& keys, std::optional<uint32_t> offered = {}) {
 	const auto* selector = &*indirect.selector;
 	keys.clear();
 	const auto read_selector = [&](uint64_t base, uint64_t size, uint64_t offset,
@@ -529,9 +561,9 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		}
 		return true;
 	};
-	if (offered != 0u) {
+	if (offered) {
 		// Those the selectors can hold, before they are limited below.
-		for (uint32_t field = 0; field < offered; ++field) keys.push_back(field << selector->bit_offset);
+		for (uint32_t field = 0; field < *offered; ++field) keys.push_back(field << selector->bit_offset);
 	} else if (selector->rows) {
 		const auto& rows = *selector->rows;
 		DescriptorValue count_value;
@@ -789,7 +821,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
 	const auto offered    = OfferedKeys(program, indirect);
-	const bool offers_all = offered != 0u;
+	const bool offers_all = offered.has_value();
+	auto*      full_rows  = offers_all ? FullRows(program.shader_hash) : nullptr;
+	// A tile may name a row past the table. The shader then takes the root, or without children always
+	// does, so that stays null. There is no null sampler.
+	const bool null_root =
+	    full_rows != nullptr && !std::is_same_v<Specialization, ResourceSpecialization::Sampler>;
 	auto* selector_keys = selector != nullptr
 	    ? &PlanScratch(program).selector_keys[program.selector_groups[source_index]] : nullptr;
 	auto& keys = selector_keys != nullptr ? selector_keys->values : PlanScratch(program).material_keys;
@@ -1047,10 +1084,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (offers_all && FullSelectorMode(program.shader_hash) == 2 &&
 				    !ResolveSelectorKeys(program, indirect, material_value, runtime, selected)) return false;
 				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys, offered)) return false;
-				if (!selected.empty() && selected.back() >= offered) [[unlikely]] {
+				if (!selected.empty() && selected.back() >= *offered) [[unlikely]] {
 					g_full_selector.wrong++;
 					std::fprintf(stderr, "KYTY_FULL_SELECTOR: shader 0x%016llx selects entry %u of %u\n",
-					             static_cast<unsigned long long>(program.shader_hash), selected.back(), offered);
+					             static_cast<unsigned long long>(program.shader_hash), selected.back(), *offered);
 				}
 				selector_keys->resolved = true;
 			}
@@ -1122,10 +1159,15 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 		}
 		uint32_t ordinal = 0;
-		if (entry == 0 && !byte_keys) {
+		if (entry == 0 && !byte_keys && !null_root) {
 			descriptors[resource_index] = candidate;
 		} else {
+			[[maybe_unused]] const auto known = descriptors.size();
 			ordinal = intern_candidate(candidate);
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+				if (full_rows != nullptr && descriptors.size() != known) [[unlikely]]
+					NoteWrittenRow(*full_rows, key, program.info.buffers[resource_index], candidate);
+			}
 		}
 		// Bounded buffer selections use a DWORD offset in both dense and sparse mappings.
 		snapshot.flattened_srt[mapping_offset + 1u + entry * 2u] = buffer_selector ? key * 4u : key;
@@ -1195,6 +1237,9 @@ private:
 
 // Whether no access of an image has an operand whose place follows from the dimension.
 static bool OnlyCoordinates(const ResourcePlan& program, uint32_t resource) {
+	if (resource < program.only_coordinates.size()) [[likely]] {
+		return program.only_coordinates[resource] != 0u;
+	}
 	return std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
 		return memory.kind == ResourceKind::Image && memory.resource == resource &&
 		       (memory.image_has_mip ||
@@ -1724,12 +1769,16 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 }
 
 // State an extracted or loaded plan derives from its fields: one key set per selector group, which
-// extraction numbers densely in order of first use (false when they are not), and the walker.
+// extraction numbers densely in order of first use (false when they are not), what the accesses of each
+// image have in common, and the walker.
 static bool DerivePlanState(ResourcePlan& plan) {
 	for (const auto group: plan.selector_groups) {
 		if (group == plan.selector_keys.size()) plan.selector_keys.emplace_back();
 		if (group != UINT32_MAX && group >= plan.selector_keys.size()) return false;
 	}
+	std::vector<uint8_t> only_coordinates(plan.info.images.size());
+	for (uint32_t i = 0; i < only_coordinates.size(); ++i) only_coordinates[i] = OnlyCoordinates(plan, i) ? 1u : 0u;
+	plan.only_coordinates = std::move(only_coordinates);
 	if (plan.srt_plan_complete && plan.resource_tracking_complete) CompileSrtWalker(plan);
 	return true;
 }
@@ -1942,6 +1991,8 @@ bool ProbeResources(const ResourcePlan& program, SrtRuntime runtime,
 	return good && !heap.asked && missing.empty();
 }
 
+int g_full_row_mode = ReadMode("KYTY_FULL_ROWS");
+
 static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
                         ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
@@ -1952,11 +2003,20 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	    FullSelectorMode(program.shader_hash) != 0)
 	    [[unlikely]] {
 		t_offers_all_keys = true;
+		t_refusal         = FullRowStats::Other;
 		const bool good   = Materialize(program, runtime, snapshot, specialization);
 		t_offers_all_keys = false;
 		const auto* missing = t_srt_readbacks.missing;
 		if (missing != nullptr && !missing->empty()) return false; // The caller waits and comes again.
 		(good ? g_full_selector.offered : g_full_selector.refused)++;
+		if (auto* stats = FullRows(program.shader_hash)) {
+			(good ? stats->offered : stats->refused[t_refusal]).fetch_add(1, std::memory_order_relaxed);
+			for (const auto& keys: PlanScratch(program).selector_keys) {
+				if (!good || !keys.offered) continue;
+				stats->rows.fetch_add(*keys.offered, std::memory_order_relaxed);
+				stats->empty.fetch_add(*keys.offered == 0u ? 1u : 0u, std::memory_order_relaxed);
+			}
+		}
 		if (good) return true;
 		static std::atomic<uint32_t> reports {0};
 		if (reports.fetch_add(1, std::memory_order_relaxed) < 8u) {
@@ -1981,11 +2041,29 @@ void PrintFullSelectors(std::FILE* out, uint64_t frames) {
 	             "entries offered %.1f, null %.1f | compared %llu, wrong %llu in all\n",
 	             offered, refused, entries, nulls, static_cast<unsigned long long>(compared),
 	             static_cast<unsigned long long>(stats.wrong.load(std::memory_order_relaxed)));
+	for (size_t i = 0; i < g_full_rows.size(); ++i) {
+		auto&                                          rows = g_full_rows[i];
+		std::array<double, FullRowStats::RefusalCount> refusals {};
+		std::ranges::transform(rows.refused, refusals.begin(), per_frame);
+		std::fprintf(out,
+		             "  FULL_ROWS 0x%016llx per frame: %.2f without reading, %.2f had to read (table %.2f, group "
+		             "%.2f, unmapped %.2f, texture %.2f, other %.2f) | rows %.1f, tables of 0 rows %.2f | cost: "
+		             "ranges for writing %.1f, own barriers for them %.2f, guest faults in them %.2f\n",
+		             static_cast<unsigned long long>(g_full_row_shaders[i]), per_frame(rows.offered),
+		             std::accumulate(refusals.begin(), refusals.end(), 0.0), refusals[FullRowStats::Table],
+		             refusals[FullRowStats::Group], refusals[FullRowStats::Unmapped],
+		             refusals[FullRowStats::Texture], refusals[FullRowStats::Other], per_frame(rows.rows),
+		             per_frame(rows.empty), per_frame(rows.written), per_frame(rows.barriers),
+		             per_frame(rows.faults));
+	}
 }
 
 static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
                         ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
+	for (auto& keys: PlanScratch(program).selector_keys) {
+		keys.resolved = false;
+		keys.offered.reset();
+	}
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
@@ -2007,15 +2085,23 @@ static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
-	if (t_offers_all_keys && program.shader_hash == g_full_row_shader) [[unlikely]] {
+	if (t_offers_all_keys && FullRows(program.shader_hash) != nullptr) [[unlikely]] {
 		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
 			const auto& descriptor = program.descriptor_sources[source];
-			if (!WalkedActive(program, source) || !uses_workgroup_count(descriptor) ||
-			    OfferedKeys(program, *descriptor.indirect_descriptor) != 0u) continue;
+			if (!WalkedActive(program, source) || !uses_workgroup_count(descriptor)) continue;
+			const auto offered = OfferedKeys(program, *descriptor.indirect_descriptor);
+			if (offered) {
+				// The tables of a group share their keys.
+				auto& known = PlanScratch(program).selector_keys[program.selector_groups[source]].offered;
+				if (!known) known = offered;
+				if (known == offered) continue;
+			}
+			t_refusal = offered ? FullRowStats::Group : FullRowStats::Table;
 			DescriptorValue table;
 			(void)WalkedDescriptor(program, descriptor.indirect_descriptor->table_source, table);
-			return SpecializationFail(fmt::format("the table {:08x},{:08x},{:08x},{:08x} has no or too many rows",
-			    table.dwords[0], table.dwords[1], table.dwords[2], table.dwords[3]));
+			return SpecializationFail(fmt::format("the table {:08x},{:08x},{:08x},{:08x} has {}",
+			    table.dwords[0], table.dwords[1], table.dwords[2], table.dwords[3],
+			    offered ? "other rows than one with the same keys" : "rows that cannot be offered"));
 		}
 	}
 	std::array<uint32_t, 3> workgroup_counts {};
@@ -2024,7 +2110,7 @@ static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
 			if (!WalkedActive(program, source) ||
 			    !uses_workgroup_count(program.descriptor_sources[source]) ||
 			    (FullSelectorMode(program.shader_hash) != 2 &&
-			     OfferedKeys(program, *program.descriptor_sources[source].indirect_descriptor) != 0u)) continue;
+			     OfferedKeys(program, *program.descriptor_sources[source].indirect_descriptor))) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
@@ -2355,11 +2441,28 @@ bool ServesDirectImage(const ResourceSpecialization::Image& compiled,
 }
 
 // The children of each root, in the order their ordinals count them.
+class Children {
+public:
+	[[nodiscard]] size_t                    size() const noexcept { return m_ends.size(); }
+	[[nodiscard]] std::span<const uint32_t> operator[](size_t root) const noexcept {
+		const auto begin = root == 0u ? 0u : m_ends[root - 1u];
+		return std::span {m_children}.subspan(begin, m_ends[root] - begin);
+	}
+
+	std::vector<uint32_t> m_ends; // Of each root's part of the children.
+	std::vector<uint32_t> m_children;
+};
+
 template <typename T>
-std::vector<std::vector<uint32_t>> TableChildren(const std::vector<T>& resources, size_t roots) {
-	std::vector<std::vector<uint32_t>> children(roots);
+Children TableChildren(const std::vector<T>& resources, size_t roots) {
+	Children children;
+	auto&    ends = children.m_ends;
+	ends.resize(roots);
+	children.m_children.resize(resources.size() - std::min(roots, resources.size()));
+	for (size_t i = roots; i < resources.size(); ++i) ends[resources[i].indirect_root]++;
+	std::exclusive_scan(ends.begin(), ends.end(), ends.begin(), 0u);
 	for (auto i = static_cast<uint32_t>(roots); i < resources.size(); ++i) {
-		children[resources[i].indirect_root].push_back(i);
+		children.m_children[ends[resources[i].indirect_root]++] = i;
 	}
 	return children;
 }
@@ -3271,7 +3374,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_flat_loads, srt_host_loads, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_flat_loads, srt_host_loads, only_coordinates, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

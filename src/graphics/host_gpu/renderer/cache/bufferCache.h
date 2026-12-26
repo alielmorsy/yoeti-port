@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/gpuRanges.h"
 #include "graphics/host_gpu/hostStores.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -15,6 +16,7 @@
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <map>
 #include <memory>
@@ -22,6 +24,10 @@
 #include <span>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -70,10 +76,23 @@ public:
 	// GPU thread: it stored to closed pages past their protection.
 	void                   NoteOwnStore(uint64_t vaddr, uint64_t size);
 	// The same for a store another thread made. False if the GPU wrote to its pages meanwhile.
-	[[nodiscard]] bool     NoteStorePast(uint64_t vaddr, uint64_t size);
+	// Any thread: makes a store past the protection of pages without GPU-written bytes, and notes it.
+	template <typename Store>
+	[[nodiscard]] MemoryTracker::StorePastResult StorePast(uint64_t vaddr, uint64_t size, Store&& store) {
+		return m_memory_tracker.StorePast(
+		    vaddr, size, std::forward<Store>(store),
+		    [this](uint64_t addr, uint64_t bytes) { QueueBdaSync(addr, bytes); });
+	}
 	// The range is no longer mapped. Leaves none of its pages closed.
 	void                   ForgetClosedPages(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// Fetches where FindBuffer looks first.
+	void                   FetchLookup(uint64_t vaddr) const noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+		_mm_prefetch(reinterpret_cast<const char*>(&m_page_lookups[(vaddr >> CACHING_PAGEBITS) % PAGE_LOOKUPS]),
+		             _MM_HINT_T0);
+#endif
+	}
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.
 	void                   CopyHotPages() {
@@ -98,6 +117,15 @@ public:
 	[[nodiscard]] uint64_t PageTableChanges() const noexcept { return m_page_table_changes; }
 	// Whether pages wait for SynchronizeBda.
 	[[nodiscard]] bool     HasQueuedBdaSync();
+	[[nodiscard]] bool     IsQueuedForBdaSync(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     HasTrackerRegion(uint64_t vaddr) const noexcept {
+		return m_memory_tracker.HasRegion(vaddr);
+	}
+	[[nodiscard]] uint64_t UploadSeq() const noexcept {
+		return m_upload_seq.load(std::memory_order_acquire);
+	}
+	// Opens a hot closed CPU-dirty page directly without taking a fault; false if GPU-dirty.
+	[[nodiscard]] bool     TryOpenPageForWrites(uint64_t page);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Finds the buffer of memory that shaders read by address, and keeps it from the collector as
@@ -176,6 +204,10 @@ public:
 	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
 	// them. False, with nothing stored, if older bytes could still land on top of them.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool FillInPlace(uint64_t vaddr, uint8_t value, uint64_t size);
+	// Any thread: loads bytes from guest memory without waiting for the GPU-written bytes around
+	// them. False if the GPU wrote one of them or a download/write-back could still replace them.
+	[[nodiscard]] bool LoadInPlace(uint64_t vaddr, void* data, uint64_t size);
 	// Any thread: whether the GPU is done with its latest writes around the address, as far as known.
 	[[nodiscard]] bool GpuWritesFinished(uint64_t vaddr);
 	// Between guest GPU packets: gives the cached buffers the bytes stored since the last call.
@@ -278,9 +310,10 @@ private:
 	                                        uint64_t write_tick = 0);
 	void               SubmitTransfer(const Buffer& source, const StreamBuffer::Download& download,
 	                                  std::span<const vk::BufferCopy> copies, uint64_t size,
-	                                  uint64_t write_tick);
+	                                  uint64_t write_tick, uint64_t compute_tick);
 	// Records that the GPU work being prepared writes a cached range.
 	void                   NoteGpuWrite(uint64_t vaddr, uint64_t size);
+	void                   UnmarkGpuModified(uint64_t vaddr, uint64_t size);
 	// Stores bytes the host knows into guest memory and, in GPU order, into the cached copy of a
 	// range on GPU-modified pages, so reading them needs no readback. False if it did neither.
 	[[nodiscard]] bool     WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size);
@@ -288,6 +321,9 @@ private:
 	// The latest unfinished tick that writes the range, the current one if it is not yet known,
 	// or 0.
 	[[nodiscard]] uint64_t PendingWriteTick(uint64_t vaddr, uint64_t size);
+	// The latest submission whose part on the compute queue still writes the range, or 0. A later tick
+	// can be done before it.
+	[[nodiscard]] uint64_t PendingComputeTick(uint64_t vaddr, uint64_t size) const;
 	// A readback another thread waits for. It holds a slot from SubmitGuestTransfer until the GPU
 	// thread publishes it.
 	struct GuestTransfer {
@@ -302,6 +338,7 @@ private:
 		uint64_t                    first   = 0; // Guest address of staging's first byte.
 		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
 		uint64_t                    tick    = 0; // The writes it waits for.
+		uint64_t                    compute_tick = 0; // Also those of PendingComputeTick, or 0.
 		uint64_t                    submit  = 0; // Its number at m_transfer_submits, or 0: made.
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
@@ -342,8 +379,11 @@ private:
 	// Returns whether the writes were finished already. With `number`, m_transfer_submits may make the
 	// submission later, and gets asked for it by that number.
 	bool SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick,
-	                           uint64_t* number = nullptr);
+	                           uint64_t compute_tick, uint64_t* number = nullptr);
 	void                   CopyHostStores();
+	// Whether an image download or write-back over the range has yet to reach guest memory.
+	// Caller holds m_texture_cache.m_write_back_mutex.
+	[[nodiscard]] bool     HasImageDownloadOrWriteBack(uint64_t vaddr, uint64_t size) const;
 	// Stores downloaded bytes in guest memory, except those a host thread stored since.
 	void                   PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size);
 	void                   BackBdaPageTable(uint64_t offset, uint64_t size);
@@ -358,11 +398,12 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
-	RangeSet                                          m_gpu_modified_ranges;
+	GpuRanges                                         m_gpu_modified_ranges;
 	RangeSet                                          m_expected_unwritten; // See ExpectUnwritten.
 	uint64_t                                          m_wrong_parts = 0;
 	RangeSet                                          m_unstamped_writes;
 	HostStores                                        m_host_stores;
+	void (*m_before_host_store_hook)(uint64_t) = nullptr; // For tests.
 	GpuWriteTicks                                     m_write_ticks;
 	uint64_t                                          m_stores_window = UINT64_MAX; // Last copied in.
 	RangeSet                                          m_stored_pages; // Diagnostics, since the last GC.
@@ -386,6 +427,7 @@ private:
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	RangeSet                                          m_any_checked_color_metadata; // Of them all.
 	MemoryTracker                                     m_memory_tracker;
+	std::atomic<uint64_t>                             m_upload_seq {0};
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
 	RangeSet                                          m_faulted_pages; // Not yet closed again.

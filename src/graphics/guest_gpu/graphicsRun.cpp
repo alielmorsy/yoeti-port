@@ -37,6 +37,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
@@ -212,6 +216,7 @@ void GuestGpu::DispatchParallelBatch(std::vector<Submission>& batch) {
 	} else if (std::ranges::any_of(made_progress, [](uint8_t v) { return v != 0; })) {
 		m_pending_flush       = true;
 		m_pending_flush_queue = 0;
+		m_pending_flush_tick  = scheduler.CurrentTick();
 	}
 }
 
@@ -228,6 +233,15 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	PushCommand(std::move(command));
+}
+
+void GuestGpu::SendSignal(Common::UniqueFunction<void>&& command) {
+	Common::LockGuard lock(m_queue_mutex);
+	PushCommand(std::move(command));
+}
+
+void GuestGpu::PushCommand(Common::UniqueFunction<void>&& command) {
 	m_commands.push_back(std::move(command));
 	m_pending_commands.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
@@ -243,6 +257,7 @@ void GuestGpu::ProcessCommands() {
 			m_commands.pop_front();
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
+		const PerfDiag::GpuThreadScope serving(PerfDiag::GpuThreadTime::Request);
 		command();
 	}
 }
@@ -285,12 +300,59 @@ void GuestGpu::SendReadbackSync(std::function<bool(bool)>&& request) {
 		Common::LockGuard lock(m_queue_mutex);
 		std::erase(m_readbacks, shared);
 	});
+	// The GPU thread answers between two packets, mostly before this thread could sleep, and waking one costs
+	// it a system call. KYTY_REQUEST_SPIN=<us>, 0 sleeps at once.
+	static const auto spin = [] {
+		const char* env = std::getenv("KYTY_REQUEST_SPIN");
+		return std::chrono::microseconds(env == nullptr ? 20l : std::clamp(std::atol(env), 0l, 1000l));
+	}();
+	auto& stats = PerfDiag::GetStats();
+	stats.requests.fetch_add(1, std::memory_order_relaxed);
+	for (const auto end = std::chrono::steady_clock::now() + spin; std::chrono::steady_clock::now() < end;) {
+		if (shared->finished.try_acquire()) {
+			stats.requests_awake.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+#if defined(__x86_64__) || defined(_M_X64)
+		for (int i = 0; i < 8; ++i) _mm_pause();
+#endif
+	}
 	shared->finished.acquire();
 }
 
-void GuestGpu::SpinForReadback() {
+// KYTY_WATCH_LABELS=0: while every queue is stopped, their labels are only looked at after sleeps, which
+// Windows makes 1 ms long.
+static bool WatchesLabels() {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_WATCH_LABELS");
+		return env == nullptr || env[0] != '0';
+	}();
+	return enabled;
+}
+
+// Whether the label a queue is stopped at has its value. The packet itself looks again.
+static bool HasLabelValue(uint64_t address, uint64_t ref, uint64_t mask, uint32_t func, uint32_t size) {
+	if (LibKernel::Memory::NeedsGpuReadback(address, size)) {
+		return false; // Reading it could wait for the GPU.
+	}
+	uint64_t value = 0;
+	LibKernel::Memory::ReadGuestMemory(address, &value, size);
+	return TestWaitRegMemValue(value, ref, mask, func);
+}
+
+void GuestGpu::SpinForQueues() {
 	const auto end   = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
 	auto&      cache = m_renderer.GetBufferCache();
+	std::array<Pm4Execution::Wait, QueueCount> labels;
+	size_t                                     count = 0;
+	if (WatchesLabels()) {
+		Common::LockGuard lock(m_queue_mutex);
+		for (const auto& queue: m_queues) {
+			if (!queue.empty() && queue.front().execution.m_wait.size != 0) {
+				labels[count++] = queue.front().execution.m_wait;
+			}
+		}
+	}
 	while (!cache.FinishPolledReadbacks() && std::chrono::steady_clock::now() < end) {
 		{
 			Common::LockGuard lock(m_queue_mutex);
@@ -300,6 +362,16 @@ void GuestGpu::SpinForReadback() {
 				return;
 			}
 		}
+		if (std::ranges::any_of(std::span(labels).first(count), [](const auto& label) {
+			    return HasLabelValue(label.address, label.ref, label.mask, label.func, label.size);
+		    })) {
+			PerfDiag::GetStats().labels_seen.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+#if defined(__x86_64__) || defined(_M_X64)
+		// The other half of the core gets more of it.
+		for (int i = 0; i < 16; ++i) _mm_pause();
+#endif
 		std::this_thread::yield();
 	}
 }
@@ -637,15 +709,23 @@ void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(!m_accepting);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
+	WatchQueues();
 	m_work_available.Signal();
 }
 
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
+	while (m_processing || !m_commands.empty() || m_submission_count != 0 ||
+	       m_renderer.GetCommandScheduler().HoldsSignals()) {
 		m_idle.Wait(&m_queue_mutex);
 	}
+}
+
+static uint64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now() - start)
+	                                 .count());
 }
 
 void GuestGpu::ThreadRun(void* data) {
@@ -659,6 +739,7 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 #endif
 	g_gpu_state = gpu;
+	PerfDiag::t_counts_gpu_thread = true;
 	gpu->m_renderer.GetPageManager().CloseLateHere(true);
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -672,16 +753,19 @@ void GuestGpu::ThreadRun(void* data) {
 		bool                         should_stop       = false;
 		bool                         flush_before_wait = false;
 		uint32_t                     flush_queue       = 0;
+		uint64_t                     flush_tick        = 0;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				if (gpu->m_pending_flush) {
 					flush_before_wait = true;
 					flush_queue       = gpu->m_pending_flush_queue;
+					flush_tick        = gpu->m_pending_flush_tick;
 					break;
 				}
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
+				const PerfDiag::GpuThreadScope idle(PerfDiag::GpuThreadTime::NoList);
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 			}
 			if (flush_before_wait) {
@@ -709,23 +793,27 @@ void GuestGpu::ThreadRun(void* data) {
 					if (gpu->m_pending_flush) {
 						flush_before_wait = true;
 						flush_queue       = gpu->m_pending_flush_queue;
+						flush_tick        = gpu->m_pending_flush_tick;
 						gpu->m_processing = true;
 					} else {
 						gpu->m_processing = false;
-						const auto idle_since = std::chrono::steady_clock::now();
-						if (FastReadbackPolls() && gpu->m_renderer.GetBufferCache().HasPolledReadback()) {
+						const auto                     idle_since = std::chrono::steady_clock::now();
+						const PerfDiag::GpuThreadScope stopped(PerfDiag::GpuThreadTime::Stopped);
+						const bool watch = WatchesLabels() && idle_since < gpu->m_watch_until &&
+						                   std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
+							                   return !queue.empty() && queue.front().execution.m_wait.size != 0;
+						                   });
+						if (watch || (FastReadbackPolls() &&
+						              gpu->m_renderer.GetBufferCache().HasPolledReadback())) {
 							gpu->m_queue_mutex.Unlock();
-							gpu->SpinForReadback();
+							gpu->SpinForQueues();
 							gpu->m_queue_mutex.Lock();
 						} else {
 							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 							auto& stats = PerfDiag::GetStats();
 							stats.label_sleeps.fetch_add(1, std::memory_order_relaxed);
-							stats.label_sleep_ns.fetch_add(
-							    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-							                              std::chrono::steady_clock::now() - idle_since)
-							                              .count()),
-							    std::memory_order_relaxed);
+							stats.label_sleep_ns.fetch_add(NanosecondsSince(idle_since),
+							                               std::memory_order_relaxed);
 						}
 						for (auto& suspended: PerfDiag::GetWriteHistory().suspended) {
 							if (suspended.waiting == 0) continue;
@@ -795,7 +883,9 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
-				gpu->GetProcessor(flush_queue).BufferFlush();
+				if (gpu->m_renderer.GetCommandScheduler().CurrentTick() == flush_tick) {
+					gpu->GetProcessor(flush_queue).BufferFlush();
+				}
 				gpu->m_pending_flush = false;
 			}
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -814,6 +904,7 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const PerfDiag::GpuThreadScope serving(PerfDiag::GpuThreadTime::Request);
 				command();
 			}
 
@@ -833,6 +924,9 @@ void GuestGpu::ThreadRun(void* data) {
 		}();
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
+		if (complete || submission.execution.MadeProgress()) {
+			gpu->WatchQueues();
+		}
 		if (!complete) {
 			submission.blocked   = !g_yielded_to_compute;
 			g_yielded_to_compute = false;
@@ -855,6 +949,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
+	m_renderer.GetCommandScheduler().BeginList(submission.queue_id);
 	m_renderer.GetBufferCache().PublishHotCopies();
 
 	cp.BufferInit();
@@ -876,10 +971,16 @@ bool GuestGpu::Process(Submission& submission) {
 				m_renderer.GetPipelineCache().GetReadAhead()->End(complete);
 			}
 			if (submission.execution.MadeProgress()) {
-				if (m_renderer.GetCommandScheduler().CoalesceSubmitEnabled() && complete &&
-				    !cp.NeedsFlush()) {
+				const bool defer_complete =
+				    m_renderer.GetCommandScheduler().CoalesceSubmitEnabled() && complete;
+				const bool defer_switch =
+				    g_coalesce_queue_switch && !complete &&
+				    !submission.execution.IsAwaitingReadback() &&
+				    !m_renderer.GetCommandScheduler().RecordsCompute();
+				if ((defer_complete || defer_switch) && !cp.NeedsFlush()) {
 					m_pending_flush       = true;
 					m_pending_flush_queue = submission.queue_id;
+					m_pending_flush_tick  = m_renderer.GetCommandScheduler().CurrentTick();
 				} else {
 					cp.BufferFlush();
 					m_pending_flush = false;
@@ -996,6 +1097,17 @@ static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatche
 	}
 }
 
+// The packets whose memory writes are made here, at once, instead of by the GPU.
+static bool StoresFromProcessor(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_WRITE_DATA:
+		case Pm4::IT_COPY_DATA:
+		case Pm4::IT_DMA_DATA:
+		case Pm4::IT_MEM_SEMAPHORE: return true;
+		default: return false;
+	}
+}
+
 // Before a packet: closes the pages it could give the guest a signal for, and those it reads itself.
 void CommandProcessor::FinishCloses(const uint32_t* packet, uint32_t opcode) {
 	auto& pages = m_renderer.GetPageManager();
@@ -1056,12 +1168,7 @@ bool CommandProcessor::FindsReadyCompute() {
 	bool ready = false;
 	for (size_t i = 0; enabled && i < count; i++) {
 		const auto& [id, wait] = waits[i];
-		uint64_t value         = 0;
-		if (LibKernel::Memory::NeedsGpuReadback(wait.address, wait.size)) {
-			continue; // Reading it could wait for the GPU.
-		}
-		LibKernel::Memory::ReadGuestMemory(wait.address, &value, wait.size);
-		if (TestWaitRegMemValue(value, wait.ref, wait.mask, wait.func)) {
+		if (HasLabelValue(wait.address, wait.ref, wait.mask, wait.func, wait.size)) {
 			// Only this thread takes lists from the front.
 			Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 			g_gpu_state->m_queues[id].front().blocked = false;
@@ -1095,7 +1202,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
 		    execution.m_awaiting_since == std::chrono::steady_clock::time_point {} &&
 		    !IsAsyncComputeQueue() && g_gpu_state != nullptr && !noted &&
-		    CurrentBuffer().OpenPass() == 0) {
+		    GetScheduler().Buffer().OpenPass() == 0) {
 			packets_since_yield_check = 0;
 			if (FindsReadyCompute()) {
 				g_yielded_to_compute = true;
@@ -1153,8 +1260,30 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			RecordNotedDraws();
 			ProcessBetweenPackets();
 		}
+		if (m_stops_for_compute && StoresFromProcessor(opcode)) [[unlikely]] {
+			if (GetScheduler().ComputeBehind()) {
+				// After a CS_PARTIAL_FLUSH such a store tells the guest that the dispatches are done.
+				// The list can be tried again before that.
+				if (!std::exchange(m_resumes_after_compute, true)) {
+					GetScheduler().ResumeAfterCompute([this] {
+						m_resumes_after_compute = false;
+						const auto queue =
+						    IsAsyncComputeQueue() ? static_cast<size_t>(m_interrupt_event_id - 0x20 + 1) : 0u;
+						Common::LockGuard lock(g_gpu_state->m_queue_mutex);
+						if (auto& lists = g_gpu_state->m_queues[queue]; !lists.empty()) {
+							lists.front().blocked = false;
+						}
+					});
+				}
+				SuspendPm4();
+				return;
+			}
+			m_stops_for_compute = false;
+		}
 		FinishCloses(packet, opcode);
-		if (!g_cp_op_keeps_draw_window[opcode]) {
+		// A conditional branch reads memory, so the guest can signal with it that it stored something.
+		if (!g_cp_op_keeps_draw_window[opcode] ||
+		    (opcode == Pm4::IT_INDIRECT_BUFFER && KYTY_PM4_LEN(packet[0]) != 4u)) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 			PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
 		}
@@ -1297,10 +1426,13 @@ void CommandProcessor::RecordNotedDraws() {
 		read_ahead.GoTo(draw.place);
 		PerfDiag::g_cp_opcode = draw.opcode;
 		GetScheduler().BindRegisters(*draw.context, draw.user_config, draw.shaders);
+		if (const auto* following = g_fetch_ahead ? runs->Following() : nullptr) {
+			executor.FetchAhead(*following);
+		}
 		if (const auto* dispatch = std::get_if<DispatchArgs>(&draw.args)) {
 			GetScheduler().CountWork();
 			const auto& [x, y, z] = dispatch->groups;
-			executor.DispatchDirect(CurrentBuffer(), x, y, z, dispatch->mode, dispatch->async_compute,
+			executor.DispatchDirect(GetScheduler().Buffer(), x, y, z, dispatch->mode, dispatch->async_compute,
 			                        nullptr, &draw);
 			runs->Done();
 			continue;
@@ -1660,7 +1792,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	}
 	RecordNotedDraws();
 	DispatchWithInputs([&](std::vector<std::pair<uint64_t, uint64_t>>* missing) {
-		m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x,
+		m_renderer.GetRenderExecutor().DispatchDirect(GetScheduler().Buffer(), thread_group_x,
 		                                              thread_group_y, thread_group_z, mode,
 		                                              IsAsyncComputeQueue(), missing);
 	});
@@ -1754,10 +1886,36 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (data_sel == 0 && !interrupt) {
 		return;
 	}
+	// Dispatches on the card's compute queue run beside the work after them, so the guest learns of
+	// their end when it comes. Reading GDS waits for everything anyway.
+	const bool held = data_sel != 5 && GetScheduler().ComputeBehind();
+	if (held) [[unlikely]] {
+		// An interrupt also waits for the list's other work, as below.
+		m_needs_flush |= interrupt;
+		GetScheduler().AfterCompute([this, data_sel, address, data, interrupt, interrupt_context_id] {
+			StoreEndOfPipe(data_sel, address, data);
+			if (interrupt) {
+				m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
+			}
+		}, interrupt);
+		return;
+	}
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
+	StoreEndOfPipe(data_sel, address, data);
 
+	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
+	if (interrupt) {
+		m_needs_flush = true;
+		GetScheduler().DeferPriorityOperation(
+		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
+			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+		    });
+	}
+}
+
+void CommandProcessor::StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data) {
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
@@ -1789,20 +1947,15 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		}
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
 	}
-
-	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
-	if (interrupt) {
-		m_needs_flush = true;
-		GetScheduler().DeferPriorityOperation(
-		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
-			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
-	}
 }
 
 void CommandProcessor::WriteBackImages() {
 	// GPU-written images are copied back without holding any signal: a held signal exposes the host
 	// GPU's speed. Guest accesses to them wait for the copies.
+	// Dispatches on the compute queue write no images, so the copies do not wait for them.
+	// shortcut: copies in the tick of such dispatches still land with them; submit first if a game that
+	// needs image readbacks uses the compute queue.
+	const CommandScheduler::HoistScope hoist(GetScheduler());
 	if (m_renderer.GetTextureCache().WriteBackImages()) {
 		GetScheduler().Flush();
 	}
@@ -1823,7 +1976,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 	// barriers already order.
 	switch (event_type) {
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
-		case 0x00000007:
+		case 0x00000007: m_stops_for_compute = GetScheduler().ComputeBehind(); break;
 		case 0x0000000f:
 		case 0x00000010: break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,

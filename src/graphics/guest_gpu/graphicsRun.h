@@ -33,6 +33,8 @@ public:
 	void               Shutdown();
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
+	// The same for a signal that lists may wait for, also while the GPU shuts down.
+	void               SendSignal(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 	// Runs a readback request on the GPU thread and waits for it. A request can also run while the
 	// GPU thread waits for a copy inside a packet; it then gets true, may use nothing the packet
@@ -40,8 +42,9 @@ public:
 	void               SendReadbackSync(std::function<bool(bool)>&& request);
 	// GPU thread, inside a packet: runs the waiting readback requests that can run there.
 	void               ProcessReadbacks();
-	// Returns once a copy a queue is suspended for lands or other work arrives, at most after 1 ms.
-	void               SpinForReadback();
+	// Returns once a copy a queue is suspended for lands, a queue's label has its value or other work
+	// arrives, at most after 1 ms.
+	void               SpinForQueues();
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
@@ -49,7 +52,8 @@ public:
 	void SubmitFlipPreparation(uint64_t request_id);
 	// Insert an ordered graphics drain; only a previous suspend point can block the caller.
 	void SuspendPoint();
-	// Wait for guest command processing, including all compute queues (not native GPU completion).
+	// Wait for guest command processing, including all compute queues and the signals held back for them
+	// (not native GPU completion).
 	void              WaitForIdle();
 	[[nodiscard]] int GetFrameNum() const;
 
@@ -94,6 +98,10 @@ private:
 	};
 	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
 
+	void              WatchQueues() { // Under m_queue_mutex.
+		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+	}
+	void              PushCommand(Common::UniqueFunction<void>&& command); // Under m_queue_mutex.
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
@@ -114,12 +122,16 @@ private:
 	std::vector<std::shared_ptr<ReadbackRequest>>  m_readbacks; // Not yet done; also in m_commands.
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
+	// Until when a stop of all queues is watched instead of slept through: a while after the last
+	// progress or new list.
+	std::chrono::steady_clock::time_point          m_watch_until;
 	bool                                           m_processing          = false;
 	bool                                           m_accepting           = true;
 	bool                                           m_stopping            = false;
 	bool                                           m_shutdown_complete   = false;
 	bool                                           m_pending_flush       = false;
 	uint32_t                                       m_pending_flush_queue = 0;
+	uint64_t                                       m_pending_flush_tick  = 0;
 	std::binary_semaphore                          m_suspend_point_ready {1};
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;

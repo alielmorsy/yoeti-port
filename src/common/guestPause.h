@@ -150,6 +150,9 @@ public:
 	static constexpr uint64_t SUM_WORDS_PER_THREAD = 30'000;
 	// Small ones that are waited for one after the other. Hardly any takes this long alone.
 	static constexpr uint64_t THRESHOLD_NS = 500'000'000;
+	// Short grace before pausing on a large or combined compile, so 0 ms driver cache hits finish
+	// without pausing the guest.
+	static constexpr uint64_t IMMEDIATE_GRACE_NS = 25'000'000;
 
 	explicit AutoStall(Limits limits): m_limits(limits) {}
 
@@ -158,15 +161,21 @@ public:
 		m_compiles.push_back({id, words, waited, std::move(name)});
 		if (waited) {
 			m_stall.Begin(now);
+			m_waited_count++;
+			m_words += words;
+			CheckSum(now);
 		}
-		m_words += words;
-		CheckSum(now);
+		UpdateImmediate(now);
 	}
 	// Somebody waits for a draw pipeline after all.
 	void Await(uint64_t id, uint64_t now) {
 		if (const auto compile = Find(id); compile != m_compiles.end() && !compile->waited) {
 			compile->waited = true;
 			m_stall.Begin(now);
+			m_waited_count++;
+			m_words += compile->words;
+			CheckSum(now);
+			UpdateImmediate(now);
 		}
 	}
 	void End(uint64_t id, uint64_t now) {
@@ -175,17 +184,23 @@ public:
 			m_compiles.erase(compile);
 			if (waited) {
 				m_stall.End(now);
+				m_waited_count--;
+				m_words -= words;
+				CheckSum(now);
 			}
-			m_words -= words;
-			CheckSum(now);
+			UpdateImmediate(now);
 		}
 	}
 
 	[[nodiscard]] bool IsNew() const { return m_stall.IsNew(); }
 
-	// As CompileStall::NextChange; 0 for at once.
+	// As CompileStall::NextChange; IMMEDIATE_GRACE_NS after a large or combined compile starts.
 	[[nodiscard]] uint64_t NextChange(bool paused) const {
-		return !paused && (m_over_sum || Large() != nullptr) ? 0 : m_stall.NextChange(paused);
+		const auto stall_due = m_stall.NextChange(paused);
+		if (!paused && m_immediate_since != UINT64_MAX) {
+			return std::min(stall_due, m_immediate_since + IMMEDIATE_GRACE_NS);
+		}
+		return stall_due;
 	}
 
 	// What a pause that begins now is for.
@@ -194,7 +209,7 @@ public:
 			return large->name + "of " + std::to_string(large->words) + " words";
 		}
 		if (m_over_sum) {
-			return std::to_string(m_compiles.size()) + " compiles of " + std::to_string(m_words) +
+			return std::to_string(m_waited_count) + " compiles of " + std::to_string(m_words) +
 			       " words together";
 		}
 		return "small compiles one after the other";
@@ -224,7 +239,7 @@ private:
 	}
 	// Too much at once counts as one more that is waited for.
 	void CheckSum(uint64_t now) {
-		if (const bool over = m_words > m_limits.sum_words && m_compiles.size() > 1;
+		if (const bool over = m_words > m_limits.sum_words && m_waited_count > 1;
 		    over != m_over_sum) {
 			m_over_sum = over;
 			if (over) {
@@ -234,12 +249,23 @@ private:
 			}
 		}
 	}
+	void UpdateImmediate(uint64_t now) {
+		if (m_over_sum || Large() != nullptr) {
+			if (m_immediate_since == UINT64_MAX) {
+				m_immediate_since = now;
+			}
+		} else {
+			m_immediate_since = UINT64_MAX;
+		}
+	}
 
 	Limits               m_limits;
 	CompileStall         m_stall {THRESHOLD_NS};
 	std::vector<Compile> m_compiles;
-	uint64_t             m_words    = 0;
-	bool                 m_over_sum = false;
+	uint64_t             m_words           = 0;
+	uint32_t             m_waited_count    = 0;
+	bool                 m_over_sum        = false;
+	uint64_t             m_immediate_since = UINT64_MAX;
 };
 
 void Initialize();
@@ -274,6 +300,8 @@ void MarkGuestThread();
 void WaitWhilePaused();
 // How long the current pause has lasted; 0 while the guest runs.
 [[nodiscard]] uint64_t PausedForNs();
+// All pauses since the start, the current one included.
+[[nodiscard]] uint64_t PausedInAllNs();
 
 // Since the last call, with --auto-pause-on-compile.
 struct Counts {

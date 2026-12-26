@@ -1,5 +1,6 @@
 #include "common/hostException.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/gpuRanges.h"
 #include "graphics/host_gpu/hostStores.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -1509,6 +1510,13 @@ void TestClosedDirtyPages() {
   Release(memory);
 }
 
+// StorePast with nothing to store, as only the marks matter here.
+template <typename OnMarked = void (*)(uint64_t, uint64_t)>
+MemoryTracker::StorePastResult StorePast(MemoryTracker &tracker, uint64_t vaddr, uint64_t size,
+                                         OnMarked &&on_marked = [](uint64_t, uint64_t) {}) {
+  return tracker.StorePast(vaddr, size, [] { return true; }, on_marked);
+}
+
 void TestHostStores() {
   Libs::Graphics::HostStores stores;
   RangeSet written;
@@ -1585,17 +1593,222 @@ void TestStoresPastPages() {
   };
   Check(upload(0, false) == page_size && upload(0, false) == 0, "the page is not clean at first");
   g_protection_calls = 0;
-  Check(tracker.TryMarkRegionAsStored(address + 0x1d0, 16), "a closed page refused a store");
+  Check(StorePast(tracker, address + 0x1d0, 16) != MemoryTracker::StorePastResult::BlockedByGpu, "a closed page refused a store");
   Check(tracker.IsRegionCpuModified(address, 1), "the store would not be uploaded");
   Check(upload(0, false) == page_size && g_protection_calls == 0,
         "a store past the protection opened or closed its page");
   Check(upload(1, true) == page_size, "the second page is not uploaded before its GPU write");
-  Check(!tracker.TryMarkRegionAsStored(address + page_size, 16), "a GPU-written page took a store");
+  Check(StorePast(tracker, address + page_size, 16) == MemoryTracker::StorePastResult::BlockedByGpu, "a GPU-written page took a store");
   Check(!tracker.IsRegionCpuModified(address + page_size, 1),
         "a refused store left a GPU-written page dirty");
   tracker.UnmarkRegionAsGpuModified(address + page_size, page_size);
-  Check(tracker.TryMarkRegionAsStored(address + page_size, 16), "the page refuses stores for good");
+  Check(StorePast(tracker, address + page_size, 16) != MemoryTracker::StorePastResult::BlockedByGpu, "the page refuses stores for good");
   tracker.MarkRegionAsCpuModified(address, 4 * page_size);
+  Release(memory);
+}
+
+// The GPU thread marks the page of a store, reads its old bytes back and unmarks it, as soon as it
+// can once the bytes are stored. It must not get to it before the store is noted.
+void TestStorePastIsOneStep() {
+  using Result = MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  PageManager pages;
+  MemoryTracker tracker(pages);
+  std::atomic<int> bytes{1}, buffer{1};
+  const auto upload = [&](bool written) {
+    tracker.ForEachUploadRange(
+        page, page_size, written, [&](uint64_t, uint64_t) noexcept { buffer = bytes.load(); },
+        []() noexcept {});
+  };
+  upload(false);
+  std::atomic<bool> read_back{false};
+  std::thread gpu;
+  const auto result = tracker.StorePast(
+      page, 16,
+      [&] {
+        bytes = 2;
+        gpu = std::thread([&] {
+          upload(true);
+          bytes = buffer.load();
+          tracker.UnmarkRegionAsGpuModified(page, page_size);
+          read_back = true;
+        });
+        const auto start = std::chrono::steady_clock::now();
+        while (!read_back && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200)) {
+          std::this_thread::yield();
+        }
+        return true;
+      },
+      [](uint64_t, uint64_t) {});
+  gpu.join();
+  Check(result == Result::MarkedDirty && bytes == 2 && buffer == 2,
+        "a readback between a store and its mark put the old bytes back");
+  Check(tracker.StorePast(page, 16, [] { return false; }, [](uint64_t, uint64_t) {}) == Result::NotStored &&
+            !tracker.IsRegionCpuModified(page, 1),
+        "a store that failed was noted");
+  tracker.MarkRegionAsCpuModified(page, page_size);
+  Release(memory);
+}
+
+void TestStorePastEx() {
+  using Result = Libs::Graphics::MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(4 * page_size);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  Libs::Graphics::PageManager pages;
+  Libs::Graphics::MemoryTracker tracker(pages);
+  const auto upload = [&](uint64_t page, bool written) {
+    uint64_t bytes = 0;
+    tracker.ForEachUploadRange(
+        address + page * page_size, page_size, written,
+        [&](uint64_t, uint64_t size) noexcept { bytes += size; }, []() noexcept {});
+    return bytes;
+  };
+  Check(upload(0, false) == page_size, "page 0 did not start dirty");
+  Check(StorePast(tracker, address + 16, 32) == Result::MarkedDirty,
+        "clean closed page did not return MarkedDirty");
+  Check(StorePast(tracker, address + 64, 32) == Result::AlreadyDirty,
+        "already-dirty closed page did not return AlreadyDirty");
+  Check(pages.MaxWriteWatchers(address, page_size) == 1,
+        "single-owner closed page should have 1 write watcher");
+  pages.UpdatePageWatchers<true, false>(address, page_size);
+  Check(pages.MaxWriteWatchers(address, page_size) == 2,
+        "two write watchers were not reported as 2");
+  pages.UpdatePageWatchers<false, false>(address, page_size);
+  Check(upload(1, true) == page_size, "page 1 did not transition to GPU-dirty");
+  Check(StorePast(tracker, address + page_size, 16) == Result::BlockedByGpu,
+        "GPU-dirty page did not return BlockedByGpu");
+  // Multi-thread stress: store + TryMarkRegionAsStoredEx racing ForEachUploadRange.
+  std::atomic<uint64_t> data[4]{};
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    for (uint64_t i = 1; i <= 2000; ++i) {
+      data[0].store(i, std::memory_order_release);
+      (void)StorePast(tracker, address + 2 * page_size, 16);
+    }
+    stop.store(true, std::memory_order_release);
+  });
+  uint64_t last_seen = 0;
+  uint64_t uploaded_count = 0;
+  while (!stop.load(std::memory_order_acquire)) {
+    tracker.ForEachUploadRange(
+        address + 2 * page_size, page_size, false,
+        [&](uint64_t, uint64_t) noexcept {
+          last_seen = data[0].load(std::memory_order_acquire);
+          uploaded_count++;
+        },
+        []() noexcept {});
+  }
+  tracker.ForEachUploadRange(
+      address + 2 * page_size, page_size, false,
+      [&](uint64_t, uint64_t) noexcept {
+        last_seen = data[0].load(std::memory_order_acquire);
+        uploaded_count++;
+      },
+      []() noexcept {});
+  writer.join();
+  Check(last_seen == 2000 && uploaded_count != 0,
+        "concurrent TryMarkRegionAsStoredEx lost the final write");
+  tracker.UnmarkRegionAsGpuModified(address + page_size, page_size);
+  tracker.MarkRegionAsCpuModified(address, 4 * page_size);
+  Release(memory);
+}
+
+void TestStorePastExMissingAndOpen() {
+  using Result = Libs::Graphics::MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+  auto *memory = Allocate(region_size + 2 * page_size);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto border = Common::AlignUp(address + page_size, region_size);
+  const auto page0 = border - page_size; // Region 0
+  const auto page1 = border;             // Region 1
+  Libs::Graphics::PageManager pages;
+  Libs::Graphics::MemoryTracker tracker(pages);
+
+  // Fix 1: missing RegionManager must count as MarkedDirty, never AlreadyDirty.
+  Check(!tracker.HasRegion(page0), "fresh region should not exist yet");
+  Check(StorePast(tracker, page0, page_size) == Result::MarkedDirty,
+        "missing RegionManager must return MarkedDirty");
+
+  // Fix 1: open CPU-dirty page (m_cpu_dirty=1, m_closed=0) must return MarkedDirty.
+  Check(tracker.IsRegionCpuModified(page0, page_size) && tracker.HasRegion(page0),
+        "page0 should create RegionManager as CPU-dirty and open");
+  Check(StorePast(tracker, page0, page_size) == Result::MarkedDirty,
+        "open CPU-dirty page must return MarkedDirty");
+
+  // Fix 2b: a run crossing a 4 MiB region border that ends in BlockedByGpu must still queue
+  // the dirtied pages in the earlier region under manager->lock.
+  uint64_t uploaded0 = 0;
+  tracker.ForEachUploadRange(
+      page0, page_size, false,
+      [&](uint64_t, uint64_t size) noexcept { uploaded0 += size; }, []() noexcept {});
+  uint64_t uploaded1 = 0;
+  tracker.ForEachUploadRange(
+      page1, page_size, true,
+      [&](uint64_t, uint64_t size) noexcept { uploaded1 += size; }, []() noexcept {});
+  Check(uploaded0 == page_size && uploaded1 == page_size,
+        "border setup failed to upload page0 clean and mark page1 GPU-dirty");
+
+  Libs::Graphics::RangeSet queued;
+  std::mutex queued_mutex;
+  const auto result = StorePast(tracker,
+      page0, 2 * page_size, [&](uint64_t addr, uint64_t bytes) {
+        std::lock_guard lock(queued_mutex);
+        queued.Add(addr, bytes);
+      });
+  Check(result == Result::BlockedByGpu, "border run ending in GPU-dirty must return BlockedByGpu");
+  Check(!tracker.IsRegionCpuModified(page0, page_size) && queued.Empty(),
+        "a refused store marked or queued a page");
+  bool stored = false;
+  const auto store = [&] { return stored = true; };
+  Check(tracker.StorePast(page0, 2 * page_size, store, [](uint64_t, uint64_t) {}) == Result::BlockedByGpu &&
+            !stored,
+        "a store over a region border ran though one of its pages is GPU-written");
+
+  tracker.UnmarkRegionAsGpuModified(page1, page_size);
+  tracker.MarkRegionAsCpuModified(page0, 2 * page_size);
+  Release(memory);
+}
+
+void TestStorePastExTwoWriterRace() {
+  using Result = Libs::Graphics::MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(page_size);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  Libs::Graphics::PageManager pages;
+  Libs::Graphics::MemoryTracker tracker(pages);
+  uint64_t uploaded = 0;
+  tracker.ForEachUploadRange(
+      page, page_size, false,
+      [&](uint64_t, uint64_t size) noexcept { uploaded += size; }, []() noexcept {});
+  Check(uploaded == page_size, "two-writer setup failed to clean page");
+
+  Libs::Graphics::RangeSet queued;
+  std::mutex queued_mutex;
+  std::binary_semaphore start_b{0};
+  std::atomic<bool> b_saw_queued{false};
+  std::thread writer_b([&] {
+    start_b.acquire();
+    (void)StorePast(tracker, page, page_size, [&](uint64_t addr, uint64_t bytes) {
+      std::lock_guard lock(queued_mutex);
+      queued.Add(addr, bytes);
+    });
+    std::lock_guard lock(queued_mutex);
+    b_saw_queued.store(queued.Contains(page, page_size), std::memory_order_release);
+  });
+  (void)StorePast(tracker, page, page_size, [&](uint64_t addr, uint64_t bytes) {
+    start_b.release();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::lock_guard lock(queued_mutex);
+    queued.Add(addr, bytes);
+  });
+  writer_b.join();
+  Check(b_saw_queued.load(std::memory_order_acquire),
+        "second writer returned before the first writer queued BDA sync");
+  tracker.MarkRegionAsCpuModified(page, page_size);
   Release(memory);
 }
 
@@ -2101,6 +2314,60 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+void TestGpuRanges() {
+  using Libs::Graphics::GpuRanges;
+  using Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t base = 0x100000;
+  GpuRanges ranges;
+  ranges.Add(base + 0x100, 16);
+  bool read_called = false;
+  // Clean bytes beside GPU-written bytes on the same closed page succeed.
+  Check(ranges.Load(base + 0x200, 8, [](uint64_t) { return true; },
+                    [&] { read_called = true; return true; }) && read_called,
+        "GpuRanges: clean load beside GPU bytes failed");
+  // Overlapping bytes are rejected.
+  read_called = false;
+  Check(!ranges.Load(base + 0x108, 8, [](uint64_t) { return true; },
+                     [&] { read_called = true; return true; }) && !read_called,
+        "GpuRanges: overlapping load was accepted");
+  // Rule 2: a closed page with NO tracked range is rejected (download in progress).
+  read_called = false;
+  Check(!ranges.Load(base + TRACKER_PAGE_SIZE + 0x20, 4, [](uint64_t) { return true; },
+                     [&] { read_called = true; return true; }) && !read_called,
+        "GpuRanges: Rule 2 failed to reject closed page with no range");
+  // Invalid address-space crossing is rejected without crashing.
+  read_called = false;
+  Check(!ranges.Load(UINT64_MAX - 2, 8, [](uint64_t) { return false; },
+                     [&] { read_called = true; return true; }) && !read_called,
+        "GpuRanges: overflow range was accepted");
+  // Concurrent GPU Add/Subtract vs guest Load must never allow an overlapping or Rule-2-violating
+  // load. Remove base+0x100 first so no unrelated range keeps the page non-empty during Rule 2.
+  ranges.Subtract(base + 0x100, 16);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> saw_bad{false};
+  std::atomic<bool> page_closed{true};
+  std::thread gpu([&] {
+    for (uint32_t i = 0; i < 100000; ++i) {
+      ranges.Add(base + 0x400, 32);
+      ranges.Subtract(base + 0x400, 32);
+    }
+    stop.store(true, std::memory_order_release);
+  });
+  while (!stop.load(std::memory_order_acquire)) {
+    const bool ok = ranges.Load(
+        base + 0x400, 8, [&](uint64_t) { return page_closed.load(std::memory_order_relaxed); },
+        [&] {
+          // If page is closed and no range overlaps, Rule 2 should have rejected it.
+          saw_bad.store(true, std::memory_order_relaxed);
+          return true;
+        });
+    (void)ok;
+  }
+  gpu.join();
+  Check(!saw_bad.load(), "GpuRanges: concurrent load violated Rule 2");
+  std::puts("[host]    GpuRanges                                        ok");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -2111,6 +2378,7 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestGpuRanges();
   TestRangeSetModel();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
@@ -2134,6 +2402,10 @@ int main(int argc, char **argv) {
   TestHostStores();
   TestRepeatedFaults();
   TestStoresPastPages();
+  TestStorePastIsOneStep();
+  TestStorePastEx();
+  TestStorePastExMissingAndOpen();
+  TestStorePastExTwoWriterRace();
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();

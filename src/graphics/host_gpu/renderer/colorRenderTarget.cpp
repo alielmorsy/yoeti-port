@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -69,6 +70,10 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	}
 	if (m_context.GetResolveCache().FindColor(rt_slot, rt, exact_format, r)) {
 		BindRenderTarget(r.image_id);
+		return;
+	}
+	if (!GuestRange {rt.base.addr, 1}.Valid()) [[unlikely]] {
+		ReportBadTarget("color target", rt_slot, {rt.base.addr, 0}, std::as_bytes(std::span {&rt, 1}));
 		return;
 	}
 	const auto samples = render_sample_count(rt.attrib.num_fragments);
@@ -215,7 +220,9 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	}
 	desc.info.UpdateSize();
 	if (!desc.info.data.Valid()) {
-		EXIT("render-target backing range is invalid\n");
+		ReportBadTarget("color target", rt_slot, desc.info.data, std::as_bytes(std::span {&rt, 1}));
+		r = {.target_slot = rt_slot};
+		return;
 	}
 	const bool has_dcc        = rt.info.dcc_compression_enable && rt.dcc_addr.addr != 0;
 	const bool has_cmask      = !rt.info.dcc_compression_enable && rt.info.cmask_fast_clear_enable &&

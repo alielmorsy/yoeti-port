@@ -1,0 +1,13 @@
+#version 450
+
+// A walk whose every load waits for the one before it. One group of it leaves the GPU nearly empty.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0, std430) buffer Words { uint words[]; }; // 65536 to read, 1024 to write.
+layout(push_constant) uniform Push { uint steps; };
+
+void main() {
+	uint at = gl_GlobalInvocationID.x * 97u + gl_GlobalInvocationID.y * 193u;
+	for (uint i = 0u; i < steps; ++i) at = at * 61u + 17u + words[at & 0xffffu];
+	words[0x10000u + (gl_GlobalInvocationID.x & 1023u)] = at;
+}

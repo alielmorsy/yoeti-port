@@ -7080,6 +7080,190 @@ void TestGpuSelectedBufferRecords() {
              "not a valid runtime value", "split dynamic descriptor offsets lost independent U32 wrapping");
 }
 
+// Tiles that name a row of a table, whose rows are all offered: an image for writing at +0 and a buffer
+// for writing at +0x20, and the same of a second table. A tile may name a row that is not there.
+void TestOfferedRows() {
+  namespace Prospero = Libs::Graphics::Prospero;
+  constexpr uint32_t Stride = 48u, Tiles = 0x100u, Table = 0x400u, Other = 0x1000u;
+  Fixture f;
+  const auto buffer = [&](uint32_t first) {
+    return f.Buffer({f.UserData(first), f.UserData(first + 1u), f.UserData(first + 2u), f.UserData(first + 3u)});
+  };
+  const auto group = f.Emit(ValueOpcode::GetBuiltin,
+                            {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
+  const auto row = f.Emit(ValueOpcode::ReadConstBuffer,
+                          {buffer(4u), f.Emit(ValueOpcode::IMul32, {group, Value(12u)})},
+                          f.AddMemory({.kind = ResourceKind::ScalarBuffer}, 0x10u));
+  const auto offset = f.Emit(ValueOpcode::IMul32, {row, Value(Stride)});
+  const auto read = [&](Value table, uint32_t at, auto &words) {
+    for (uint32_t word = 0; word < words.size(); ++word)
+      words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+                           f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = at + word * 4u}, 0x20u));
+  };
+  for (const uint32_t first : {0u, 8u}) {
+    const auto table = buffer(first);
+    std::array<Value, 8> image;
+    std::array<Value, 4> stores;
+    read(table, 0u, image);
+    read(table, 0x20u, stores);
+    MemoryInfo write;
+    write.kind = ResourceKind::Image;
+    write.image_dimension = Decoder::ImageDimension::Dim2D;
+    f.Emit(ValueOpcode::ImageWrite,
+           {f.Image(image), f.ImageAddress(),
+            f.Emit(ValueOpcode::CompositeConstructU32x4, {Value(1u), Value(2u), Value(3u), Value(4u)}), Value(true)},
+           f.AddMemory(write, 0x30u + first));
+    f.Emit(ValueOpcode::StoreBufferU8,
+           {f.Buffer(stores), f.Emit(ValueOpcode::LaneId), Value(0u), Value(0u), Value(uint8_t{42u}), Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer, .data_bits = 8u, .idxen = true}, 0x40u + first));
+  }
+  f.PlanAndTrack();
+  auto plan = ExtractResourcePlan(f.program);
+  const auto roots = [&](const auto &resources) {
+    std::vector<uint32_t> found;
+    for (uint32_t i = 0; i < resources.size(); ++i) {
+      const auto &source = plan.descriptor_sources[resources[i].source];
+      if (!source.indirect_descriptor) continue;
+      Check(source.indirect_descriptor->workgroup_axis == 0u && plan.selector_groups[resources[i].source] == 0u,
+            "a table does not take its rows from the tiles");
+      found.push_back(i);
+    }
+    Check(found.size() == 2u, "a table was not found");
+    return found;
+  };
+  const auto images = roots(plan.info.images), buffers = roots(plan.info.buffers);
+
+  LinearTestMemory memory;
+  memory.words.assign(0x2000u / 4u, 0u);
+  const auto at = [&](uint32_t address) { return memory.words.begin() + address / 4u; };
+  const auto fill = [&](uint32_t table, uint32_t first, uint32_t rows, bool equal) {
+    for (uint32_t i = 0; i < rows; ++i) {
+      const auto n = first + (equal ? 0u : i);
+      std::ranges::copy(std::array{0x4000u + n * 0x10u, uint32_t(Prospero::BufferFormat::k32Float) << 20u, 0u,
+                                   uint32_t(Prospero::ImageType::kColor2D) << 28u | Libs::Graphics::DstSel(4, 0, 0, 1),
+                                   0u, 0u, 0u, 0u}, at(table + i * Stride));
+      std::ranges::copy(std::array{0x500000u + n * 0x1000u, 1u << 16u, 16u, 0x5204u}, at(table + i * Stride + 0x20u));
+    }
+  };
+  std::array<uint32_t, 12> user_data{uint32_t(memory.base) + Table, Stride << 16u, 0u, 0x5204u,
+                                     uint32_t(memory.base) + Tiles, 12u << 16u, 16u, 0x5204u,
+                                     uint32_t(memory.base) + Other, Stride << 16u, 0u, 0x5204u};
+  static uint64_t texture;
+  texture = 0u;
+  memory.watched_address = memory.base; // The number of tiles.
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory, .indirect_args_address = memory.base,
+      .can_bind_unreached = +[](uint64_t address, uint64_t size, bool written) {
+        return !written || texture < address || texture >= address + size;
+      }};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto materialize = [&](uint32_t rows, uint32_t others) {
+    user_data[2] = rows;
+    user_data[10] = others;
+    memory.watched_reads = 0u;
+    return MaterializeResources(plan, runtime, snapshot, specialization);
+  };
+  const auto read_tiles = [&] {
+    return memory.watched_reads != 0u ||
+           std::ranges::any_of(snapshot.specialization_reads, [&](const auto &range) {
+             return range.first < memory.base + Tiles + 0x100u && memory.base < range.first + range.second;
+           });
+  };
+  // The first word of what the emitted code selects: a missing key takes nothing from a table of buffers
+  // and the root of one of images, and without a table every key takes the root.
+  const auto select = [&](const auto &shapes, const auto &descriptors, uint32_t root, uint32_t key, bool image) {
+    const auto &shape = shapes[root];
+    if (shape.indirect_root != root) return descriptors[root].dwords[0];
+    const auto *map = snapshot.flattened_srt.data() + shape.indirect_mapping_offset;
+    for (uint32_t i = 0; i < map[0]; ++i) {
+      if (map[1u + i * 2u] != key) continue;
+      auto ordinal = map[2u + i * 2u];
+      for (uint32_t child = root; child < shapes.size(); ++child)
+        if (shapes[child].indirect_root == root && ordinal-- == 0u) return descriptors[child].dwords[0];
+      throw std::runtime_error("a key has no entry");
+    }
+    return image ? descriptors[root].dwords[0] : 0u;
+  };
+  const auto selects = [&](uint32_t table, uint32_t key) {
+    return std::pair{select(specialization.images, snapshot.images, images[table], key, true),
+                     select(specialization.buffers, snapshot.buffers, buffers[table], key, false)};
+  };
+  const auto hash = std::exchange(plan.shader_hash, 0u);
+  const auto mode = std::exchange(g_full_row_mode, 1);
+  *at(0u) = *at(4u) = *at(8u) = 1u;
+  for (const auto shader : g_full_row_shaders) {
+    plan.shader_hash = shader;
+    auto &stats = *FullRows(shader);
+    for (const auto [rows, equal] : {std::pair{0u, false}, std::pair{1u, false}, std::pair{2u, true},
+                                     std::pair{3u, false}, std::pair{32u, false}}) {
+      fill(Table, 0u, rows, equal);
+      fill(Other, 0x40u, rows, equal);
+      const auto offered = stats.offered.load(), empty = stats.empty.load(), written = stats.written.load();
+      Check(materialize(rows, rows) && !read_tiles(), "a table whose rows can be offered read the tiles");
+      for (uint32_t table = 0; table < 2u; ++table) {
+        for (uint32_t key = 0; key < rows; ++key) {
+          const auto n = table * 0x40u + (equal ? 0u : key);
+          Check(selects(table, key) == std::pair{0x4000u + n * 0x10u, 0x500000u + n * 0x1000u},
+                "an offered row differs from its table");
+        }
+        for (const uint32_t key : {rows, rows + 1u, UINT32_MAX}) {
+          Check(selects(table, key).second == 0u, "a row past the table selects a buffer");
+          Check(selects(table, key).first == 0u, "a row past the table selects an image");
+        }
+      }
+      Check(stats.offered == offered + 1u && stats.empty == empty + (rows == 0u ? 1u : 0u) &&
+                stats.written == written + 2u * (equal ? 1u : rows),
+            "the offered rows were not counted");
+    }
+    if (shader != g_full_row_shaders[0]) continue;
+    // A descriptor of zeros has no rows either.
+    const auto strides = std::exchange(user_data[1], 0u);
+    Check(materialize(0u, 0u) && !read_tiles() && selects(0u, 0u) == std::pair{0u, 0u},
+          "a table that is not there read the tiles");
+    user_data[1] = strides;
+  }
+  // One tile, of the first row. What cannot be offered reads it, and binds only that.
+  plan.shader_hash = g_full_row_shaders[1];
+  auto &stats = *FullRows(plan.shader_hash);
+  const auto falls_back = [&](uint32_t rows, uint32_t others, FullRowStats::Refusal reason) {
+    const auto refused = stats.refused[reason].load(), offered = stats.offered.load();
+    return materialize(rows, others) && read_tiles() && memory.watched_reads == 1u &&
+           stats.refused[reason] == refused + 1u && stats.offered == offered &&
+           selects(0u, 0u) == std::pair{0x4000u, 0x500000u} && snapshot.buffers.size() == plan.info.buffers.size();
+  };
+  Check(falls_back(3u, 2u, FullRowStats::Group) && falls_back(2u, 3u, FullRowStats::Group) &&
+            falls_back(3u, 0u, FullRowStats::Group),
+        "tables of one group with other rows were offered");
+  Check(falls_back(33u, 33u, FullRowStats::Table), "too many rows were offered");
+  texture = 0x501000u;
+  Check(falls_back(3u, 3u, FullRowStats::Texture), "a row for writing on a texture was offered");
+  texture = 0u;
+  Check(materialize(3u, 3u) && !read_tiles(), "a refusal lasts");
+  // The guest's faults on what was offered for writing.
+  const auto faults = stats.faults.load();
+  NoteFullRowFault(0x542000u, 0x1000u);
+  NoteFullRowFault(0x600000u, 0x1000u);
+  Check(stats.faults == faults + 1u, "a fault was missed or counted elsewhere");
+  // Off, the tiles tell. In the check mode they are read as well, and a row past the table is told of.
+  g_full_row_mode = 0;
+  Check(materialize(3u, 3u) && read_tiles() && snapshot.buffers.size() == plan.info.buffers.size() &&
+            selects(0u, 0u) == std::pair{0x4000u, 0x500000u}, "rows were offered though that is off");
+  g_full_row_mode = 2;
+  const auto wrong = g_full_selector.wrong.load(), compared = g_full_selector.compared.load();
+  Check(materialize(3u, 3u) && read_tiles() && g_full_selector.wrong == wrong &&
+            g_full_selector.compared == compared + 4u, "a tile's row was not compared");
+  *at(0u) = 0u;
+  Check(materialize(0u, 0u) && g_full_selector.wrong == wrong, "no tile selects a row of no rows");
+  *at(0u) = 1u;
+  Check(materialize(0u, 0u) && g_full_selector.wrong == wrong + 1u && selects(0u, 0u) == std::pair{0u, 0u},
+        "a tile that names a row of a table without rows was not told of");
+  *at(Tiles) = 3u;
+  Check(materialize(3u, 3u) && g_full_selector.wrong == wrong + 2u, "a row past the table was not told of");
+  g_full_row_mode = mode;
+  plan.shader_hash = hash;
+}
+
 void TestWorkgroupSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   auto fixture = MakeBufferRecordFixture(1u, false, true, 0u, false, true);
@@ -7269,7 +7453,8 @@ void TestWorkgroupSelectedBufferRecords() {
     set_mask(UINT32_MAX);
     Check(reads_selectors(), "a table of any number of keys was offered");
     // One shader selects a row of the table, so its descriptor tells how many keys there are.
-    plan.shader_hash = g_full_row_shader;
+    plan.shader_hash = g_full_row_shaders[0];
+    const auto row_mode = std::exchange(g_full_row_mode, 1);
     Check(materialize() && memory.watched_reads == 0u &&
               std::ranges::none_of(snapshot.specialization_reads,
                                    [&](const auto &read) { return read.first >= memory.base + selector; }),
@@ -7292,6 +7477,7 @@ void TestWorkgroupSelectedBufferRecords() {
     Check(materialize() && memory.watched_reads == 1u, "a table of rows of another size was offered");
     user_data[1] = 192u << 16u;
     user_data[2] = 6u;
+    g_full_row_mode = row_mode;
     set_mask(7u);
     plan.shader_hash = hash;
     Check(reads_selectors(), "tables of another shader were offered");
@@ -9853,12 +10039,6 @@ void TestMalformedMemoryKindsRejected() {
 } // namespace
 
 int main() {
-  // Off by default, read once.
-#ifdef _WIN32
-  _putenv_s("KYTY_FULL_ROWS", "1");
-#else
-  setenv("KYTY_FULL_ROWS", "1", 1);
-#endif
   try {
     const auto Run = [](const char *name, auto test) {
       try {
@@ -9913,6 +10093,7 @@ int main() {
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
+    Run("offered table rows", TestOfferedRows);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);

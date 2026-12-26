@@ -251,6 +251,9 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
+	if (image_clear) {
+		PerfDiag::GetStats().image_fills_consumed.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (!image_clear) {
 		// CPU fills invalidate overlapping cached images. Preserve the native dispatch for
 		// partial or ambiguous image backings, including pooled metadata aliases.
@@ -273,18 +276,76 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	return true;
 }
 
+uint64_t g_fill_shader = 0x444dcb1ad39517daull;
+
+namespace {
+
+struct ImageFill {
+	uint64_t address    = 0;
+	uint64_t size       = 0;
+	uint64_t value      = 0;
+	uint32_t head_bytes = 0;
+};
+
+} // namespace
+
+// What a dispatch of Ghost of Yotei's clear shader leaves in memory: thread i stores s[4..7] as element i
+// of the buffer in s[0..3]. The elements follow each other or begin the 256-byte blocks of a DCC surface.
+static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& input,
+                                                 const uint32_t (&groups)[3], uint32_t mode) {
+	const auto& resources = *input.stage.resources;
+	if (input.stage.module->info.shader_hash != g_fill_shader || g_image_fills == 0 ||
+	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
+		return {};
+	}
+	const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
+	const auto* v          = &resources.user_data[4];
+	uint32_t    words      = 0;
+	uint64_t    value      = v[0] | (uint64_t {v[1]} << 32u);
+	switch (descriptor.Format()) {
+		case Prospero::BufferFormat::k32UInt:
+			words = 1;
+			value = v[0] | (uint64_t {v[0]} << 32u);
+			break;
+		case Prospero::BufferFormat::k32_32UInt: words = 2; break;
+		case Prospero::BufferFormat::k32_32_32_32UInt:
+			words = 4;
+			if (v[0] != v[2] || v[1] != v[3]) return {};
+			break;
+		default: return {};
+	}
+	const auto     stored  = (1u << (3u * words)) - 1u; // The selectors of the stored components.
+	const bool     heads   = descriptor.Stride() == 256u && words != 4u;
+	const uint64_t threads = input.dispatch_thread_dimensions
+	                             ? groups[0]
+	                             : uint64_t {groups[0]} * input.threads_num[0];
+	if ((!heads && descriptor.Stride() != words * sizeof(uint32_t)) || descriptor.Type() != 0 ||
+	    (descriptor.DstSelXYZW() & stored) != (0xfacu & stored) || descriptor.SwizzleEnabled() ||
+	    descriptor.IndexStride() != 0 || descriptor.AddTid() || descriptor.OutOfBounds() == 3 ||
+	    descriptor.Base48() == 0 || input.threads_num[1] != 1 || input.threads_num[2] != 1 ||
+	    groups[1] != 1 || groups[2] != 1 || threads < descriptor.NumRecords() ||
+	    mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
+		return {};
+	}
+	return ImageFill {descriptor.Base48(), descriptor.GetSize(), value, heads ? words * 4u : 0u};
+}
+
 // The clear shader of Ghost of Yotei ran as a dispatch although an image begins at its address, which is
 // then detiled and uploaded again at its next use. Tells once per address what kept it from a clear.
 static void ReportMissedImageClear(TextureCache& cache, const ShaderComputeInputInfo& input,
                                    const uint32_t (&groups)[3], uint32_t mode) {
 	const auto& resources = *input.stage.resources;
 	static std::vector<uint64_t> reported; // GPU thread.
-	if (input.stage.module->info.shader_hash != 0x444dcb1ad39517daull || reported.size() >= 24u ||
-	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
+	if (input.stage.module->info.shader_hash != g_fill_shader || resources.buffers.size() != 1u ||
+	    resources.user_data.size() < 8u) [[likely]] {
 		return;
 	}
 	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
-	if (descriptor.Base48() == 0 || descriptor.GetSize() == 0 ||
+	if (descriptor.Base48() != 0 && descriptor.GetSize() != 0 &&
+	    cache.IsRegionRegistered(descriptor.Base48(), descriptor.GetSize())) {
+		PerfDiag::GetStats().image_fills_other.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (reported.size() >= 24u || descriptor.Base48() == 0 || descriptor.GetSize() == 0 ||
 	    std::ranges::find(reported, descriptor.Base48()) != reported.end()) {
 		return;
 	}
@@ -365,22 +426,50 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	bindings.shared_memory = {storage.Handle(), 0, size};
 }
 
-uint64_t g_full_writer = 0x1392aec03918cff7ull;
+uint64_t g_full_writer       = 0x1392aec03918cff7ull;
+uint64_t g_extra_full_writer = 0x79fc81df74070d1bull;
 
-// Marks the images g_full_writer's dispatch covers.
+// Marks the images g_full_writer's or g_extra_full_writer's dispatch covers.
 static void FindOverwrittenImages(TextureCache& cache, const ShaderComputeInputInfo& input,
                                   PreparedBindings& bindings) {
-	const auto& program = input.stage.module->info;
-	if (program.shader_hash != g_full_writer) [[likely]] return;
+	const auto& program  = input.stage.module->info;
+	const bool  is_extra = program.shader_hash == g_extra_full_writer;
+	if (program.shader_hash != g_full_writer && !(is_extra && g_full_writers != 0)) [[likely]] {
+		return;
+	}
 	const auto threads = [&](uint32_t axis) {
 		return input.dispatch_thread_dimensions
 		           ? input.dispatch_threads_num[axis]
 		           : input.workgroup_counts[axis] * input.threads_num[axis];
 	};
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
-		auto& binding = bindings.images[i];
-		if (!program.info.images[i].written || !binding.image_id) continue;
-		const auto& info         = cache.GetImage(binding.image_id).info;
+		auto&       binding = bindings.images[i];
+		const auto& res     = program.info.images[i];
+		if (!res.written || !binding.image_id) continue;
+		const auto& info = cache.GetImage(binding.image_id).info;
+		if (is_extra) {
+			const bool safe_res = !res.read && !res.atomic;
+			const bool covered  = safe_res && info.resources == ImageSubresources {1, 1} &&
+			                      !info.IsVolume() && !info.HasMetadata() && !info.IsDepth() &&
+			                      info.samples == 1 && info.extent == binding.desc.info.extent &&
+			                      threads(0) >= info.extent.width &&
+			                      threads(1) >= info.extent.height;
+			if (g_full_writers == 2) {
+				static std::atomic<uint32_t> warned {0};
+				if (!covered && warned.fetch_add(1, std::memory_order_relaxed) < 8) {
+					std::fprintf(stderr,
+					             "KYTY_FULL_WRITERS: shader 0x%016" PRIx64
+					             " did not cover image 0x%" PRIx64 " (%ux%u, threads %ux%u, "
+					             "read=%d atomic=%d meta=%d depth=%d vol=%d samples=%u)\n",
+					             program.shader_hash, info.data.address, info.extent.width,
+					             info.extent.height, threads(0), threads(1), res.read, res.atomic,
+					             info.HasMetadata(), info.IsDepth(), info.IsVolume(), info.samples);
+				}
+				continue;
+			}
+			binding.desc.overwritten = covered;
+			continue;
+		}
 		binding.desc.overwritten = info.resources == ImageSubresources {1, 1} && !info.IsVolume() &&
 		                           !info.HasMetadata() && !info.IsDepth() &&
 		                           info.extent == binding.desc.info.extent &&
@@ -440,6 +529,27 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 		}
 	}
 	return &access;
+}
+
+// Whether the dispatch goes to the card's compute queue, where work of the graphics queue runs beside it.
+// What orders the two (see CommandScheduler) covers only shaders that work on buffers, as those listed do.
+// Others in the guest's async compute queues stay on the graphics queue.
+static bool RunsOnComputeQueue(RenderContext& context, const ShaderComputeInputInfo& input,
+                               uint32_t mode) {
+	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+	if (!context.GetGraphics().async_compute || !input.async_compute) [[likely]] {
+		return false;
+	}
+	const auto& program = input.stage.module->info;
+	const auto& info    = program.info;
+	return std::ranges::find(g_async_compute_shaders, program.shader_hash) !=
+	           g_async_compute_shaders.end() &&
+	       context.GetCommandScheduler().UsesComputeQueue() && ComputeOverlapLevel() == 2 &&
+	       !GpuTimer::ProfileEnabled() && info.images.empty() && !info.uses_image_heap &&
+	       !info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) == 0 &&
+	       !program.has_address_writes &&
+	       program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] == 0 &&
+	       program.bindings.ray_query_dword == ShaderRecompiler::IR::PushData::NoStart;
 }
 
 void SetDispatchCounts(ShaderComputeInputInfo& input, const HW::ComputeShaderInfo& regs,
@@ -566,8 +676,20 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ShaderBufferResource fill {};
 	uint32_t             fill_value = 0;
 	uint64_t             fill_size  = 0;
+	std::optional<ImageFill> image_fill;
+	const uint32_t           groups[] {thread_group_x, thread_group_y, thread_group_z};
+	auto&      scheduler = m_context.GetCommandScheduler();
+	const bool async     = RunsOnComputeQueue(m_context, input_info, mode);
+	if (!async) [[likely]] {
+		(void)scheduler.Current(); // Waits if dispatches of this guest queue run on the compute queue.
+	}
+	std::optional<CommandScheduler::HoistScope> prepares;
+	if (async) [[unlikely]] {
+		prepares.emplace(scheduler, true);
+		(void)scheduler.OpenCompute();
+	}
 	// A count only the GPU knows may be zero, and then the shader writes nothing.
-	if (resources.specialization_reads.empty() &&
+	if (!async && resources.specialization_reads.empty() &&
 	    !ShaderRecompiler::IR::LastWalkAssumedNonzero()) {
 		if (TryConsumeComputeMetaClear(input_info, buffer) ||
 		    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
@@ -575,8 +697,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			ResetBindings();
 			return;
 		}
-		ReportMissedImageClear(m_context.GetTextureCache(), input_info,
-		                       {thread_group_x, thread_group_y, thread_group_z}, mode);
+		image_fill = ResolveImageFill(input_info, groups, mode);
 		// Left to the GPU, such as over an image; noted below, as its own binding is a write too.
 		(void)ResolveComputeBufferFill(input_info, thread_group_x, thread_group_y, thread_group_z,
 		                               mode, fill, fill_value, fill_size);
@@ -606,7 +727,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
-		buffer.PrepareComputeBda();
+		(async ? scheduler.ComputeState() : buffer).PrepareComputeBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	if (program.info.uses_image_heap) {
@@ -617,17 +738,19 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
-	const auto vk_buffer = buffer.Native();
-	const auto* access   = DescribeAccess(input_info, bindings, mode);
+	// The preparation can submit, for a new buffer for example.
+	auto&       target    = async ? scheduler.OpenCompute() : buffer;
+	const auto  vk_buffer = target.Native();
+	const auto* access    = DescribeAccess(input_info, bindings, mode);
 	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
 	const bool storage_writes =
 	    HasStorageWrites(input_info, bindings) || (access && access->gds);
-	const bool joins     = buffer.JoinsCompute(access, storage_writes);
+	const bool joins     = target.JoinsCompute(access, storage_writes);
 	bindings.gds_ordered = !joins;
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	CommitBindings(target, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	buffer.BeginCompute(access, storage_writes, joins);
-	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
+	target.BeginCompute(access, storage_writes, joins);
+	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(program.shader_hash, true);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -722,8 +845,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                        [](const auto& r) { return r.written || r.atomic; }) ||
 	    std::ranges::any_of(program.info.images,
 	                        [](const auto& r) { return r.written || r.atomic; });
-	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
-	buffer.EndCompute(access, writes_memory, false);
+	if (!async) [[likely]] {
+		scheduler.GetGpuTimer().EndSpan(span);
+	} else {
+		PerfDiag::GetStats().async_dispatches.fetch_add(1, std::memory_order_relaxed);
+	}
+	target.EndCompute(access, writes_memory, false);
 	FinishDepthWrites();
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
@@ -733,6 +860,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		    *masked == HtileFill::Expand ? 0xfu : (keeps_stencil ? 0x300u : 0u), false, keeps_stencil);
 	} else if (fill_size != 0) {
 		m_context.GetTextureCache().NoteMetaFill(fill.Base48(), fill_size, fill_value, false);
+	}
+	// After the binding, which had the images take this for any write.
+	if (!image_fill || !m_context.GetTextureCache().NoteImageFill(image_fill->address, image_fill->size,
+	                                                              image_fill->value,
+	                                                              image_fill->head_bytes)) [[likely]] {
+		ReportMissedImageClear(m_context.GetTextureCache(), input_info, groups, mode);
 	}
 	ResetBindings();
 }
@@ -887,6 +1020,13 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const bool storage_writes =
 	    HasStorageWrites(input_info, bindings) || (access && access->gds);
 	const bool joins     = buffer.JoinsCompute(access, storage_writes);
+	// Only counts: would the dispatch join without what it writes?
+	if (auto* rows = joins || access == nullptr ? nullptr : ShaderRecompiler::IR::FullRows(program.shader_hash))
+	    [[unlikely]] {
+		auto writes = std::exchange(access->writes, {});
+		if (buffer.JoinsCompute(access, storage_writes)) rows->barriers.fetch_add(1, std::memory_order_relaxed);
+		access->writes = std::move(writes);
+	}
 	bindings.gds_ordered = !joins;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});

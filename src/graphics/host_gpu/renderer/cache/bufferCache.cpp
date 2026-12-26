@@ -132,6 +132,8 @@ void BufferCache::Unregister(BufferId id) {
 
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
+	// Dispatches on the compute queue may read by address through the table.
+	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
 	auto& buffer = m_slot_buffers[id];
 	m_page_table_changes++;
 	PageTable::PageRange pages {};
@@ -287,6 +289,8 @@ uint64_t BufferCache::CurrentTick() const {
 	return m_scheduler.CurrentTick();
 }
 
+// shortcut: while the compute queue runs, writes the graphics queue has finished since wait too, and
+// threads that read them copy on their own; give each page its own tick if that shows in the waits.
 uint64_t BufferCache::HotCopyLimit(bool refresh) {
 	if (!GraphicContext::FinishedCopiesFirst()) {
 		return m_scheduler.CurrentTick();
@@ -357,7 +361,8 @@ void BufferCache::PublishHotCopies() {
 			std::scoped_lock lock {m_texture_cache.m_write_back_mutex};
 			if (std::ranges::any_of(m_texture_cache.m_image_downloads, [&](const auto& download) {
 				    return download.range.address < transfer.start + transfer.size &&
-				           transfer.start < download.range.End() && !m_scheduler.IsFree(download.tick);
+				           transfer.start < download.range.End() &&
+				           !m_scheduler.IsFinished(download.tick);
 			    })) {
 				return false;
 			}
@@ -388,7 +393,19 @@ uint64_t BufferCache::PendingWriteTick(uint64_t vaddr, uint64_t size) {
 		if (batch->tick <= known) {
 			break;
 		}
-		if (batch->ranges.Intersects(vaddr, size)) {
+		if (batch->ranges.Intersects(vaddr, size) &&
+		    !m_scheduler.GetMasterSemaphore().IsFinished(batch->tick)) {
+			return batch->tick;
+		}
+	}
+	return 0;
+}
+
+uint64_t BufferCache::PendingComputeTick(uint64_t vaddr, uint64_t size) const {
+	const auto& master = m_scheduler.GetMasterSemaphore();
+	const auto  known  = master.KnownGpuTick();
+	for (auto batch = m_write_log.rbegin(); batch != m_write_log.rend() && batch->tick > known; ++batch) {
+		if (master.RunsCompute(batch->tick) && batch->ranges.Intersects(vaddr, size)) {
 			return batch->tick;
 		}
 	}
@@ -397,7 +414,7 @@ uint64_t BufferCache::PendingWriteTick(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Download& download,
                                  std::span<const vk::BufferCopy> copies, uint64_t size,
-                                 uint64_t write_tick) {
+                                 uint64_t write_tick, uint64_t compute_tick) {
 	const vk::CommandBufferBeginInfo begin {
 	    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
 	RequireVulkanSuccess(m_transfer_command.begin(&begin), "begin readback commands");
@@ -415,7 +432,8 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 	                                   &barrier, 0, nullptr);
 	RequireVulkanSuccess(m_transfer_command.end(), "end readback commands");
 
-	const bool finished = SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick);
+	const bool finished =
+	    SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick, compute_tick);
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto start = std::chrono::steady_clock::now();
@@ -458,8 +476,10 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 }
 
 bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence,
-                                        uint64_t write_tick, uint64_t* number) {
-	const bool finished = m_scheduler.IsFree(write_tick);
+                                        uint64_t write_tick, uint64_t compute_tick,
+                                        uint64_t* number) {
+	const bool finished = m_scheduler.IsGraphicsDone(write_tick) &&
+	                      (compute_tick == 0 || m_scheduler.IsFinished(compute_tick));
 	auto       queue    = m_graphics.transfer_queue;
 	if (finished && m_graphics.ready_transfer_queue != nullptr) {
 		queue = m_graphics.ready_transfer_queue;
@@ -471,6 +491,10 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	                             .fence   = fence,
 	                             .master  = m_scheduler.GetMasterSemaphore().Handle(),
 	                             .tick    = write_tick,
+	                             .compute = compute_tick != 0
+	                                            ? m_scheduler.GetMasterSemaphore().ComputeHandle()
+	                                            : vk::Semaphore {},
+	                             .compute_tick = compute_tick,
 	                             .submits = finished ? 0u : CommandRecorder::Submits()};
 	if (number != nullptr && m_transfer_submits != nullptr) [[likely]] {
 		*number = m_transfer_submits->Add(submit);
@@ -557,6 +581,8 @@ BufferCache::GuestTransfer* BufferCache::RecordGuestTransfer(const Buffer& buffe
 	slot->start = start;
 	slot->size  = size;
 	slot->tick  = write_tick;
+	// The span may hold older writes of the compute queue, which later ticks do not wait for.
+	slot->compute_tick = PendingComputeTick(start, size);
 	slot->first = slot->ranges.front().first;
 	slot->floor = m_scheduler.CurrentTick();
 	// One copy of the whole span is cheaper than one per island; only the islands are published.
@@ -585,7 +611,14 @@ void BufferCache::SubmitGuestTransfers(GuestTransfer& batch) {
 	                              nullptr);
 	RequireVulkanSuccess(batch.command.end(), "end guest readback commands");
 	uint64_t   number   = 0;
-	const bool finished = SubmitTransferCommand(batch.command, batch.fence, batch.tick, &number);
+	uint64_t   compute_tick = 0;
+	for (const auto& transfer: m_guest_transfers) {
+		if (transfer.busy && transfer.fence == batch.fence) {
+			compute_tick = std::max(compute_tick, transfer.compute_tick);
+		}
+	}
+	const bool finished =
+	    SubmitTransferCommand(batch.command, batch.fence, batch.tick, compute_tick, &number);
 	for (auto& transfer: m_guest_transfers) {
 		if (transfer.busy && transfer.fence == batch.fence) {
 			transfer.finished = finished;
@@ -623,8 +656,9 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 	if (pages.Empty()) {
 		return;
 	}
-	// Older write-backs over the range publish first.
-	m_scheduler.WaitPriorityOperations(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+	// Older write-backs over the range publish first. The copy waited for its tick on the card, so the last
+	// tick seen done here can still be an earlier one.
+	m_scheduler.WaitPriorityOperations(transfer.tick);
 	m_texture_cache.WaitImageDownloads(transfer.start, transfer.size);
 	transfer.staging->Invalidate(0, transfer.ranges.back().second - transfer.first);
 	uint64_t bytes = 0;
@@ -637,27 +671,60 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 		});
 		m_gpu_modified_ranges.Subtract(first, last - first);
 		ForgetColorMetadataChecks(first, last - first);
-		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
+		std::atomic_thread_fence(std::memory_order_release);
+		UnmarkGpuModified(first, last - first);
 	});
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, bytes);
 	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), bytes);
 }
 
+bool BufferCache::HasImageDownloadOrWriteBack(uint64_t vaddr, uint64_t size) const {
+	const auto overlaps = [&](const auto& entry) {
+		return entry.range.address < vaddr + size && vaddr < entry.range.End();
+	};
+	return std::ranges::any_of(m_texture_cache.m_image_downloads, overlaps) ||
+	       std::ranges::any_of(m_texture_cache.m_write_backs, overlaps);
+}
+
+bool BufferCache::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	// Hold m_write_back_mutex across both the pending check and the backing read so no image
+	// download or write-back lands concurrently with the load.
+	std::scoped_lock lock {m_texture_cache.m_write_back_mutex};
+	return !HasImageDownloadOrWriteBack(vaddr, size) &&
+	       m_gpu_modified_ranges.Load(
+	           vaddr, size, [&](uint64_t page) { return IsRegionGpuModified(page, 1); },
+	           [&] {
+		           return m_scheduler.Context().IsMapped(vaddr, size) &&
+		                  LibKernel::Memory::TryReadBacking(vaddr, data, size);
+	           });
+}
+
 bool BufferCache::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) {
-	{
-		// An older image download would land on top of the store.
-		std::scoped_lock lock {m_texture_cache.m_write_back_mutex};
-		if (std::ranges::any_of(m_texture_cache.m_image_downloads, [&](const auto& download) {
-			    return download.range.address < vaddr + size && vaddr < download.range.End();
-		    })) {
-			return false;
-		}
+	// An older image download would land on top of the store, also one that began during it.
+	if (m_texture_cache.HasPendingImageDownload(vaddr, size)) [[unlikely]] {
+		return false;
+	}
+	if (m_before_host_store_hook != nullptr) [[unlikely]] {
+		m_before_host_store_hook(vaddr);
 	}
 	// The mapping is checked under the same lock DropHostStores takes once it is gone.
 	return m_host_stores.Store(vaddr, size, [&] {
 		return m_scheduler.Context().IsMapped(vaddr, size) &&
 		       LibKernel::Memory::TryWriteBacking(vaddr, data, size);
-	});
+	}) && !m_texture_cache.LandsOnStore(vaddr, size);
+}
+
+bool BufferCache::FillInPlace(uint64_t vaddr, uint8_t value, uint64_t size) {
+	if (m_texture_cache.HasPendingImageDownload(vaddr, size)) [[unlikely]] {
+		return false;
+	}
+	return m_host_stores.Store(vaddr, size, [&] {
+		return m_scheduler.Context().IsMapped(vaddr, size) &&
+		       LibKernel::Memory::TryFillBacking(vaddr, value, size);
+	}) && !m_texture_cache.LandsOnStore(vaddr, size);
 }
 
 bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
@@ -695,7 +762,8 @@ void BufferCache::CopyHostStores() {
 			m_stored_pages.Add(page, TRACKER_PAGE_SIZE);
 			// Nothing is left to download, so a fault on the page would never be resolved.
 			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+				std::atomic_thread_fence(std::memory_order_release);
+				UnmarkGpuModified(page, TRACKER_PAGE_SIZE);
 			}
 		}
 	});
@@ -741,7 +809,8 @@ void BufferCache::WaitGuestTransfers() {
 bool BufferCache::IsHeldUp(const GuestTransfer& transfer) {
 	const bool held_up =
 	    m_graphics.ready_transfer_queue != nullptr && transfer.busy && !transfer.finished &&
-	    m_scheduler.IsFree(transfer.tick) &&
+	    m_scheduler.IsGraphicsDone(transfer.tick) &&
+	    (transfer.compute_tick == 0 || m_scheduler.IsFinished(transfer.compute_tick)) &&
 	    (m_transfer_submits == nullptr || m_transfer_submits->IsMade(transfer.submit)) &&
 	    !HasLanded(transfer);
 	if (held_up) {
@@ -797,15 +866,21 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
+	const auto                  compute_tick   = PendingComputeTick(vaddr, size);
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
-		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
+		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges.Ranges(), address, bytes,
 		                                           "buffer download");
 		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
 			    copies.emplace_back(start - buffer_address, total_size, end - start);
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
+		    // Ranges leave m_gpu_modified_ranges before PublishDownload and
+		    // UnmarkRegionAsGpuModified run. Safe with GpuRanges::Load Rule 2 only because whole
+		    // TRACKER_PAGE_SIZE-aligned pages are subtracted here and the GPU thread is the sole
+		    // writer of m_gpu_modified_ranges and adds no range to these still-closed pages until
+		    // the unmark finishes.
 		    m_gpu_modified_ranges.Subtract(address, bytes);
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
@@ -829,7 +904,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	};
 	if constexpr (mode == DownloadMode::Transfer) {
-		SubmitTransfer(buffer, download, copies, total_size, write_tick);
+		SubmitTransfer(buffer, download, copies, total_size, write_tick, compute_tick);
 		// Older write-backs over the range publish first.
 		m_scheduler.WaitPriorityOperations(write_tick);
 		m_texture_cache.WaitImageDownloads(vaddr, size);
@@ -837,6 +912,9 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return true;
 	}
 
+	if (compute_tick != 0 || m_scheduler.RecordsCompute()) {
+		m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Copy);
+	}
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto              native = command.Handle();
@@ -873,7 +951,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	} else {
 		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::ReadbackOther);
 		const auto tick = m_scheduler.CurrentTick();
-		m_scheduler.Wait(tick);
+		m_scheduler.WaitFinished(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 		publish();
 	}
@@ -1016,16 +1094,19 @@ void BufferCache::CloseAhead(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::NoteOwnStore(uint64_t vaddr, uint64_t size) {
-	m_memory_tracker.MarkRegionAsStored(vaddr, size);
-	QueueBdaSync(vaddr, size);
+	m_memory_tracker.MarkRegionAsStored(
+	    vaddr, size, [this](uint64_t addr, uint64_t bytes) { QueueBdaSync(addr, bytes); });
 }
 
-bool BufferCache::NoteStorePast(uint64_t vaddr, uint64_t size) {
-	if (!m_memory_tracker.TryMarkRegionAsStored(vaddr, size)) [[unlikely]] {
-		return false;
-	}
-	QueueBdaSync(vaddr, size);
-	return true;
+bool BufferCache::TryOpenPageForWrites(uint64_t page) {
+	return m_memory_tracker.TryInvalidateCpuRegion(
+	    page, TRACKER_PAGE_SIZE, [this, page](bool in_buffer) {
+		    std::lock_guard lock(m_bda_sync_mutex);
+		    m_bda_sync.Add(page, TRACKER_PAGE_SIZE);
+		    if (in_buffer) {
+			    m_faulted_pages.Add(page, TRACKER_PAGE_SIZE);
+		    }
+	    });
 }
 
 void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
@@ -1091,7 +1172,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				PerfDiag::RecordFinishedCopyWait(waited);
 			}
 		} else {
-			m_scheduler.GetMasterSemaphore().Wait(wait.tick);
+			m_scheduler.GetMasterSemaphore().WaitFinished(wait.tick);
 		}
 	}
 }
@@ -1133,8 +1214,9 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			m_hot_pages.NoteWait(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), m_gc_tick);
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
-		const bool pending   = tick != 0 && !m_scheduler.IsFree(tick);
-		const auto known     = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		const bool pending   = tick != 0 && !m_scheduler.IsFinished(tick);
+		// Of the graphics queue: the copy waits for the compute queue by a tick of its own.
+		const auto known     = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
 		if (wait != nullptr) {
 			if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
 				PerfDiag::GetStats().readbacks_beside.fetch_add(1, std::memory_order_relaxed);
@@ -1176,7 +1258,8 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		              : DownloadBufferMemory<DownloadMode::Transfer>(buffer, start, end - start,
 		                                                             std::max(tick, known));
 		if (downloaded) {
-			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+			std::atomic_thread_fence(std::memory_order_release);
+			UnmarkGpuModified(start, end - start);
 		}
 	}
 	if (is_write) {
@@ -1230,7 +1313,7 @@ bool BufferCache::PollReadback(uint64_t vaddr, uint64_t size) {
 	    m_polled_readbacks.size() < m_guest_transfers.size() / 2) {
 		const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first;
-		const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		const auto known = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
 		const auto tick  = PendingWriteTick(first, bytes);
 		if (tick == m_scheduler.CurrentTick()) {
 			m_scheduler.Flush();
@@ -1368,6 +1451,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
+	// Before the copies out of the buffers it replaces, which those dispatches may write.
+	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
 	const auto id = m_slot_buffers.insert(
@@ -1407,6 +1492,20 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
+	struct UploadGuard {
+		std::atomic<uint64_t>* seq;
+		explicit UploadGuard(std::atomic<uint64_t>& s)
+		    : seq(LibKernel::Memory::FastWritesMode() == 2 ? &s : nullptr) {
+			if (seq != nullptr) [[unlikely]] {
+				seq->fetch_add(1, std::memory_order_seq_cst);
+			}
+		}
+		~UploadGuard() {
+			if (seq != nullptr) [[unlikely]] {
+				seq->fetch_add(1, std::memory_order_seq_cst);
+			}
+		}
+	} guard {m_upload_seq};
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
@@ -1446,6 +1545,11 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 			    first = upload.end;
 		    }
 	    });
+	// Dispatches on the compute queue wait for the tick's graphics part, so they get the uploads made for
+	// them, and those they do not wait for are not theirs: what the CPU may store meanwhile, the guest
+	// told it by a label, and no label comes before they are done.
+	const CommandScheduler::HoistScope hoist(m_scheduler);
+	m_scheduler.NoteUpload();
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Upload)
@@ -1631,7 +1735,8 @@ bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t siz
 	     page += TRACKER_PAGE_SIZE) {
 		if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) &&
 		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
-			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+			std::atomic_thread_fence(std::memory_order_release);
+			UnmarkGpuModified(page, TRACKER_PAGE_SIZE);
 		}
 	}
 	return true;
@@ -1663,11 +1768,16 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 		                                  sizeof(uint32_t)},
 		                  i});
 	}
-	auto& command = m_scheduler.Current();
+	auto& command = m_scheduler.ForDispatch();
 	command.EndRendering();
-	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
-	                                  : command.Handle();
-	if (!g_one_barrier) [[unlikely]] {
+	const bool need_sync = !g_skip_word_sync || !command.IsSynced() ||
+	                       std::ranges::any_of(words, [&](const auto& word) {
+		                       return command.ComputeWrites(word.second, sizeof(uint32_t));
+	                       });
+	const auto native = !need_sync      ? command.Native()
+	                    : g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	                                    : command.Handle();
+	if (need_sync && !g_one_barrier) [[unlikely]] {
 		const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 		                                .dstAccessMask = vk::AccessFlagBits::eTransferRead |
 		                                                 vk::AccessFlagBits::eTransferWrite};
@@ -1827,6 +1937,17 @@ void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
+	const bool track_seq = LibKernel::Memory::FastWritesMode() == 2;
+	if (track_seq) [[unlikely]] {
+		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
+	}
+	m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, size);
+	if (track_seq) [[unlikely]] {
+		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
+	}
+}
+
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }
@@ -1910,7 +2031,7 @@ void BufferCache::RunGarbageCollector() {
 			// the shaders as AnyKyty does (7fd679c816).
 			return false;
 		}
-		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges.Ranges(), buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (dirty && !aggressive) {
@@ -1946,7 +2067,8 @@ void BufferCache::RunGarbageCollector() {
 			std::lock_guard lock(m_bda_sync_mutex);
 			m_faulted_pages.Subtract(buffer.CpuAddress(), buffer.Size());
 		}
-		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+		std::atomic_thread_fence(std::memory_order_release);
+		UnmarkGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
 		WaitGuestTransfers();
@@ -1970,8 +2092,19 @@ bool BufferCache::HasQueuedBdaSync() {
 	return !m_bda_sync.Empty();
 }
 
+bool BufferCache::IsQueuedForBdaSync(uint64_t vaddr, uint64_t size) {
+	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	std::lock_guard lock(m_bda_sync_mutex);
+	return m_bda_sync.Contains(begin, end - begin);
+}
+
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
-	const auto start  = std::chrono::steady_clock::now();
+	const auto start     = std::chrono::steady_clock::now();
+	const bool track_seq = LibKernel::Memory::FastWritesMode() == 2;
+	if (track_seq) [[unlikely]] {
+		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
+	}
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
@@ -2019,6 +2152,9 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		end = last;
 	});
 	if (end != 0) synchronize(begin, end);
+	if (track_seq) [[unlikely]] {
+		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
+	}
 	UploadCopies(uploads, copies, total_size);
 	PerfDiag::RecordBdaSync(!queued.Empty(), std::chrono::steady_clock::now() - start);
 }

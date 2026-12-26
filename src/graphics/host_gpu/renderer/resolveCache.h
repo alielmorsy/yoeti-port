@@ -53,12 +53,21 @@ public:
 	// Fetches what FindTexture will look at.
 	void PrefetchTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                     const ShaderRecompiler::IR::DescriptorValue& value) const;
+	// Fetches the image that FindTexture will find, if it is likely to find one.
+	void FetchKeptImage(const ShaderRecompiler::IR::ImageResource&   resource,
+	                    const ShaderRecompiler::IR::DescriptorValue& value) {
+		if (const auto* kept = KeptTexture(resource, value); kept != nullptr && kept->binding.image_id) {
+			FetchImage(kept->binding.image_id);
+		}
+	}
 	// Adds the view that FindTexture gave for a kept texture.
 	void SetTextureView(const ShaderRecompiler::IR::ImageResource&   resource,
 	                    const ShaderRecompiler::IR::DescriptorValue& value, ImageId id,
 	                    vk::ImageView view);
 
 private:
+	void FetchImage(ImageId id) const noexcept;
+
 	struct Color {
 		HW::RenderTarget registers {};
 		bool             exact_format = false;

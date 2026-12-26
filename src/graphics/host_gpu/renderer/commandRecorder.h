@@ -44,6 +44,8 @@ void Shutdown();
 // Commands recorded into `buffer` go to the ring from now on, until vkEndCommandBuffer. The calling
 // thread is the one that records.
 void Route(vk::CommandBuffer buffer);
+// The same for a second buffer that is open beside it. The ring keeps the order of both.
+void RouteBeside(vk::CommandBuffer buffer);
 
 // The worker calls `submit` with a copy of `data`, after everything appended before.
 void EnqueueSubmit(void (*submit)(const void* data), const void* data, size_t bytes);
@@ -95,6 +97,13 @@ private:
 // the worker has passed the bind.
 void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
                    VkPipeline (*wait)(const void* pipeline), const void* pipeline);
+
+// Writes `set`, which no unfinished submission uses, and binds it as set 0. In a routed buffer the
+// worker does both, in their place among the commands. What the writes name lives as long as what a
+// recorded command names. KYTY_RECORD_SET_WRITES=0: the calling thread writes the set, as before.
+void WriteAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point,
+                     vk::PipelineLayout layout, vk::DescriptorSet set,
+                     std::span<const vk::WriteDescriptorSet> writes);
 
 // The counters since the last call. On the recording thread.
 void Print(FILE* out, double seconds, uint64_t frames);

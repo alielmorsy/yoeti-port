@@ -36,7 +36,7 @@ ResolveStamp ResolveCache::Stamp(const ImageInfo& info, size_t candidates, Image
 	}
 	const auto kind = info.metadata.kind;
 	return {info.data, m_epoch, m_context.GetBufferCache().DrawWindow(),
-	        m_context.GetCommandScheduler().CurrentTick(),
+	        m_context.GetCommandScheduler().DrawTick(),
 	        kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask};
 }
 
@@ -51,7 +51,7 @@ bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
 	if (stamp.epoch == 0 ||
 	    (stamp.clear_keys && (stamp.epoch < m_metadata_epoch ||
 	                          stamp.window != m_context.GetBufferCache().DrawWindow() ||
-	                          stamp.tick != m_context.GetCommandScheduler().CurrentTick()))) {
+	                          stamp.tick != m_context.GetCommandScheduler().DrawTick()))) {
 		return false;
 	}
 	const auto& range = stamp.range;
@@ -160,6 +160,10 @@ void ResolveCache::PrefetchTexture([[maybe_unused]] const ShaderRecompiler::IR::
 		_mm_prefetch(reinterpret_cast<const char*>(&place[way].value), _MM_HINT_T0);
 	}
 #endif
+}
+
+void ResolveCache::FetchImage(ImageId id) const noexcept {
+	m_context.GetTextureCache().FetchImage(id);
 }
 
 void ResolveCache::SetTextureView(const ShaderRecompiler::IR::ImageResource&   resource,

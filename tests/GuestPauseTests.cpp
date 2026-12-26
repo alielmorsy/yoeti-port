@@ -118,7 +118,8 @@ TEST(AutoPause, SizeDecidesWhetherOneCompilePauses) {
 	                                        Case {1'000'000, true, true}, Case {0, false, false}}) {
 		AutoStall stall(LIMITS);
 		stall.Begin(1, words, draw, "CS 1 ", 1000 * MS);
-		EXPECT_EQ(stall.NextChange(false) == 0, pauses) << words << (draw ? " draw" : " compute");
+		EXPECT_EQ(stall.NextChange(false) == 1000 * MS + AutoStall::IMMEDIATE_GRACE_NS, pauses)
+		    << words << (draw ? " draw" : " compute");
 		if (pauses) {
 			EXPECT_EQ(stall.Reason(), "CS 1 of " + std::to_string(words) + " words");
 			EXPECT_EQ(stall.NextChange(true), UINT64_MAX);
@@ -137,7 +138,7 @@ TEST(AutoPause, ADrawPipelineThatIsAwaitedCountsLikeCompute) {
 	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
 	stall.Await(1, 1100 * MS);
 	stall.Await(1, 1200 * MS);
-	EXPECT_EQ(stall.NextChange(false), 0u);
+	EXPECT_EQ(stall.NextChange(false), 1100 * MS + AutoStall::IMMEDIATE_GRACE_NS);
 	// The one that is only left out does not keep the game paused.
 	stall.Begin(2, 50'000, true, "PS 2 ", 1300 * MS);
 	stall.End(1, 1400 * MS);
@@ -147,18 +148,40 @@ TEST(AutoPause, ADrawPipelineThatIsAwaitedCountsLikeCompute) {
 	EXPECT_EQ(stall.NextChange(true), 1400 * MS + CompileStall::GAP_NS);
 }
 
-TEST(AutoPause, ManySmallOnesTogetherPause) {
+TEST(AutoPause, OptionalDrawsDoNotTriggerSumPause) {
 	AutoStall stall(LIMITS);
-	for (uint64_t id = 1; id <= 4; id++) {
+	for (uint64_t id = 1; id <= 6; id++) {
 		stall.Begin(id, 60'000, true, "PS ", 1000 * MS);
 	}
 	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
-	stall.Begin(5, 1'000, false, "CS ", 1000 * MS);
-	EXPECT_EQ(stall.NextChange(false), 0u);
-	EXPECT_EQ(stall.Reason(), "5 compiles of 241000 words together");
-	stall.End(5, 1100 * MS);
+	// A single small compute compile alongside optional draws still does not exceed sum_words.
+	stall.Begin(7, 1'000, false, "CS ", 1000 * MS);
+	EXPECT_EQ(stall.NextChange(false), 1000 * MS + AutoStall::THRESHOLD_NS);
+	for (uint64_t id = 1; id <= 7; id++) {
+		stall.End(id, 1005 * MS);
+	}
 	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
-	EXPECT_EQ(stall.NextChange(true), 1100 * MS + CompileStall::GAP_NS);
+}
+
+TEST(AutoPause, ManySmallWaitedOnesTogetherPauseAfterGrace) {
+	constexpr AutoStall::Limits small_sum {
+	    .draw_words = 60'000, .wait_words = 20'000, .sum_words = 50'000};
+	AutoStall stall(small_sum);
+	for (uint64_t id = 1; id <= 2; id++) {
+		stall.Begin(id, 20'000, false, "CS ", 1000 * MS);
+	}
+	EXPECT_EQ(stall.NextChange(false), 1000 * MS + AutoStall::THRESHOLD_NS);
+	stall.Begin(3, 15'000, false, "CS ", 1010 * MS);
+	EXPECT_EQ(stall.NextChange(false), 1010 * MS + AutoStall::IMMEDIATE_GRACE_NS);
+	EXPECT_EQ(stall.Reason(), "3 compiles of 55000 words together");
+	// Finishing within the grace period clears the immediate pause (e.g., 0 ms driver cache hit).
+	stall.End(3, 1011 * MS);
+	EXPECT_EQ(stall.NextChange(false), 1000 * MS + AutoStall::THRESHOLD_NS);
+	EXPECT_EQ(stall.NextChange(true), UINT64_MAX);
+	stall.End(2, 1012 * MS);
+	stall.End(1, 1013 * MS);
+	EXPECT_EQ(stall.NextChange(false), UINT64_MAX);
+	EXPECT_EQ(stall.NextChange(true), 1013 * MS + CompileStall::GAP_NS);
 }
 
 TEST(AutoPause, SmallOnesInARowPauseInTheEnd) {

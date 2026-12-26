@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -818,6 +819,38 @@ void TestLateCloses() {
   Check(Protection(at(24)) == PAGE_NOACCESS && !awaits(24), "a writable page was closed late");
   std::thread([&] { written(true, 12, 13); }).join();
   Check(Protection(at(12)) == PAGE_NOACCESS, "another thread's page was closed late");
+
+  // While a close is made, others of the region can be asked for, but nothing else about it is done.
+  (void)manager.TakeLateCloseCounts();
+  written(true, 17, 18);
+  manager.HoldCloseCall(true);
+  std::thread closer([&] { manager.FinishCloses(manager.Closes()); });
+  manager.AwaitHeldCall();
+  std::atomic<bool> finished = false, opened = false;
+  const char *unlocked = std::getenv("KYTY_CLOSE_UNLOCKED");
+  if (unlocked == nullptr || unlocked[0] != '0') written(true, 19, 20); // Else it would wait for ever.
+  const bool asked = awaits(19);
+  std::thread waiter([&] {
+    manager.FinishCloses(manager.Closes());
+    finished = true;
+  });
+  std::thread opener([&] {
+    written(false, 17, 18);
+    opened = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const bool early = finished || opened || !awaits(17) || Protection(at(17)) != PAGE_READONLY;
+  manager.HoldCloseCall(false);
+  closer.join();
+  waiter.join();
+  opener.join();
+  Check(!early, "somebody relied on a close that was not made yet");
+  Check(Protection(at(17)) == PAGE_READONLY && !awaits(17), "a page opened during its close stayed closed");
+  if (unlocked == nullptr || unlocked[0] != '0') {
+    Check(asked && Protection(at(19)) == PAGE_NOACCESS && !awaits(19), "a close asked for during another was lost");
+    Check(manager.TakeLateCloseCounts().passed != 0, "a close waited for another one");
+    written(false, 19, 20);
+  }
 
   manager.HoldLateCloses(false);
   written(false, 0, 8);

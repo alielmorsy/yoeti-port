@@ -70,12 +70,20 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
+	uint32_t families[] {graphics.queue_family, 0, 0};
+	uint32_t family_count = 1;
 	// Readbacks copy game buffers into download memory on the transfer queue.
-	const uint32_t families[] {graphics.queue_family, graphics.transfer_queue_family};
 	if (graphics.transfer_queue != nullptr &&
 	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download)) {
+		families[family_count++] = graphics.transfer_queue_family;
+	}
+	// Uploads are copied on the graphics queue only.
+	if (graphics.async_compute && usage != MemoryUsage::Upload) {
+		families[family_count++] = graphics.compute_queue_family;
+	}
+	if (family_count > 1) {
 		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
-		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.queueFamilyIndexCount = family_count;
 		buffer_info.pQueueFamilyIndices   = families;
 	}
 
@@ -125,6 +133,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer
 	    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 	buffer_info.size  = size;
 	buffer_info.usage = flags;
+	const uint32_t families[] {graphics.queue_family, graphics.compute_queue_family};
+	if (graphics.async_compute) {
+		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
+		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.pQueueFamilyIndices   = families;
+	}
 	const auto result = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }

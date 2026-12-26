@@ -66,6 +66,13 @@ constexpr uint64_t Busy = 1; // A result's key while one thread owns it.
 
 struct GiveUp {}; // Ends the work on a stage.
 
+// Which words of a shader's tables the GPU writes stays the same from draw to draw. KYTY_ASSUME_GPU_WORDS=0:
+// what another thread reads for a stage with such words is of no use, as before.
+const bool g_assume_gpu_words = [] {
+	const char* value = std::getenv("KYTY_ASSUME_GPU_WORDS");
+	return value == nullptr || value[0] != '0';
+}();
+
 // KYTY_READ_AHEAD_RESUME=0 at start leaves a list for good once the helper left it.
 const bool g_resume = [] {
 	const char* value = std::getenv("KYTY_READ_AHEAD_RESUME");
@@ -152,6 +159,9 @@ struct TableReadAhead::Shader {
 	std::atomic<uint32_t>            misses {0}; // Of the helper's results, up to MaxMisses.
 	std::atomic<uint32_t>            own_misses {0}; // Of what other threads read themselves.
 	uint32_t                         skips = 0; // Helper only.
+	// Flattened words the last materialization of the GPU thread left to the GPU, sorted; see LearnGpuWords.
+	std::atomic<const std::vector<uint32_t>*> gpu_words {nullptr};
+	uint32_t                                  misfits = 0; // GPU thread: stages with other words, less results used.
 
 	// Either thread. A count lost between the two does no harm.
 	static void Missed(std::atomic<uint32_t>& misses) {
@@ -164,6 +174,7 @@ struct TableReadAhead::Shader {
 	}
 	void Missed() { Missed(misses); }
 	void Hit() { Hit(misses); }
+	void Fits() { misfits -= misfits != 0u ? 1u : 0u; }
 };
 
 struct TableReadAhead::Result {
@@ -186,6 +197,7 @@ struct TableReadAhead::Result {
 
 	std::vector<Range>    ranges; // In the order read.
 	std::vector<uint32_t> words;
+	std::vector<uint64_t> assumed; // As Origin's.
 	uint32_t              mappings = 0; // From before the first word.
 	Snapshot              resources;
 	Specialization        specialization;
@@ -230,6 +242,7 @@ struct TableReadAhead::Log {
 
 	const Memory&  memory;
 	Result*        result = nullptr;
+	const std::vector<uint32_t>* gpu_words = nullptr; // Of the shader at hand.
 	bool           failed       = false;
 	bool           check_failed = false; // Inside Serve, where nothing can be thrown.
 	// Scratch of the walker and the materialization, for every plan.
@@ -278,12 +291,17 @@ struct TableReadAhead::Log {
 	static inline thread_local Log* t_current = nullptr;
 
 	// An SrtLoadServer. The generated code that calls it cannot be unwound.
-	static uint64_t KYTY_SYSV_ABI Serve(uint64_t, uint64_t address) {
+	static uint64_t KYTY_SYSV_ABI Serve(uint64_t rip, uint64_t address) {
 		uint32_t word = 0;
 		if (address < IR::SrtNullPageEnd) {
 			return 0;
 		}
 		try {
+			if (const auto* known = t_current->gpu_words;
+			    known != nullptr && IR::DeferSrtWalkerLoad(rip, address, known)) {
+				t_current->result->assumed.push_back(address);
+				return 1; // As ServeSrtWalkerLoad.
+			}
 			return t_current->Read(address, {&word, 1}) ? word : 0u;
 		} catch (const Common::CheckFailed&) {
 			t_current->check_failed = true;
@@ -552,6 +570,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 		taker.reader = std::make_shared<Reader>(m_memory);
 	}
 	auto& [log, result] = *taker.reader;
+	log.gpu_words       = shader->gpu_words.load(std::memory_order_acquire);
 	result.plan         = &plan;
 	result.shader_base  = runtime.shader_base;
 	std::ranges::copy(runtime.user_data, result.user_data.begin());
@@ -577,6 +596,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 	read.Clear();
 	read.mappings    = result.mappings;
 	read.shader_base = runtime.shader_base;
+	read.shader      = shader;
 	std::span<const uint32_t> words {result.words};
 	for (const auto& range: result.ranges) {
 		// Only the GPU thread knows which bytes the GPU wrote, and a stamp says that there are none.
@@ -588,6 +608,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 		}
 		words = words.subspan(range.count);
 	}
+	read.assumed = result.assumed;
 	std::swap(resources, result.resources);
 	std::swap(specialization, result.specialization);
 	if (hash != nullptr) {
@@ -598,7 +619,54 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 	return true;
 }
 
-bool TableReadAhead::Holds(const Origin& read) const {
+void TableReadAhead::LearnGpuWords(const ResourcePlan& plan, const SrtRuntime& runtime,
+                                   const Snapshot& resources) {
+	constexpr uint32_t                Patience = 8;
+	constexpr size_t                  MaxKnown = 256;
+	constexpr std::array<uint32_t, 1> any {};
+	auto* shader = g_assume_gpu_words && runtime.shader_base != 0 ? FindShader(runtime.shader_base, false) : nullptr;
+	if (shader == nullptr || !plan.selector_keys.empty()) {
+		return;
+	}
+	const auto* known = shader->gpu_words.load(std::memory_order_relaxed);
+	auto&       words = m_learned_words;
+	words.clear();
+	for (const auto& [index, address]: resources.gpu_srt_words) {
+		// What the host read back brought its neighbours along: the next draw finds them clean.
+		if (m_memory.compare(address, any) == Words::GpuWritten) words.push_back(index);
+	}
+	std::ranges::sort(words);
+	if (known != nullptr ? *known == words : words.empty()) {
+		shader->Fits();
+		return;
+	}
+	if (++shader->misfits < Patience) {
+		return;
+	}
+	shader->misfits = 0;
+	// The others may still look at the old one, so all stay.
+	auto next = std::ranges::find(m_gpu_words, words);
+	if (next == m_gpu_words.end()) {
+		if (m_gpu_words.size() >= MaxKnown) {
+			return;
+		}
+		next = m_gpu_words.insert(next, words);
+	}
+	shader->gpu_words.store(&*next, std::memory_order_release);
+	shader->misses.store(0, std::memory_order_relaxed);
+	shader->own_misses.store(0, std::memory_order_relaxed);
+}
+
+bool TableReadAhead::GpuWrote(std::span<const uint64_t> assumed, Counts& counts) const {
+	constexpr std::array<uint32_t, 1> any {};
+	counts.assumed_words += assumed.size();
+	const bool all = std::ranges::all_of(
+	    assumed, [&](uint64_t address) { return m_memory.compare(address, any) == Words::GpuWritten; });
+	counts.assumed_wrongly += all ? 0u : 1u;
+	return all;
+}
+
+bool TableReadAhead::Holds(const Origin& read) {
 	if (read.mappings != m_memory.mappings() || !std::ranges::all_of(read.held, [&](const Range& range) {
 		    return m_memory.holds(range.address, range.stamp);
 	    })) [[unlikely]] {
@@ -609,10 +677,13 @@ bool TableReadAhead::Holds(const Origin& read) const {
 		const auto part = words.first(range.count);
 		words           = words.subspan(range.count);
 		return m_memory.compare(range.address, part) == Words::Same;
-	});
+	}) && GpuWrote(read.assumed, m_taker.counts);
 }
 
 void TableReadAhead::NoteUse(Origin& read, bool used) {
+	if (auto* shader = std::exchange(read.shader, nullptr); used && shader != nullptr) {
+		shader->Fits();
+	}
 	const auto base = std::exchange(read.shader_base, 0);
 	if (base == 0) [[likely]] {
 		return; // The helper's, which TakeResult counted.
@@ -698,6 +769,11 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		}
 		counts.words += compared;
 		counts.words_held += first - compared;
+		if constexpr (GpuThread) {
+			if (now == Words::Same && !GpuWrote(result->assumed, counts)) [[unlikely]] now = Words::Changed;
+		} else {
+			read->assumed = result->assumed;
+		}
 		return now;
 	};
 	const bool  timed  = taker.taken++ % TimedInterval == 0;
@@ -770,6 +846,11 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		counts.used++;
 		counts.used_heaps += result->heaps.empty() ? 0u : 1u;
 		result->shader->Hit();
+		if constexpr (GpuThread) {
+			result->shader->Fits();
+		} else {
+			read->shader = result->shader;
+		}
 		taker.known_plan = &plan;
 		taker.known_base = runtime.shader_base;
 	} else {
@@ -857,8 +938,11 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             share(c.unread), share(c.other_program), share(c.other_inputs), share(c.changed),
 	             share(c.gpu_written), share(c.other_heap), n(c.wrong), m_check ? "" : " (not checked)", n(c.words), n(c.words_held),
 	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
-	std::fprintf(out, "    read by the draw threads themselves: %.0f stages/s\n",
-	             static_cast<double>(c.read_here) / seconds);
+	std::fprintf(out,
+	             "    read by the draw threads themselves: %.0f stages/s | words left to the GPU ahead of it: "
+	             "%.0f/s, stages given up since it had not written one: %.1f/s\n",
+	             static_cast<double>(c.read_here) / seconds, static_cast<double>(c.assumed_words) / seconds,
+	             static_cast<double>(c.assumed_wrongly) / seconds);
 	std::fprintf(out,
 	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
 	             "%llu, no program %llu, registers unknown %llu, skipped %llu, given up %llu (failed "
@@ -1220,7 +1304,8 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	std::ranges::copy(dispatch.workgroup_counts, result->workgroup_counts.begin());
 	result->indirect_args_address = dispatch.indirect_args_address;
 
-	const bool good = Materialize(*m_log, *result, dispatch);
+	m_log->gpu_words = shader->gpu_words.load(std::memory_order_acquire);
+	const bool good  = Materialize(*m_log, *result, dispatch);
 	if (!good) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
 		shader->Missed();
@@ -1266,6 +1351,7 @@ bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dis
 	result.mappings = m_memory.mappings();
 	result.words.clear();
 	result.ranges.clear();
+	result.assumed.clear();
 	result.heaps.clear();
 	log.result = &result;
 	log.failed = log.check_failed = false;

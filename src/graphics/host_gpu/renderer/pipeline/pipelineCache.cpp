@@ -58,12 +58,11 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
-// Each save writes the whole cache, so it waits longer while little compile time is at stake.
-constexpr auto     DriverCacheLongInterval = std::chrono::minutes {5};
-constexpr uint64_t DriverCacheUnsavedMs    = 20'000;
+// Each save writes the whole cache, gigabytes after a while. It is saved at the end as well, so a crash
+// costs the driver's compiles of this time at most; the shaders themselves are stored at once.
+constexpr auto DriverCacheSaveInterval = std::chrono::minutes {10};
 
-// KYTY_MAPPED_CACHE=0 saves the driver's cache every minute and through a buffer, as before.
+// KYTY_MAPPED_CACHE=0 saves the driver's cache through a buffer, as before.
 bool MapsDriverCache() {
 	static const bool maps = [] {
 		const char* env = std::getenv("KYTY_MAPPED_CACHE");
@@ -767,7 +766,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	};
 
 	CompiledModule compiled;
-	const auto     compile = Common::GuestPause::BeginCompile();
+	const auto     compile =
+	    Common::GuestPause::BeginCompile(0, key.stage != ShaderType::Compute);
 	BeginLiveShaderCompile(key.hash);
 	if (m_compile_pool != nullptr) {
 		// SAFE mode: compile runs on the worker pool while the GPU thread waits for this module
@@ -1038,7 +1038,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			    runtime, push_data, m_readers, materialized ? std::optional {hash} : std::nullopt);
 			cached.needs_readbacks |= needed;
 		}
-		if (module != nullptr) [[likely]] return bind(*module);
+		if (module != nullptr) [[likely]] {
+			const auto* bound = bind(*module);
+			// After the host has read back the words it needs itself.
+			if (m_read_ahead != nullptr && reader == DescriptorReader::GpuThread && cached.call_source == nullptr) {
+				m_read_ahead->LearnGpuWords(cached.resource_plan, runtime, cached.resources);
+			}
+			return bound;
+		}
 	}
 
 	options.shader_hash     = params.hash;
@@ -1180,60 +1187,73 @@ void PipelineCache::InitializeDriverCache() {
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
-	std::vector<uint8_t> initial_data;
+	Common::MappedInput      mapped_cache;
+	std::span<const uint8_t> initial_payload;
+	constexpr size_t         DefaultCompactBytes = size_t {3} << 30u; // Compact before 4 GiB cap.
+	const size_t             compact_bytes       = [] {
+		const char* env = std::getenv("KYTY_DRIVER_CACHE_COMPACT_MB");
+		if (env != nullptr && *env >= '0' && *env <= '9') {
+			const auto mb = std::strtoull(env, nullptr, 10);
+			return mb == 0 ? size_t {0} : static_cast<size_t>(mb) << 20u;
+		}
+		return DefaultCompactBytes;
+	}();
 	if (cache_exists) {
-		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
-		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
-		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
-			uint32_t payload_read   = 0;
-			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
-			          &signature_read);
-			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			file.Read(initial_data.data(), static_cast<uint32_t>(initial_data.size()),
-			          &payload_read);
-			file.Close();
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature ||
-			    XXH3_64bits(initial_data.data(), initial_data.size()) != payload_hash) {
-				initial_data.clear();
+		const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+		const size_t prefix  = signature.size() + sizeof(uint64_t);
+		if (mapped_cache.Open(m_driver_cache_path) && mapped_cache.Bytes().size() >= prefix &&
+		    mapped_cache.Bytes().size() <= std::numeric_limits<uint32_t>::max()) {
+			const auto bytes = mapped_cache.Bytes();
+			if (compact_bytes != 0 && bytes.size() >= compact_bytes) {
 				PipelineCacheLog(
-				    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)",
-				    path);
+				    "Vulkan pipeline cache: compacting {} ({:.2f} MB >= {:.2f} MB limit); "
+				    "rebuilding from shader store",
+				    path, static_cast<double>(bytes.size()) / 1'000'000.0,
+				    static_cast<double>(compact_bytes) / 1'000'000.0);
+				mapped_cache.Close();
+			} else {
+				uint64_t payload_hash = 0;
+				std::memcpy(&payload_hash, bytes.data() + signature.size(), sizeof(payload_hash));
+				const auto payload = bytes.subspan(prefix);
+				const bool sig_ok =
+				    std::memcmp(bytes.data(), signature.data(), signature.size()) == 0;
+				if (sig_ok && XXH3_64bits(payload.data(), payload.size()) == payload_hash) {
+					initial_payload = payload;
+				} else {
+					mapped_cache.Close();
+					PipelineCacheLog(
+					    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)", path);
+				}
 			}
 		} else {
-			file.Close();
+			mapped_cache.Close();
 			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
 		}
 	}
 
 	vk::PipelineCacheCreateInfo create {};
-	create.initialDataSize = initial_data.size();
-	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+	create.initialDataSize = initial_payload.size();
+	create.pInitialData    = initial_payload.empty() ? nullptr : initial_payload.data();
 	auto result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+	if (result != vk::Result::eSuccess && !initial_payload.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
-		initial_data.clear();
+		initial_payload        = {};
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
 		result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
 	}
+	const size_t loaded_size = initial_payload.size();
+	mapped_cache.Close();
 	if (result != vk::Result::eSuccess) {
 		PipelineCacheLog("Vulkan pipeline cache: disabled ({})", vk::to_string(result));
 		m_driver_cache = nullptr;
 		return;
 	}
-	m_driver_cache_size = initial_data.size();
-	if (!initial_data.empty()) {
+	m_driver_cache_size = loaded_size;
+	if (loaded_size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+		                 static_cast<double>(loaded_size) / 1'000'000.0, path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
@@ -1244,12 +1264,8 @@ void PipelineCache::CheckpointDriverCache() {
 		return;
 	}
 	m_driver_cache_dirty = true;
-	const auto now  = std::chrono::steady_clock::now();
-	const bool soon = !MapsDriverCache() ||
-	                  m_unsaved_compile_ms.load(std::memory_order_relaxed) >= DriverCacheUnsavedMs;
-	if (now >= m_next_driver_cache_save +
-	               (soon ? DriverCacheSaveInterval : DriverCacheLongInterval) - DriverCacheSaveInterval) {
-		m_unsaved_compile_ms.store(0, std::memory_order_relaxed);
+	const auto now   = std::chrono::steady_clock::now();
+	if (now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
@@ -2253,7 +2269,6 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
 		m_any_built.store(true, std::memory_order_release);
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		    std::chrono::steady_clock::now() - start);
-		m_unsaved_compile_ms.fetch_add(static_cast<uint64_t>(ms.count()), std::memory_order_relaxed);
 		if (track_live) {
 			const auto size = Common::GuestPause::Automatic() ? fmt::format("{} words ", words)
 			                                                  : std::string {};

@@ -2,6 +2,8 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/guestPause.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -13,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -40,6 +43,7 @@ struct QueuedSubmit {
 	uint64_t                         tick;
 	PageManager*                     pages;
 	uint64_t                         closes; // PageManager::Closes() when the commands ended.
+	bool                             compute; // On the compute queue.
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
@@ -96,8 +100,10 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 
 	vk::Result result;
 	{
-		Common::LockGuard lock(work.graphics->queue_mutex);
-		result = work.graphics->queue.submit2(1, &submit_info, nullptr);
+		auto&             graphics = *work.graphics;
+		Common::LockGuard lock(work.compute ? graphics.ComputeQueueMutex() : graphics.queue_mutex);
+		result = (work.compute ? graphics.compute_queue : graphics.queue)
+		             .submit2(1, &submit_info, nullptr);
 	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit2 failed: %s, tick=%" PRIu64 ", buffers=%u\n",
@@ -109,10 +115,10 @@ static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
 CommandScheduler::CommandPool::PoolSlot
 CommandScheduler::CommandPool::CreateSlot(vk::CommandPoolCreateFlags flags) {
-	EXIT_IF(m_graphics.queue_family == static_cast<uint32_t>(-1));
+	EXIT_IF(m_queue_family == static_cast<uint32_t>(-1));
 	PoolSlot                  slot {};
 	vk::CommandPoolCreateInfo create {};
-	create.queueFamilyIndex = m_graphics.queue_family;
+	create.queueFamilyIndex = m_queue_family;
 	create.flags            = flags;
 	const auto result       = m_graphics.device.createCommandPool(&create, nullptr, &slot.pool);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || slot.pool == nullptr);
@@ -146,9 +152,10 @@ void CommandScheduler::CommandPool::GrowThreadPool(ThreadPool& tp) {
 }
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master,
-                                           bool use_slots, bool recorded)
-    : m_graphics(graphics), m_master(master), m_use_slots(use_slots), m_recorded(recorded) {
-	EXIT_IF(graphics.queue_family == static_cast<uint32_t>(-1));
+                                           uint32_t queue_family, bool use_slots, bool recorded)
+    : m_graphics(graphics), m_master(master), m_queue_family(queue_family), m_use_slots(use_slots),
+      m_recorded(recorded) {
+	EXIT_IF(queue_family == static_cast<uint32_t>(-1));
 	if (m_use_slots) {
 		m_slots.reserve(InitialSlots);
 		for (size_t i = 0; i < InitialSlots; ++i) {
@@ -157,7 +164,7 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 		return;
 	}
 	vk::CommandPoolCreateInfo create {};
-	create.queueFamilyIndex = graphics.queue_family;
+	create.queueFamilyIndex = queue_family;
 	create.flags            = vk::CommandPoolCreateFlagBits::eTransient |
 	                          vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 	const auto result       = graphics.device.createCommandPool(&create, nullptr, &m_pool);
@@ -294,7 +301,7 @@ vk::CommandBuffer CommandScheduler::CommandPool::AcquireThreadBuffer(uint32_t th
 	auto& tp = slot.thread_pools[thread_index];
 	if (tp.pool == nullptr) {
 		vk::CommandPoolCreateInfo create {};
-		create.queueFamilyIndex = m_graphics.queue_family;
+		create.queueFamilyIndex = m_queue_family;
 		create.flags            = vk::CommandPoolCreateFlagBits::eTransient;
 		const auto result       = m_graphics.device.createCommandPool(&create, nullptr, &tp.pool);
 		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || tp.pool == nullptr);
@@ -358,11 +365,12 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
                      !m_parallel_cp),
       m_recorded(CommandRecorder::Enabled() && this == &context.GetCommandScheduler() &&
                  !m_parallel_cp),
-      m_command_pool(graphics, m_master,
+      m_command_pool(graphics, m_master, graphics.queue_family,
                      m_pool_reuse || (m_parallel_cp && this == &context.GetCommandScheduler()),
                      m_recorded),
       m_command(*this), m_gpu_timer(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }),
+      m_async_command(*this) {
 	m_pending_buffers.reserve(8);
 	m_submit_scratch.cmd_infos.reserve(8);
 	m_submit_scratch.wait_infos.reserve(SubmitInfo::MaxSemaphores);
@@ -376,6 +384,7 @@ CommandScheduler::~CommandScheduler() {
 
 GpuTimer::~GpuTimer() {
 	m_scheduler.Graphics().device.destroyQueryPool(m_pool, nullptr);
+	m_scheduler.Graphics().device.destroyQueryPool(m_async_pool, nullptr);
 }
 
 bool GpuTimer::ProfileEnabled() {
@@ -404,27 +413,45 @@ void GpuTimer::BeginBuffer() {
 		m_skipped++;
 		return;
 	}
-	const auto command = m_scheduler.Current().Native();
+	const auto command = m_scheduler.Buffer().Native();
 	const auto first   = m_next * m_spans * 2;
 	command.resetQueryPool(m_pool, first, m_spans * 2);
 	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, first);
 	block.spans.assign(1, {});
 	s_between = 0;
 	m_open    = true;
+	m_recording_since = std::chrono::steady_clock::now();
+	m_spent_before    = SpentNs();
 }
 
-void GpuTimer::EndBuffer() {
+GpuTimer::Spent GpuTimer::SpentNs() {
+	Spent spent {};
+	for (size_t i = 0; i < spent.size(); ++i) {
+		spent[i] = PerfDiag::GetStats().gpu_thread_ns[i].load(std::memory_order_relaxed);
+	}
+	return spent;
+}
+
+void GpuTimer::EndBuffer(bool waits) {
 	if (!m_open) {
 		return;
 	}
 	m_open = false;
 	m_scheduler.EndRendering();
 	auto& block = m_blocks[m_next];
-	m_scheduler.Current()
+	m_scheduler.Buffer()
 	    .Handle(PerfDiag::ComputeBarrier::Submit)
 	    .writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, m_next * m_spans * 2 + 1);
 	block.spans[0].between = std::exchange(s_between, 0u);
 	block.tick             = m_scheduler.CurrentTick();
+	block.waits            = waits;
+	block.recorded         = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                                   std::chrono::steady_clock::now() - m_recording_since)
+	                                                   .count());
+	block.spent            = SpentNs();
+	for (size_t i = 0; i < block.spent.size(); ++i) {
+		block.spent[i] -= m_spent_before[i];
+	}
 	m_next                 = (m_next + 1) % Blocks;
 }
 
@@ -440,7 +467,7 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute) {
 		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
 		vk::DebugUtilsLabelEXT label {};
 		label.pLabelName = name;
-		m_scheduler.Current().Native().beginDebugUtilsLabelEXT(&label);
+		m_scheduler.Buffer().Native().beginDebugUtilsLabelEXT(&label);
 	}
 	if (!m_open || m_blocks[m_next].spans.size() >= m_spans) {
 		m_untimed += ProfileEnabled() ? 1u : 0u;
@@ -449,17 +476,17 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute) {
 	auto&      spans = m_blocks[m_next].spans;
 	const auto span  = static_cast<uint32_t>(spans.size());
 	spans.push_back({shader, std::exchange(s_between, 0u), compute});
-	m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
+	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
 	                                              (m_next * m_spans + span) * 2);
 	return span;
 }
 
 void GpuTimer::EndSpan(uint32_t span) {
 	if (LabelsEnabled()) {
-		m_scheduler.Current().Native().endDebugUtilsLabelEXT();
+		m_scheduler.Buffer().Native().endDebugUtilsLabelEXT();
 	}
 	if (span != 0) {
-		m_scheduler.Current().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+		m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 		                                              m_pool, (m_next * m_spans + span) * 2 + 1);
 	}
 }
@@ -475,9 +502,30 @@ void GpuTimer::Collect() {
 		                         times.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
 		                         vk::QueryResultFlagBits::e64),
 		                     "read GPU timestamps");
+		const auto idle_since = m_last_end;
 		// A submission can start before the last one ends, so count the overlap once.
 		const auto begin = std::max(times[0], m_last_end);
 		m_busy += times[1] > begin ? times[1] - begin : 0;
+		if (idle_since != 0 && times[0] > idle_since) {
+			// The gap ends with the submission's way to the card, before which lies its recording.
+			const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
+			const auto gap    = static_cast<double>(times[0] - idle_since) * period / 1e6;
+			m_gaps++;
+			if (block.waits) {
+				m_gap_compute += gap;
+			} else {
+				const auto all    = std::max(static_cast<double>(block.recorded) / 1e6, 1e-6);
+				const auto during = std::min(gap, all);
+				auto       rest   = during;
+				for (size_t i = 0; i < block.spent.size(); ++i) {
+					const auto part = std::min(rest, during * static_cast<double>(block.spent[i]) / 1e6 / all);
+					m_gap_spent[i] += part;
+					rest -= part;
+				}
+				m_gap_recorded += rest;
+				m_gap_handover += gap - during;
+			}
+		}
 		auto done = begin;
 		const auto until = [&](uint64_t time) {
 			const auto ticks = time > done ? time - done : 0;
@@ -498,8 +546,120 @@ void GpuTimer::Collect() {
 		if (ProfileEnabled()) {
 			m_between[block.spans[0].between] += until(times[1]);
 		}
+		if (m_async_pool != nullptr) [[unlikely]] {
+			CollectAsync(block, times[0], times[1], idle_since);
+		}
 		block.tick = 0;
 	}
+}
+
+void GpuTimer::BeginAsync(vk::CommandBuffer command) {
+	auto& graphics = m_scheduler.Graphics();
+	if (m_spans == 0 || m_async_untimed) {
+		return;
+	}
+	if (m_async_pool == nullptr) {
+		const auto families = graphics.physical_device.getQueueFamilyProperties();
+		if (families[graphics.compute_queue_family].timestampValidBits < 64) {
+			m_async_untimed = true;
+			return;
+		}
+		const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
+		                                    .queryCount = AsyncBlocks * 2};
+		RequireVulkanSuccess(graphics.device.createQueryPool(&info, nullptr, &m_async_pool),
+		                     "create GPU timestamp queries");
+	}
+	if (m_async_ticks[m_async_next] != 0) {
+		Collect();
+	}
+	m_async_open = m_async_ticks[m_async_next] == 0;
+	if (m_async_open) {
+		command.resetQueryPool(m_async_pool, m_async_next * 2, 2);
+		command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_async_pool, m_async_next * 2);
+	}
+}
+
+void GpuTimer::EndAsync(vk::CommandBuffer command, uint64_t tick) {
+	if (!std::exchange(m_async_open, false) || tick == 0) {
+		return;
+	}
+	command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_async_pool, m_async_next * 2 + 1);
+	m_async_ticks[m_async_next] = tick;
+	m_async_next                = (m_async_next + 1) % AsyncBlocks;
+}
+
+// After the graphics part of a tick, which is done with both parts: what earlier compute work ran beside
+// it, then the compute part, which began after it.
+void GpuTimer::CollectAsync(const Block& block, uint64_t begin, uint64_t end, uint64_t idle_since) {
+	std::erase_if(m_async_spans, [&](const auto& span) { return span.second <= idle_since; });
+	const auto counted = std::max(begin, idle_since);
+	for (const auto& [first, last]: m_async_spans) {
+		const auto from = std::max(first, counted);
+		const auto to   = std::min(last, end);
+		m_async_beside += to > from ? to - from : 0;
+	}
+	if (block.waits && begin > idle_since) {
+		m_async_waited += begin - idle_since;
+	}
+	while (m_async_ticks[m_async_oldest] != 0 && m_async_ticks[m_async_oldest] < block.tick) {
+		m_async_ticks[m_async_oldest] = 0; // The graphics part of that tick was not timed.
+		m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
+	}
+	if (m_async_ticks[m_async_oldest] != block.tick) {
+		return;
+	}
+	std::array<uint64_t, 2> times {};
+	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
+	                         m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(),
+	                         sizeof(uint64_t), vk::QueryResultFlagBits::e64),
+	                     "read GPU timestamps");
+	const auto after = std::max(end, m_async_spans.empty() ? 0 : m_async_spans.back().second);
+	m_async_busy += times[1] - times[0];
+	m_async_change += times[0] > after ? times[0] - after : 0;
+	m_async_spans.emplace_back(times[0], times[1]);
+	m_async_ticks[m_async_oldest] = 0;
+	m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
+}
+
+// busy above is that of the graphics queue. The card's is the sum of both without what ran side by side.
+void GpuTimer::PrintAsync(FILE* out, double frames) {
+	if (!m_scheduler.Graphics().async_compute) {
+		return;
+	}
+	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
+	const auto ms = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6 / frames; };
+	auto&      stats = PerfDiag::GetStats();
+	const auto take  = [&](std::atomic<uint64_t>& value) {
+		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / frames;
+	};
+	const auto signals = take(stats.async_signals);
+	const auto held    = take(stats.async_signal_ns) / 1e6;
+	std::fprintf(out,
+	             "  ASYNC_COMPUTE per frame: submits=%.2f dispatches=%.1f busy=%.2f ms, %.2f of it beside "
+	             "graphics work | change of queue %.3f ms | graphics waited %.2f ms, asked by: page table "
+	             "%.2f, same guest queue %.2f, copy %.2f | signals held %.2f, %.2f ms each\n",
+	             take(stats.async_submits), take(stats.async_dispatches), ms(m_async_busy),
+	             ms(m_async_beside), ms(m_async_change), ms(m_async_waited),
+	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Table)]),
+	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Queue)]),
+	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Copy)]), signals,
+	             signals != 0.0 ? held / signals : 0.0);
+	std::fprintf(out, "  CARD_BUSY with both queues: %.2f ms/frame\n",
+	             ms(m_busy + m_async_busy - std::min(m_async_beside, m_async_busy)));
+	m_async_busy = m_async_beside = m_async_change = m_async_waited = 0;
+}
+
+// Of what is not printed yet, with both queues.
+double GpuTimer::BusyMs() const {
+	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
+	return static_cast<double>(m_busy + m_async_busy - std::min(m_async_beside, m_async_busy)) * period / 1e6;
+}
+
+double GpuTimer::CardBusyMs() {
+	if (m_spans != 0) {
+		Collect();
+	}
+	return m_busy_printed_ms + BusyMs();
 }
 
 void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
@@ -517,6 +677,37 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 	             static_cast<double>(m_buffers) / seconds,
 	             m_buffers != 0 ? busy / static_cast<double>(m_buffers) : 0.0,
 	             static_cast<unsigned long long>(m_skipped));
+	const auto  per     = static_cast<double>(std::max<uint64_t>(frames, 1));
+	const auto  spent   = SpentNs();
+	const auto  before  = std::exchange(m_spent_printed, spent);
+	const auto  all     = [&] {
+		double sum = m_gap_compute + m_gap_recorded + m_gap_handover;
+		for (const auto part: m_gap_spent) sum += part;
+		return sum;
+	}();
+	// What the GPU thread did in a gap is taken from the shares in the whole recording of what ended it.
+	std::fprintf(out,
+	             "  CARD_GAPS per frame, graphics queue: %.1f, together %.2f ms: waiting for the compute queue "
+	             "%.2f, recording what came next %.2f, on its way %.2f",
+	             static_cast<double>(m_gaps) / per, all / per, m_gap_compute / per, m_gap_recorded / per,
+	             m_gap_handover / per);
+	constexpr std::array names {"without a list", "all lists stopped", "waiting inside a packet",
+	                            "serving other threads"};
+	static_assert(names.size() == std::tuple_size_v<Spent>);
+	for (size_t i = 0; i < names.size(); ++i) {
+		std::fprintf(out, ", GPU thread %s %.2f", names[i], m_gap_spent[i] / per);
+	}
+	std::fprintf(out, " | GPU thread in all:");
+	for (size_t i = 0; i < names.size(); ++i) {
+		std::fprintf(out, "%s %s %.2f ms", i == 0 ? "" : ",", names[i],
+		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
+	}
+	std::fprintf(out, "\n");
+	m_gap_spent   = {};
+	m_gap_compute = m_gap_recorded = m_gap_handover = 0;
+	m_gaps                                          = 0;
+	m_busy_printed_ms += BusyMs();
+	PrintAsync(out, per);
 	if (!m_shaders.empty()) {
 		const auto per_frame = [&](uint64_t ticks) {
 			return frames != 0 ? ms(ticks) / static_cast<double>(frames) : ms(ticks);
@@ -587,6 +778,7 @@ void CommandScheduler::Shutdown() {
 		Submit();
 	}
 	m_master.Wait(CurrentTick() - 1);
+	StopAfterCompute();
 	PopPendingOperations();
 	DrainPriorityOperations();
 	m_priority_thread.request_stop();
@@ -629,6 +821,9 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 void CommandScheduler::FlushFrame() {
 	const auto tick = Submit();
 	m_command_pool.AdvanceFrameSlot(tick);
+	if (m_async_pool != nullptr) {
+		m_async_pool->AdvanceFrameSlot(tick);
+	}
 	BeginNext();
 }
 
@@ -655,25 +850,55 @@ void CommandScheduler::QueueBuffer() {
 
 void CommandScheduler::CountWork() {
 	constexpr uint32_t WorkPerCheck = 16;
+	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
+	// costs only time, for which more has to be recorded first.
+	constexpr uint32_t WorkInPass = 32;
+	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
+	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
+	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
 	if (!m_early_submit) {
 		return;
 	}
 	if (const auto tick = CurrentTick(); m_work_tick != tick) {
-		m_work_tick = tick;
-		m_work      = 0;
+		m_work_tick  = tick;
+		m_work       = 0;
+		m_work_check = WorkPerCheck;
 	}
-	if (m_work != 0 && m_work % WorkPerCheck == 0) {
-		if (m_command.OpenPass() != 0) {
-			return;
-		}
-		if (IsFree(m_work_tick - 1)) {
-			PerfDiag::GetStats().idle_submits.fetch_add(1, std::memory_order_relaxed);
+	const bool in_pass = m_command.OpenPass() != 0;
+	if (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass))) {
+		const auto before = ahead && m_work_tick > 2 && m_work >= WorkInPass ? 2u : 1u;
+		// While dispatches are recorded for the compute queue, that one counts too.
+		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
+			auto& stats = PerfDiag::GetStats();
+			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
+			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
+			const auto draw_tick = DrawTick();
 			Flush();
 			m_work_tick = CurrentTick();
+			if (in_pass) {
+				m_cut_from = draw_tick;
+				m_cut_tick = m_work_tick;
+			}
 			m_work      = 0;
 		}
+		m_work_check = m_work + WorkPerCheck;
 	}
 	m_work++;
+}
+
+void CommandScheduler::EndTrialFrame() {
+	if (g_submit_in_pass != 3) [[likely]] {
+		return;
+	}
+	using Common::DebugCounters::Counter;
+	const auto& stats = PerfDiag::GetStats();
+	m_trial_cuts = m_trial.EndFrame(
+	    SubmitTrial::Clock::now(),
+	    {.card_busy_ms = m_gpu_timer.CardBusyMs(),
+	     .bda_ms       = static_cast<double>(stats.bda_sync_ns.load(std::memory_order_relaxed)) / 1e6,
+	     .write_faults = stats.write_faults.load(std::memory_order_relaxed),
+	     .submits      = Common::DebugCounters::Get(Counter::QueueSubmits),
+	     .paused_ns    = Common::GuestPause::PausedInAllNs()});
 }
 
 void CommandScheduler::SubmitRecorded() {
@@ -705,6 +930,15 @@ void CommandScheduler::Finish() {
 }
 
 void CommandScheduler::Wait(uint64_t tick) {
+	WaitTick(tick, false);
+}
+
+void CommandScheduler::WaitFinished(uint64_t tick) {
+	WaitTick(tick, true);
+}
+
+void CommandScheduler::WaitTick(uint64_t tick, bool finished) {
+	const auto wait = [&] { finished ? m_master.WaitFinished(tick) : m_master.Wait(tick); };
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
@@ -713,10 +947,10 @@ void CommandScheduler::Wait(uint64_t tick) {
 		// resources are released only at the next GPU operation boundary.
 		const auto submitted_tick = Submit();
 		EXIT_IF(submitted_tick != tick);
-		m_master.Wait(tick);
+		wait();
 		BeginNext();
 	} else {
-		m_master.Wait(tick);
+		wait();
 	}
 }
 
@@ -807,9 +1041,13 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			m_priority_operations.pop();
 			m_priority_active_tick = operation.tick;
 		}
+		if (const auto delay = s_priority_delay_us.load(std::memory_order_relaxed); delay != 0) [[unlikely]] {
+			std::this_thread::sleep_for(std::chrono::microseconds(delay));
+		}
 		{
 			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::PriorityThread);
-			m_master.Wait(operation.tick);
+			// Its signals do not depend on what earlier ticks still have on the compute queue.
+			m_master.WaitFinished(operation.tick);
 		}
 		if (!stop.stop_requested()) {
 			RunOperation(std::move(operation.callback));
@@ -832,13 +1070,17 @@ void CommandScheduler::DrainPriorityOperations() {
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
-	m_operation_available.wait(lock, [this, tick] {
+	const auto done = [this, tick] {
 		const bool active_before_or_at =
 		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
 		const bool queued_before_or_at =
 		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
 		return !active_before_or_at && !queued_before_or_at;
-	});
+	};
+	if (!done()) {
+		const PerfDiag::GpuThreadScope scope(PerfDiag::GpuThreadTime::Wait);
+		m_operation_available.wait(lock, done);
+	}
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
@@ -856,13 +1098,165 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 	return m_master.IsFree(tick);
 }
 
+bool CommandScheduler::IsFinished(uint64_t tick) {
+	if (m_master.IsFinished(tick)) {
+		return true;
+	}
+	m_master.Refresh();
+	return m_master.IsFinished(tick);
+}
+
+bool CommandScheduler::IsGraphicsDone(uint64_t tick) {
+	if (m_master.KnownGraphicsTick() >= tick) {
+		return true;
+	}
+	m_master.Refresh();
+	return m_master.KnownGraphicsTick() >= tick;
+}
+
 void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
 
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
+	if (m_follows && !m_hoists) [[unlikely]] {
+		WaitForCompute(PerfDiag::AsyncWait::Queue);
+	}
 	return m_command;
+}
+
+CommandBuffer& CommandScheduler::Buffer() {
+	EXIT_IF(m_command.IsInvalid());
+	return m_command;
+}
+
+void CommandScheduler::BeginList(uint32_t guest_queue) {
+	m_guest_queue = guest_queue;
+	m_follows     = m_async_tick != 0 && guest_queue == m_async_queue;
+}
+
+bool CommandScheduler::UsesComputeQueue() const noexcept {
+	return m_graphics.async_compute && !m_coalesce_submit && !m_parallel_cp;
+}
+
+CommandBuffer& CommandScheduler::OpenCompute() {
+	if (m_async_open) [[likely]] {
+		return m_async_command;
+	}
+	EXIT_IF(!UsesComputeQueue());
+	if (m_async_tick != 0 && m_async_queue != m_guest_queue) {
+		// Only one guest queue's order is kept.
+		WaitForCompute(PerfDiag::AsyncWait::Queue);
+	}
+	if (m_command.m_touched) {
+		// Earlier work goes to the card now. The tick then holds only what these dispatches need.
+		Flush();
+	}
+	if (m_async_pool == nullptr) {
+		m_async_pool = std::make_unique<CommandPool>(
+		    m_graphics, m_master, m_graphics.compute_queue_family, m_pool_reuse, m_recorded);
+	}
+	m_async_command.m_buffer = m_async_pool->Commit();
+	if (m_recorded) {
+		CommandRecorder::RouteBeside(m_async_command.m_buffer);
+	}
+	m_async_command.Begin();
+	m_gpu_timer.BeginAsync(m_async_command.m_buffer);
+	m_async_command.m_touched = false;
+	m_async_queue             = m_guest_queue;
+	m_async_open              = true;
+	m_follows                 = true;
+	return m_async_command;
+}
+
+void CommandScheduler::WaitForCompute(PerfDiag::AsyncWait cause) {
+	if (RecordsCompute()) {
+		Flush();
+	}
+	if (m_async_tick != 0) {
+		if (!IsFinished(m_async_tick)) {
+			PerfDiag::GetStats().async_waits[static_cast<size_t>(cause)].fetch_add(
+			    1, std::memory_order_relaxed);
+			if (m_command.m_touched) {
+				Flush(); // What is recorded already does not have to wait.
+			}
+		}
+		// Also if they are done: the wait makes what they wrote visible to the graphics queue.
+		m_graphics_wait = std::exchange(m_async_tick, 0);
+	}
+	m_follows = m_async_open;
+}
+
+bool CommandScheduler::ComputeBehind() {
+	if (!m_graphics.async_compute || m_guest_queue != m_async_queue) [[likely]] {
+		return false;
+	}
+	return RecordsCompute() || HoldsSignals() || !IsFinished(m_async_last);
+}
+
+bool CommandScheduler::ComputeRuns() {
+	return m_graphics.async_compute && (RecordsCompute() || !IsFinished(m_async_last));
+}
+
+void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& operation, bool all_work) {
+	const auto start = std::chrono::steady_clock::now();
+	auto       run   = [this, operation = std::move(operation), start]() mutable {
+		operation();
+		const auto held  = std::chrono::steady_clock::now() - start;
+		auto&      stats = PerfDiag::GetStats();
+		stats.async_signals.fetch_add(1, std::memory_order_relaxed);
+		stats.async_signal_ns.fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()),
+		    std::memory_order_relaxed);
+		m_after_count.fetch_sub(1, std::memory_order_release);
+	};
+	m_after_count.fetch_add(1, std::memory_order_relaxed);
+	QueueAfterCompute(std::move(run), all_work);
+}
+
+void CommandScheduler::ResumeAfterCompute(Common::UniqueFunction<void>&& operation) {
+	QueueAfterCompute(std::move(operation), false);
+}
+
+void CommandScheduler::QueueAfterCompute(Common::UniqueFunction<void>&& operation, bool all_work) {
+	const auto compute = RecordsCompute() ? CurrentTick() : m_async_last;
+	const auto tick    = all_work ? CurrentTick() : compute;
+	if (!m_after_thread.joinable()) {
+		m_after_thread = std::jthread([this](std::stop_token stop) { AfterComputeThread(stop); });
+	}
+	{
+		std::lock_guard lock(m_after_mutex);
+		m_after_compute.push({{std::move(operation), tick}, compute});
+	}
+	m_after_available.notify_one();
+}
+
+void CommandScheduler::StopAfterCompute() {
+	if (m_after_thread.joinable()) {
+		m_after_thread.request_stop();
+		m_after_thread.join();
+	}
+	m_after_count.store(0, std::memory_order_relaxed);
+}
+
+void CommandScheduler::AfterComputeThread(std::stop_token stop) {
+	for (;;) {
+		AfterOperation next;
+		{
+			std::unique_lock lock(m_after_mutex);
+			// Once stopped, what is left still runs: all ticks are done then.
+			if (!m_after_available.wait(lock, stop, [this] { return !m_after_compute.empty(); })) {
+				return;
+			}
+			next = std::move(m_after_compute.front());
+			m_after_compute.pop();
+		}
+		// A later tick can be done before the dispatches.
+		m_master.WaitFinished(next.compute_tick);
+		m_master.WaitFinished(next.tick);
+		m_context.SendToGpu(std::move(next.callback));
+	}
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {
@@ -874,12 +1268,37 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
 	m_gpu_timer.BeginBuffer();
+	m_command.m_touched = false;
 	return m_command;
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const bool async = RecordsCompute();
+	if (m_async_open) [[unlikely]] {
+		// One without a dispatch is dropped.
+		m_gpu_timer.EndAsync(m_async_command.Handle(PerfDiag::ComputeBarrier::Submit),
+		                     async ? CurrentTick() : 0);
+		m_async_command.End();
+		m_async_open = false;
+	}
+	if (const auto done = m_master.KnownComputeTick(); done > m_async_waited) [[unlikely]] {
+		// This wait is over already. It makes what the dispatches wrote visible to this queue, also if
+		// later ones still run.
+		m_graphics_wait = std::max(m_graphics_wait, done);
+		m_async_tick    = done >= m_async_tick ? 0 : m_async_tick;
+	}
+	m_async_waited = std::max(m_async_waited, m_graphics_wait);
+	if (m_graphics_wait != 0) [[unlikely]] {
+		submit.AddWait(m_master.ComputeHandle(), m_graphics_wait);
+	}
 	if (!m_command.IsInvalid()) {
-		m_gpu_timer.EndBuffer();
+		if (m_command.OpenPass() != 0) {
+			// The next submission can take up the pass with its targets in the same state, which gives no
+			// barrier, and submissions alone do not order their attachments' loads after the stores here.
+			m_command.EndRendering();
+			(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Submit);
+		}
+		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait));
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;
@@ -892,11 +1311,15 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_graphics.queue == nullptr);
 
 	// Only one thread at a time submits a scheduler's work, so ticks follow the order of submission.
+	if (async) [[unlikely]] {
+		m_master.NoteCompute(CurrentTick());
+	}
 	const auto tick = m_master.NextTick();
 	submit.AddSignal(m_master.Handle(), tick);
+	m_graphics_wait          = 0;
 	auto&              pages = m_context.GetPageManager();
 	const QueuedSubmit work {
-	    &m_graphics, &m_submit_scratch, submit, tick, &pages, pages.Closes()};
+	    &m_graphics, &m_submit_scratch, submit, tick, &pages, pages.Closes(), false};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit2, &work, sizeof(work), m_pending_buffers);
 	} else {
@@ -908,9 +1331,29 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		             static_cast<uint32_t>(m_pending_buffers.size()));
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	if (async) [[unlikely]] {
+		SubmitInfo after;
+		after.AddWait(m_master.Handle(), tick);
+		after.AddSignal(m_master.ComputeHandle(), tick);
+		const QueuedSubmit beside {
+		    &m_graphics, &m_submit_scratch, after, tick, &pages, pages.Closes(), true};
+		if (m_recorded) {
+			CommandRecorder::EnqueueSubmit(&QueueSubmit2, &beside, sizeof(beside),
+			                               {&m_async_command.m_buffer, 1});
+		} else {
+			QueueSubmit2(&beside, &m_async_command.m_buffer, 1);
+		}
+		PerfDiag::GetStats().async_submits.fetch_add(1, std::memory_order_relaxed);
+		m_async_tick = m_async_last = tick;
+	}
+	m_async_command.m_buffer = nullptr;
+	m_follows                = m_async_tick != 0 && m_guest_queue == m_async_queue;
 
 	m_pending_buffers.clear();
 	m_command_pool.MaybeAdvanceSlot(tick);
+	if (async) {
+		m_async_pool->MaybeAdvanceSlot(tick);
+	}
 	return tick;
 }
 

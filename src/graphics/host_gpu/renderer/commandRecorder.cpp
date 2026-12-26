@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <new>
@@ -17,8 +18,7 @@
 #include <utility>
 #include <vector>
 
-// From Erlou93/KytyPS5-Yotei 68990911 (GPL-2.0), without its record packets, queued descriptor
-// writes and traces. See commandRecorder.h for the overview; this file holds the details.
+// From Erlou93/KytyPS5-Yotei 68990911 (GPL-2.0), without its record packets and traces. See commandRecorder.h for the overview; this file holds the details.
 //
 // Which calls go where (the dispatcher members are replaced in Install):
 // - Serialized (KYTY_RECORD_CUSTOM_HOOKS and KYTY_RECORD_POD_HOOKS): every command the renderer
@@ -179,6 +179,9 @@ public:
 	void SyncSubmits() { SyncSubmits(Submitted()); }
 	void SyncSubmits(uint64_t submitted) { WaitForRead(submitted, Reason::Queue); }
 	[[nodiscard]] uint64_t Submitted() const { return m_submitted.load(std::memory_order_acquire); }
+
+	// On the recording side: a descriptor set is written by the worker.
+	void NoteSetWritten() noexcept { m_sets_written++; }
 
 	void ClearFallbacks() { m_fallbacks.clear(); }
 	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) {
@@ -365,6 +368,7 @@ private:
 	uint64_t                 m_cached_read = 0; // The last m_read seen.
 	uint64_t                 m_commands    = 0; // Since the last Print, as the two below.
 	uint64_t                 m_bytes       = 0;
+	uint64_t                 m_sets_written = 0;
 	uint64_t                 m_max_ring    = 0; // The most the worker was behind, where it was looked at.
 	uint8_t                  m_pad0[64] {};
 
@@ -395,10 +399,13 @@ private:
 Recorder* g_recorder = nullptr;
 
 // The command buffer the recorder serializes commands for (null: none).
+// Two can be open at once: the scheduler's buffer and the one of its compute queue.
 std::atomic<VkCommandBuffer> g_routed {nullptr};
+std::atomic<VkCommandBuffer> g_routed_beside {nullptr};
 
 [[nodiscard]] inline bool IsRouted(VkCommandBuffer buffer) noexcept {
-	return buffer != nullptr && buffer == g_routed.load(std::memory_order_relaxed);
+	return buffer != nullptr && (buffer == g_routed.load(std::memory_order_relaxed) ||
+	                             buffer == g_routed_beside.load(std::memory_order_relaxed));
 }
 
 void Recorder::Print(FILE* out, double seconds, uint64_t frames) {
@@ -416,9 +423,10 @@ void Recorder::Print(FILE* out, double seconds, uint64_t frames) {
 	for (size_t i = 0; i < m_drains.size(); ++i) {
 		std::fprintf(out, " %s=%.2f", ReasonNames[i], take(m_drains[i]));
 	}
-	std::fprintf(out, " | wakes=%.1f max_ring=%.1f KB\n", take(m_wakes),
-	             static_cast<double>(m_max_ring) / 1024.0);
-	m_commands = m_bytes = m_max_ring = 0;
+	std::fprintf(out, " | wakes=%.1f max_ring=%.1f KB | sets written there=%.1f\n", take(m_wakes),
+	             static_cast<double>(m_max_ring) / 1024.0,
+	             static_cast<double>(m_sets_written) * per_frame);
+	m_commands = m_bytes = m_max_ring = m_sets_written = 0;
 	// The unserialized commands: candidates for a hook.
 	for (const auto& [name, hits]: m_fallbacks) {
 		if (hits->load(std::memory_order_relaxed) != 0) {
@@ -694,7 +702,8 @@ VkResult VKAPI_PTR Hook_vkEndCommandBuffer(VkCommandBuffer buffer) {
 			const VkResult result = g_real.vkEndCommandBuffer(buffer);
 			EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 		});
-		g_routed.store(nullptr, std::memory_order_release);
+		(buffer == g_routed.load(std::memory_order_relaxed) ? g_routed : g_routed_beside)
+		    .store(nullptr, std::memory_order_release);
 		return VK_SUCCESS;
 	}
 	return g_real.vkEndCommandBuffer(buffer);
@@ -1315,6 +1324,11 @@ void Shutdown() {
 	}
 }
 
+void RouteBeside(vk::CommandBuffer buffer) {
+	EXIT_IF(g_routed_beside.load(std::memory_order_relaxed) != nullptr);
+	g_routed_beside.store(static_cast<VkCommandBuffer>(buffer), std::memory_order_release);
+}
+
 void Route(vk::CommandBuffer buffer) {
 	if (g_routed.load(std::memory_order_relaxed) != nullptr) {
 		// Another renderer's open buffer: its next commands go straight to the driver.
@@ -1381,6 +1395,38 @@ void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
 		g_recorder->NoteAwaitsPipeline(false);
 		g_real_bind_pipeline(native, native_point, built);
 	});
+}
+
+// KYTY_RECORD_SET_WRITES, see WriteAndBindSet.
+static const bool g_record_set_writes = [] {
+	const char* value = std::getenv("KYTY_RECORD_SET_WRITES");
+	return value == nullptr || value[0] != '0';
+}();
+
+void WriteAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point,
+                     vk::PipelineLayout layout, vk::DescriptorSet set,
+                     std::span<const vk::WriteDescriptorSet> writes) {
+	const auto  count  = static_cast<uint32_t>(writes.size());
+	const auto* native = reinterpret_cast<const VkWriteDescriptorSet*>(writes.data());
+	size_t      bytes  = 0;
+	if (g_record_set_writes && IsRouted(buffer) && WritesBytes(count, native, bytes) && Fits(bytes))
+	    [[likely]] {
+		Packet      packet(bytes);
+		const auto* copies = CopyWrites(packet, count, native);
+		packet.Commit([native_device = static_cast<VkDevice>(device),
+		               native_buffer = static_cast<VkCommandBuffer>(buffer),
+		               native_layout = static_cast<VkPipelineLayout>(layout),
+		               native_set    = static_cast<VkDescriptorSet>(set),
+		               native_point  = static_cast<VkPipelineBindPoint>(point), count, copies] {
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSets(native_device, count, copies, 0, nullptr);
+			g_real.vkCmdBindDescriptorSets(native_buffer, native_point, native_layout, 0, 1, &native_set, 0,
+			                               nullptr);
+		});
+		g_recorder->NoteSetWritten();
+		return;
+	}
+	device.updateDescriptorSets(count, writes.data(), 0, nullptr);
+	buffer.bindDescriptorSets(point, layout, 0, 1, &set, 0, nullptr);
 }
 
 void SyncQueue() {

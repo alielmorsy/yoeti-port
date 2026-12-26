@@ -286,6 +286,10 @@ uint64_t PausedForNs() {
 	return since != 0 ? Common::SteadyNs() - since : 0;
 }
 
+uint64_t PausedInAllNs() {
+	return g_ns_clock.offset.load(std::memory_order_acquire) + PausedForNs();
+}
+
 uint64_t HostTsc() {
 #if defined(_M_X64) || defined(__x86_64__)
 	return __rdtsc();

@@ -21,6 +21,9 @@ struct TransferSubmit {
 	vk::Fence         fence; // Reset right before the submission.
 	vk::Semaphore     master;
 	uint64_t          tick = 0; // The copy waits for it.
+	// Also for this one, if not null: the timeline of the compute queue.
+	vk::Semaphore     compute;
+	uint64_t          compute_tick = 0;
 	// CommandRecorder::Submits() if the tick may not be submitted yet, or 0. A queue that waits for a
 	// tick not submitted yet is valid, but froze RTX 50 cards elsewhere.
 	uint64_t          submits = 0;

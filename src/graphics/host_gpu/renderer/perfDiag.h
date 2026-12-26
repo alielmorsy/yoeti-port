@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <set>
@@ -99,7 +100,29 @@ inline constexpr std::array<const char*, static_cast<size_t>(ComputeBarrier::Cou
     kComputeBarrierNames {"access", "address", "gds",     "writer",
                           "alone",  "upload",  "command", "submit"};
 
+// Why the graphics queue waited for the compute queue (KYTY_ASYNC_COMPUTE).
+enum class AsyncWait : uint8_t {
+	Table, // A buffer enters or leaves the page table, or takes over another's bytes.
+	Queue, // The same guest queue goes on with other GPU work.
+	Copy,  // A copy back on the graphics queue.
+	Count
+};
+
+// What the GPU thread does when it does not record.
+enum class GpuThreadTime : uint8_t {
+	NoList,
+	Stopped, // All lists.
+	Wait,    // Inside a packet, for the card or its callbacks.
+	Request, // For other threads.
+	Count
+};
+
 struct Stats {
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(AsyncWait::Count)> async_waits {};
+	std::atomic<uint64_t>                           async_submits {0};
+	std::atomic<uint64_t>                           async_dispatches {0};
+	std::atomic<uint64_t>                           async_signals {0}; // Held back until the work is done.
+	std::atomic<uint64_t>                           async_signal_ns {0};
 	std::array<std::atomic<uint64_t>, kPathCount>   readback_paths {};
 	std::array<std::atomic<uint64_t>, kReasonCount> wait_count {};
 	std::array<std::atomic<uint64_t>, kReasonCount> wait_ns {};
@@ -119,8 +142,12 @@ struct Stats {
 	std::atomic<uint64_t>                           loops_opened {0};      // See PrepareLoopStore.
 	std::atomic<uint64_t>                           loops_in_place {0};
 	std::atomic<uint64_t>                           waits_released {0};    // See FindsReadyCompute.
+	// Never reset: the GPU thread's time without recording, and what SubmitTrial compares.
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(GpuThreadTime::Count)> gpu_thread_ns {};
+	std::atomic<uint64_t>                           bda_sync_ns {0}, write_faults {0};
 	// Sleeps of the GPU thread while every list waits for a label.
 	std::atomic<uint64_t>                           label_sleeps {0}, label_sleep_ns {0};
+	std::atomic<uint64_t>                           labels_seen {0}; // By watching instead.
 	// Stores over the limit: read back without a wait, waited for the GPU, still made in place.
 	std::atomic<uint64_t>                           host_store_finished {0};
 	std::atomic<uint64_t>                           host_store_waits {0};
@@ -130,9 +157,36 @@ struct Stats {
 	std::atomic<uint64_t>                           cpu_only_loads {0};    // See CpuOnlyLoads.
 	// By place, never reset: loads compared before and after the wait, and those that differed.
 	std::array<std::atomic<uint64_t>, 3>            cpu_only_checks {}, cpu_only_wrong {};
+	// Clean-byte read faults on pages with GPU-written bytes.
+	std::atomic<uint64_t>                           host_load_faults {0};
+	std::atomic<uint64_t>                           host_loads {0};
+	std::atomic<uint64_t>                           host_load_bulk {0};
+	std::atomic<uint64_t>                           host_load_checks {0};
+	std::atomic<uint64_t>                           host_load_wrong {0};
+	// Host-mediated direct writes through the backing alias (KYTY_FAST_WRITES).
+	std::atomic<uint64_t>                           fast_writes_libc_calls {0};
+	std::atomic<uint64_t>                           fast_writes_libc_bytes {0};
+	std::atomic<uint64_t>                           fast_writes_agc_calls {0};
+	std::atomic<uint64_t>                           fast_writes_agc_bytes {0};
+	std::atomic<uint64_t>                           fast_writes_ro {0};
+	std::atomic<uint64_t>                           fast_writes_gpu {0};
+	std::atomic<uint64_t>                           fast_writes_opened {0};
+	std::atomic<uint64_t>                           fast_writes_invalidated {0};
+	std::atomic<uint64_t>                           fast_writes_fallback {0};
+	std::atomic<uint64_t>                           fast_writes_checked {0};
+	std::atomic<uint64_t>                           fast_writes_wrong {0};
+	// Bone matrices written at once, see SkinMatrixWrites. Those to open pages are left to the game.
+	std::atomic<uint64_t>                           skin_writes {0};
+	std::atomic<uint64_t>                           skin_bytes {0};
+	std::atomic<uint64_t>                           skin_open {0};
+	std::atomic<uint64_t>                           skin_fallback {0}; // The rest by plain stores.
+	std::atomic<uint64_t>                           skin_refused {0};  // Overlap or too many.
+	std::atomic<uint64_t>                           skin_checked {0};
+	std::atomic<uint64_t>                           skin_wrong {0};
 	std::atomic<uint64_t>                           texture_upload_bytes {0};
 	std::atomic<uint64_t>                           gc_calls {0};
 	std::atomic<uint64_t>                           idle_submits {0};
+	std::atomic<uint64_t>                           pass_submits {0}; // Of these: inside a pass.
 	std::atomic<uint64_t>                           readbacks_inside {0}; // Served within a packet.
 	std::atomic<uint64_t>                           readbacks_joined {0}; // Shared a copy.
 	std::atomic<uint64_t>                           readbacks_recorded {0}; // Of unsubmitted writes.
@@ -148,6 +202,8 @@ struct Stats {
 	// Transfer-queue copies whose writes were finished at submission, and the others.
 	std::atomic<uint64_t>                           finished_copies {0};
 	std::atomic<uint64_t>                           unfinished_copies {0};
+	std::atomic<uint64_t>                           requests {0}; // Of SendReadbackSync.
+	std::atomic<uint64_t>                           requests_awake {0}; // Answered before the thread slept.
 	std::atomic<uint64_t>                           held_up_copies {0}; // Not waited for: see IsHeldUp.
 	std::atomic<uint64_t>                           transfer_thread_submits {0};
 	std::atomic<uint64_t>                           transfer_thread_ns {0};
@@ -174,6 +230,18 @@ struct Stats {
 	std::atomic<uint64_t>                           textures_kept {0}; // Found in ResolveCache's table.
 	std::atomic<uint64_t>                           textures_resolved {0};
 	std::atomic<uint64_t>                           textures_refused {0};
+	std::atomic<uint64_t>                           image_fills_consumed {0}; // Without a dispatch.
+	std::atomic<uint64_t>                           image_fills_cleared {0};  // See KYTY_IMAGE_FILLS.
+	std::atomic<uint64_t>                           image_fills_dcc {0};
+	std::atomic<uint64_t>                           image_fill_bytes {0};
+	std::atomic<uint64_t>                           image_fills_loaded {0};
+	std::atomic<uint64_t>                           image_fills_other {0};
+	std::atomic<uint64_t>                           image_fills_checked {0};
+	std::atomic<uint64_t>                           image_fills_wrong {0};
+	std::atomic<uint64_t>                           fetched_ahead {0}; // Draws and dispatches, see FetchAhead.
+	std::atomic<uint64_t>                           run_waits {0}; // For a thread that prepares one.
+	std::atomic<uint64_t>                           run_wait_ns {0};
+	std::atomic<uint64_t>                           run_wait_peak {0};
 	std::atomic<uint64_t>                           draws_noted {0}; // See KYTY_WORKER_READS.
 	std::atomic<uint64_t>                           draws_prepared {0};
 	std::atomic<uint64_t>                           draws_wrong {0};
@@ -279,7 +347,11 @@ inline void NoteBdaCause(WriteHistory::BdaCause cause, uint32_t opcode = 0) {
 	}
 }
 
+inline Stats& GetStats() noexcept;
 inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time) {
+	GetStats().bda_sync_ns.fetch_add(
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time).count()),
+	    std::memory_order_relaxed);
 	auto&      history = GetWriteHistory();
 	const auto cause   = std::exchange(history.bda_cause, WriteHistory::Nothing);
 	const auto add     = [&](WriteHistory::BdaSyncs& syncs) {
@@ -349,7 +421,41 @@ struct ScopedWaitReasonIfUnknown {
 	~ScopedWaitReasonIfUnknown() noexcept { g_current_reason = prev; }
 };
 
+// Set on the GPU thread, except where the time already counts for something else.
+inline thread_local bool t_counts_gpu_thread = false;
+
+inline void AddGpuThreadTime(GpuThreadTime what, uint64_t ns) noexcept {
+	if (t_counts_gpu_thread) {
+		GetStats().gpu_thread_ns[static_cast<size_t>(what)].fetch_add(ns, std::memory_order_relaxed);
+	}
+}
+
+// Counts its lifetime on the GPU thread, and nothing within it.
+class GpuThreadScope {
+public:
+	explicit GpuThreadScope(GpuThreadTime what) noexcept
+	    : m_what(what), m_counts(std::exchange(t_counts_gpu_thread, false)),
+	      m_start(m_counts ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {}
+	~GpuThreadScope() noexcept {
+		t_counts_gpu_thread = m_counts;
+		if (m_counts) {
+			AddGpuThreadTime(m_what, static_cast<uint64_t>(
+			                             std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                 std::chrono::steady_clock::now() - m_start)
+			                                 .count()));
+		}
+	}
+	GpuThreadScope(const GpuThreadScope&)            = delete;
+	GpuThreadScope& operator=(const GpuThreadScope&) = delete;
+
+private:
+	GpuThreadTime                         m_what;
+	bool                                  m_counts;
+	std::chrono::steady_clock::time_point m_start;
+};
+
 inline void RecordWait(WaitReason r, uint64_t ns) noexcept {
+	AddGpuThreadTime(GpuThreadTime::Wait, ns);
 	const auto idx = static_cast<size_t>(r);
 	if (idx < kReasonCount) {
 		auto& s = GetStats();
@@ -564,12 +670,22 @@ inline void RecordOrderedAppend(uint64_t groups) noexcept {
 	s.ordered_append_groups.fetch_add(groups, std::memory_order_relaxed);
 }
 
+// KYTY_PERF_LOG=0: no statistics. They are still taken now and then, as that empties what they count.
+inline FILE* PrintTarget() noexcept {
+	static FILE* const target = [] {
+		const char* env = std::getenv("KYTY_PERF_LOG");
+		FILE*       off = env != nullptr && *env == '0' ? std::fopen("NUL", "w") : nullptr;
+		return off != nullptr ? off : stderr;
+	}();
+	return target;
+}
+
 inline bool TakePrintInterval(double& out_seconds) noexcept {
 	using Clock = std::chrono::steady_clock;
 	static Clock::time_point last = Clock::now();
 	const auto               now  = Clock::now();
 	const double             sec  = std::chrono::duration<double>(now - last).count();
-	if (sec < 2.0) {
+	if (sec < (PrintTarget() == stderr ? 2.0 : 60.0)) {
 		return false;
 	}
 	last        = now;
@@ -617,12 +733,16 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	};
 	std::fprintf(out,
 	             "  READBACK_PATHS: transfer_ready=%.1f/s transfer_pending=%.1f/s deferred=%.1f/s "
-	             "guest_transfer=%.1f/s drain=%.1f/s | early submits: idle=%.1f/s hot=%.1f/s\n",
+	             "guest_transfer=%.1f/s drain=%.1f/s | early submits: idle=%.1f/s (inside a "
+	             "pass %.1f/s) hot=%.1f/s | requests %.1f/s, answered before a sleep %.1f/s\n",
 	             path(ReadbackPath::TransferReady), path(ReadbackPath::TransferPending),
 	             path(ReadbackPath::Deferred), path(ReadbackPath::GuestTransfer),
 	             path(ReadbackPath::Drain),
 	             s.idle_submits.exchange(0, std::memory_order_relaxed) / seconds,
-	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds);
+	             s.pass_submits.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.hot_submits.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.requests.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.requests_awake.exchange(0, std::memory_order_relaxed) / seconds);
 	{
 		const auto faults = s.host_store_faults.exchange(0, std::memory_order_relaxed);
 		const auto stored = s.host_stores.exchange(0, std::memory_order_relaxed);
@@ -642,6 +762,32 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             done / seconds, waits / seconds,
 		             s.host_store_kept.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.cpu_only_loads.exchange(0, std::memory_order_relaxed) / seconds);
+		std::fprintf(out,
+		             "  FAST_WRITES: libc=%.1f/s (%.1f KB/s) agc=%.1f/s (%.1f KB/s) | ro=%.1f/s "
+		             "gpu=%.1f/s opened=%.1f/s inval=%.1f/s fallback=%.1f/s | checked %llu wrong "
+		             "%llu\n",
+		             s.fast_writes_libc_calls.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_libc_bytes.exchange(0, std::memory_order_relaxed) / 1024.0 / seconds,
+		             s.fast_writes_agc_calls.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_agc_bytes.exchange(0, std::memory_order_relaxed) / 1024.0 / seconds,
+		             s.fast_writes_ro.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_gpu.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_opened.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_invalidated.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.fast_writes_fallback.exchange(0, std::memory_order_relaxed) / seconds,
+		             static_cast<unsigned long long>(s.fast_writes_checked.load()),
+		             static_cast<unsigned long long>(s.fast_writes_wrong.load()));
+		const auto skin_bytes = static_cast<double>(s.skin_bytes.exchange(0, std::memory_order_relaxed));
+		std::fprintf(out,
+		             "  SKIN_MATRICES: at once %.1f/s (%.1f KB/s, %.0f stores/s of the game), to open "
+		             "pages %.1f/s, fallback %.1f/s, refused %.1f/s | checked %llu wrong %llu\n",
+		             s.skin_writes.exchange(0, std::memory_order_relaxed) / seconds,
+		             skin_bytes / 1024.0 / seconds, skin_bytes / 16.0 / seconds,
+		             s.skin_open.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.skin_fallback.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.skin_refused.exchange(0, std::memory_order_relaxed) / seconds,
+		             static_cast<unsigned long long>(s.skin_checked.load()),
+		             static_cast<unsigned long long>(s.skin_wrong.load()));
 		if (std::ranges::any_of(s.cpu_only_checks, [](const auto& count) { return count != 0; })) {
 			std::fprintf(out,
 			             "  EMITTER_LOADS so far, different of compared: 0x11ddb62 %llu of %llu | "
@@ -654,15 +800,25 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 			             static_cast<unsigned long long>(s.cpu_only_checks[2].load()));
 		}
 		std::fprintf(out,
+		             "  LOADS_IN_PLACE: %.1f/s of %.1f/s read faults on GPU data (bulk %.1f/s) | "
+		             "checked %llu wrong %llu\n",
+		             s.host_loads.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.host_load_faults.exchange(0, std::memory_order_relaxed) / seconds,
+		             s.host_load_bulk.exchange(0, std::memory_order_relaxed) / seconds,
+		             static_cast<unsigned long long>(s.host_load_checks.load()),
+		             static_cast<unsigned long long>(s.host_load_wrong.load()));
+		std::fprintf(out,
 		             "    stores past closed pages after repeated faults: %.1f/s | copy loops: pages "
 		             "opened together %.1f/s, stored in place %.1f/s | compute queues released during a "
-		             "graphics list %.1f/s | GPU thread asleep for labels %.1f/s, %.1f ms/s\n",
+		             "graphics list %.1f/s | GPU thread asleep for labels %.1f/s, %.1f ms/s, "
+		             "labels seen by watching %.1f/s\n",
 		             s.stores_past.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.loops_opened.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.loops_in_place.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.waits_released.exchange(0, std::memory_order_relaxed) / seconds,
 		             s.label_sleeps.exchange(0, std::memory_order_relaxed) / seconds,
-		             s.label_sleep_ns.exchange(0, std::memory_order_relaxed) / 1e6 / seconds);
+		             s.label_sleep_ns.exchange(0, std::memory_order_relaxed) / 1e6 / seconds,
+		             s.labels_seen.exchange(0, std::memory_order_relaxed) / seconds);
 		const auto traced = s.rays_traced.exchange(0, std::memory_order_relaxed);
 		const auto partly = s.rays_partly.exchange(0, std::memory_order_relaxed);
 		const auto walked = s.rays_walked.exchange(0, std::memory_order_relaxed);
@@ -861,10 +1017,28 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames,
 	             s.textures_refused.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
-	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu\n",
+	             "  IMAGE_FILLS per frame: cleared instead of a dispatch %.2f, instead of a load %.2f and by DCC "
+	             "blocks %.2f, %.2f MB not loaded | missed: loaded after all %.2f, part of an image or other "
+	             "layout %.2f | checked %llu, wrong %llu in all\n",
+	             s.image_fills_consumed.exchange(0, std::memory_order_relaxed) / frames,
+	             s.image_fills_cleared.exchange(0, std::memory_order_relaxed) / frames,
+	             s.image_fills_dcc.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<double>(s.image_fill_bytes.exchange(0, std::memory_order_relaxed)) / 1048576.0 /
+	                 frames,
+	             s.image_fills_loaded.exchange(0, std::memory_order_relaxed) / frames,
+	             s.image_fills_other.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.image_fills_checked.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.image_fills_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out,
+	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | with "
+	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
-	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)));
+	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)),
+	             s.fetched_ahead.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_waits.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
+	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6);
 	std::fprintf(out,
 	             "  GPU_CLOSES per frame: %.1f ranges closed for GPU writes, %.1f if each submission "
 	             "closed its own at once | PLAIN_READS: %.1f, wrong %llu\n",

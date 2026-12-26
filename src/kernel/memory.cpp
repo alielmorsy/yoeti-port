@@ -819,11 +819,104 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (size > 8 && g_gpu_resources != nullptr) [[likely]] {
+		g_gpu_resources->GetPageManager().NoteWrite(vaddr, size);
+	}
 	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
 	if (written && g_gpu_resources != nullptr) [[likely]] {
 		g_gpu_resources->GetPageManager().NoteWrite(vaddr, size);
 	}
 	return written;
+}
+
+bool TryFillBacking(uint64_t vaddr, uint8_t value, uint64_t size) {
+	if (size > 0 && g_gpu_resources != nullptr) [[likely]] {
+		g_gpu_resources->GetPageManager().NoteWrite(vaddr, size);
+	}
+	const bool filled = g_guest_address_space->TryFillBacking(vaddr, value, size);
+	if (filled && g_gpu_resources != nullptr) [[likely]] {
+		g_gpu_resources->GetPageManager().NoteWrite(vaddr, size);
+	}
+	return filled;
+}
+
+bool IsGuestBacked(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space != nullptr && g_guest_address_space->IsBacked(vaddr, size);
+}
+
+WatchKind PageWatchState(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) [[unlikely]] {
+		return WatchKind::Unwatched;
+	}
+	const auto* watchers = static_cast<const std::atomic<const uint8_t*>*>(PageWatchers());
+	if (watchers == nullptr) [[unlikely]] {
+		return WatchKind::Unwatched;
+	}
+	if (UINT64_MAX - vaddr < size) [[unlikely]] {
+		return WatchKind::Outside;
+	}
+	const uint64_t last_addr = vaddr + size - 1u;
+	constexpr uint64_t region_count =
+	    Graphics::TRACKER_ADDRESS_SIZE / Graphics::TRACKER_REGION_SIZE;
+	if (((vaddr ^ last_addr) & ~(Graphics::TRACKER_PAGE_SIZE - 1u)) == 0) [[likely]] {
+		const auto page   = vaddr / Graphics::TRACKER_PAGE_SIZE;
+		const auto region = page / Graphics::TRACKER_REGION_PAGES;
+		if (region >= region_count) [[unlikely]] {
+			return WatchKind::Outside;
+		}
+		const auto* pages = watchers[region].load(std::memory_order_relaxed);
+		if (pages == nullptr) [[likely]] {
+			return WatchKind::Unwatched;
+		}
+		uint16_t state = 0;
+		std::memcpy(&state, pages + (page % Graphics::TRACKER_REGION_PAGES) * Graphics::TRACKER_PAGE_STATE_SIZE,
+		            sizeof(state));
+		if (state == 0) [[likely]] {
+			return WatchKind::Unwatched;
+		}
+		return (state >> (Graphics::TRACKER_PAGE_ACCESS_OFFSET * 8u)) != 0 ? WatchKind::Access
+		                                                                   : WatchKind::WriteOnly;
+	}
+	WatchKind result = WatchKind::Unwatched;
+	for (auto page = vaddr / Graphics::TRACKER_PAGE_SIZE;
+	     page <= last_addr / Graphics::TRACKER_PAGE_SIZE; ++page) {
+		const auto region = page / Graphics::TRACKER_REGION_PAGES;
+		if (region >= region_count) [[unlikely]] {
+			return WatchKind::Outside;
+		}
+		const auto* pages = watchers[region].load(std::memory_order_relaxed);
+		if (pages == nullptr) {
+			continue;
+		}
+		uint16_t state = 0;
+		std::memcpy(&state, pages + (page % Graphics::TRACKER_REGION_PAGES) * Graphics::TRACKER_PAGE_STATE_SIZE,
+		            sizeof(state));
+		if (state == 0) {
+			continue;
+		}
+		if ((state >> (Graphics::TRACKER_PAGE_ACCESS_OFFSET * 8u)) != 0) {
+			return WatchKind::Access;
+		}
+		result = WatchKind::WriteOnly;
+	}
+	return result;
+}
+
+int FastWritesMode() noexcept {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_FAST_WRITES");
+		if (value == nullptr || value[0] == '\0') {
+			return 1;
+		}
+		if (value[0] == '0') {
+			return 0;
+		}
+		if (value[0] == '2') {
+			return 2;
+		}
+		return 1;
+	}();
+	return mode;
 }
 
 uint32_t WatchedPageStamp(uint64_t vaddr) {
@@ -1073,6 +1166,26 @@ bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
 
 bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	return g_gpu_resources != nullptr && g_gpu_resources->StoreInPlace(vaddr, data, size);
+}
+
+size_t TryStoreGuest(uint64_t vaddr, const void* data, uint64_t size,
+                     GuestWriteSource source) noexcept {
+	return g_gpu_resources != nullptr ? g_gpu_resources->TryStoreGuest(vaddr, data, size, source)
+	                                  : 0;
+}
+
+size_t TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
+                    GuestWriteSource source) noexcept {
+	return g_gpu_resources != nullptr ? g_gpu_resources->TryFillGuest(vaddr, value, size, source)
+	                                  : 0;
+}
+
+bool CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->CanLoadInPlace(pc, fault_vaddr);
+}
+
+bool LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->LoadInPlace(vaddr, data, size);
 }
 
 bool IsClosedForGpu(uint64_t vaddr, uint64_t size) noexcept {
@@ -2420,6 +2533,22 @@ int KYTY_SYSV_ABI KernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
 	return result == KERNEL_ERROR_EACCES ? KERNEL_ERROR_ENOENT : result;
 }
 
+// KYTY_JOIN_MAPS: what KernelBatchMap2 joins of neighbouring entries. 0 nothing, 1 unmaps and
+// protections, 2 maps as well. Windows cannot unmap a part of a view: a joined map that the guest
+// later unmaps in parts is mapped anew, and a store to a watched page goes unnoticed meanwhile.
+static int g_join_maps = [] {
+	const char* value = std::getenv("KYTY_JOIN_MAPS");
+	return value != nullptr && value[0] >= '0' && value[0] <= '2' ? value[0] - '0' : 1;
+}();
+
+static bool LogMemoryMapsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LOG_MEMORY_MAPS");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
 // The ABI entry points and batch operations hold g_memory_operation_mutex.
 static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
                            int64_t direct_memory_start, size_t alignment, const char* name,
@@ -2531,17 +2660,19 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 
 	*addr = reinterpret_cast<void*>(out_addr);
 
-	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
-	     "\t out_addr = 0x%016" PRIx64 "\n"
-	     "\t dmem     = 0x%016" PRIx64 "\n"
-	     "\t size     = 0x%016" PRIx64 "\n"
-	     "\t mode     = %s\n"
-	     "\t flags    = 0x%08" PRIx32 "\n"
-	     "\t align    = 0x%016" PRIx64 "\n"
-	     "\t reason   = %s\n",
-	     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
-	     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
-	     GuestBackingStore::GetFailureReasonName(shared_failure));
+	if (out_addr == 0 || LogMemoryMapsEnabled()) {
+		LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+		     "\t out_addr = 0x%016" PRIx64 "\n"
+		     "\t dmem     = 0x%016" PRIx64 "\n"
+		     "\t size     = 0x%016" PRIx64 "\n"
+		     "\t mode     = %s\n"
+		     "\t flags    = 0x%08" PRIx32 "\n"
+		     "\t align    = 0x%016" PRIx64 "\n"
+		     "\t reason   = %s\n",
+		     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
+		     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
+		     GuestBackingStore::GetFailureReasonName(shared_failure));
+	}
 
 	if (out_addr == 0) {
 		return KERNEL_ERROR_ENOMEM;
@@ -2559,7 +2690,9 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		}
 	}
 
-	LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	if (LogMemoryMapsEnabled()) {
+		LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	}
 
 	return OK;
 }
@@ -2819,6 +2952,10 @@ int KYTY_SYSV_ABI KernelReserveVirtualRange(void** addr, size_t len, int flags, 
 }
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+void TestSetJoinMaps(int mode) {
+	g_join_maps = mode;
+}
+
 void TestSetGpuRangeCallback(void (*callback)(bool, uint64_t, size_t)) {
 	g_test_gpu_range = callback;
 }
@@ -3251,12 +3388,15 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 
-	LOGF("\t entries         = %p\n"
-	     "\t num_entries     = %d\n"
-	     "\t num_entries_out = %p\n"
-	     "\t flags           = 0x%08" PRIx32 "\n",
-	     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
-	     static_cast<uint32_t>(flags));
+	const bool log_maps = LogMemoryMapsEnabled();
+	if (log_maps) {
+		LOGF("\t entries         = %p\n"
+		     "\t num_entries     = %d\n"
+		     "\t num_entries_out = %p\n"
+		     "\t flags           = 0x%08" PRIx32 "\n",
+		     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
+		     static_cast<uint32_t>(flags));
+	}
 
 	enum MemoryOpTypes {
 		MAP_OP_MAP_DIRECT   = 0,
@@ -3265,53 +3405,172 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 		MAP_OP_MAP_FLEXIBLE = 3,
 		MAP_OP_TYPE_PROTECT = 4,
 	};
+	constexpr int GUEST_MAP_FIXED = 0x10;
 
 	if (entries == nullptr || num_entries < 0) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	// Single operations refuse other sizes; joined ones could hide them.
+	const auto whole_pages = [](const KernelBatchMapEntry& entry) {
+		return ((reinterpret_cast<uint64_t>(entry.start) | entry.length) & (PRT_PAGE_SIZE - 1u)) == 0;
+	};
+
+	auto run_single = [&](KernelBatchMapEntry* entry) -> int {
+		switch (entry->operation) {
+			case MAP_OP_MAP_DIRECT:
+				return MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
+				                       static_cast<int64_t>(entry->offset), 0, "anon");
+			case MAP_OP_UNMAP:
+				return UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
+			case MAP_OP_PROTECT:
+			case MAP_OP_TYPE_PROTECT:
+				return ProtectMemory(entry->start, entry->length, entry->protection);
+			case MAP_OP_MAP_FLEXIBLE:
+				return MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,
+				                         "anon");
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	};
+
 	int processed = 0;
 
-	for (int i = 0; i < num_entries; i++, processed++) {
+	for (int i = 0; i < num_entries;) {
 		auto* entry = &entries[i];
 
-		LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
-		     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
-		     i, entry->start, entry->offset, entry->length,
-		     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
-		     entry->operation);
+		if (log_maps) {
+			LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
+			     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
+			     i, entry->start, entry->offset, entry->length,
+			     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
+			     entry->operation);
+		}
 
 		if (entry->length == 0 || entry->operation < MAP_OP_MAP_DIRECT ||
 		    entry->operation > MAP_OP_TYPE_PROTECT) {
 			break;
 		}
 
-		int result = OK;
-		switch (entry->operation) {
-			case MAP_OP_MAP_DIRECT:
-				result = MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
-				                         static_cast<int64_t>(entry->offset), 0, "anon");
-				break;
-			case MAP_OP_UNMAP:
-				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
-				break;
-			case MAP_OP_PROTECT:
-			case MAP_OP_TYPE_PROTECT:
-				result = ProtectMemory(entry->start, entry->length, entry->protection);
-				break;
-			case MAP_OP_MAP_FLEXIBLE:
-				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,
-				                           "anon");
-				break;
-			default: result = KERNEL_ERROR_EINVAL; break;
+		const auto cur_start = reinterpret_cast<uint64_t>(entry->start);
+		uint64_t   total_len = entry->length;
+		int        run_end   = i + 1;
+
+		if (g_join_maps == 0 || !whole_pages(*entry)) {
+			// Alone.
+		} else if (entry->operation == MAP_OP_MAP_DIRECT && g_join_maps == 2 &&
+		    (flags & GUEST_MAP_FIXED) != 0 &&
+		    cur_start != 0 && entry->offset <= static_cast<uint64_t>(INT64_MAX) &&
+		    UINT64_MAX - cur_start >= total_len && UINT64_MAX - entry->offset >= total_len) {
+			PhysicalMemory::AllocatedBlock first_block {};
+			if (g_physical_memory->Find(entry->offset, &first_block) &&
+			    first_block.kind != PhysicalMemory::AllocationKind::Pooled) {
+				const uint64_t block_end = first_block.start_addr + first_block.size;
+				if (entry->offset + total_len <= block_end) {
+					while (run_end < num_entries) {
+						const auto& next = entries[run_end];
+						if (next.operation != MAP_OP_MAP_DIRECT || next.length == 0 ||
+						    !whole_pages(next) ||
+						    next.protection != entry->protection || next.type != entry->type ||
+						    UINT64_MAX - total_len < next.length ||
+						    UINT64_MAX - cur_start < total_len + next.length ||
+						    reinterpret_cast<uint64_t>(next.start) != cur_start + total_len ||
+						    next.offset != entry->offset + total_len ||
+						    next.offset > static_cast<uint64_t>(INT64_MAX) ||
+						    UINT64_MAX - next.offset < next.length ||
+						    next.offset + next.length > block_end) {
+							break;
+						}
+						total_len += next.length;
+						run_end++;
+					}
+				}
+			}
+		} else if (entry->operation == MAP_OP_UNMAP && cur_start != 0 &&
+		           UINT64_MAX - cur_start >= total_len) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_UNMAP || next.length == 0 || !whole_pages(next) ||
+				    UINT64_MAX - total_len < next.length ||
+				    UINT64_MAX - cur_start < total_len + next.length ||
+				    reinterpret_cast<uint64_t>(next.start) != cur_start + total_len) {
+					break;
+				}
+				total_len += next.length;
+				run_end++;
+			}
+		} else if ((entry->operation == MAP_OP_PROTECT ||
+		            entry->operation == MAP_OP_TYPE_PROTECT) &&
+		           cur_start != 0 && UINT64_MAX - cur_start >= total_len) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != entry->operation || next.length == 0 || !whole_pages(next) ||
+				    next.protection != entry->protection ||
+				    UINT64_MAX - total_len < next.length ||
+				    UINT64_MAX - cur_start < total_len + next.length ||
+				    reinterpret_cast<uint64_t>(next.start) != cur_start + total_len) {
+					break;
+				}
+				total_len += next.length;
+				run_end++;
+			}
 		}
 
+		if (log_maps) {
+			for (int k = i + 1; k < run_end; k++) {
+				const auto& e = entries[k];
+				LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
+				     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
+				     k, e.start, e.offset, e.length, static_cast<uint32_t>(e.protection),
+				     static_cast<uint32_t>(e.type), e.operation);
+			}
+		}
+
+		int result = OK;
+		if (run_end - i > 1) {
+			switch (entry->operation) {
+				case MAP_OP_MAP_DIRECT: {
+					void* run_start = entry->start;
+					result = MapDirectMemory(&run_start, total_len, entry->protection, flags,
+					                         static_cast<int64_t>(entry->offset), 0, "anon");
+					break;
+				}
+				case MAP_OP_UNMAP:
+					result = UnmapMemory(cur_start, total_len);
+					break;
+				case MAP_OP_PROTECT:
+				case MAP_OP_TYPE_PROTECT:
+					result = ProtectMemory(entry->start, total_len, entry->protection);
+					break;
+				default: result = KERNEL_ERROR_EINVAL; break;
+			}
+			if (result != OK) {
+				// Fall back to per-entry execution so *num_entries_out matches the exact prefix.
+				for (int k = i; k < run_end; k++, processed++) {
+					result = run_single(&entries[k]);
+					if (result != OK) {
+						if (num_entries_out != nullptr) {
+							*num_entries_out = processed;
+						}
+						return result;
+					}
+				}
+				i = run_end;
+				continue;
+			}
+			processed = run_end;
+			i         = run_end;
+			continue;
+		}
+
+		result = run_single(entry);
 		if (result != OK) {
 			if (num_entries_out != nullptr) {
 				*num_entries_out = processed;
 			}
 			return result;
 		}
+		processed++;
+		i++;
 	}
 
 	if (num_entries_out != nullptr) {

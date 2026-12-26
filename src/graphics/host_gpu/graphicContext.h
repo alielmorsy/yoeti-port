@@ -66,6 +66,8 @@ struct GraphicContext {
 	vk::Queue                          compute_queue               = nullptr;
 	Common::Mutex                      compute_queue_mutex;
 	bool                               has_dedicated_compute_queue = false;
+	// Whether the renderer submits to it, see KYTY_ASYNC_COMPUTE.
+	bool                               async_compute               = false;
 	// A copy-only family's queue for buffer readbacks, or null.
 	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          transfer_queue        = nullptr;

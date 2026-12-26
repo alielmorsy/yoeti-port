@@ -26,6 +26,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -88,9 +92,24 @@ public:
 		return image;
 	}
 	void MarkGpuWritten(ImageId id);
+	// Fetches what binding the image as a texture looks at. GPU thread, like all that adds images.
+	void FetchImage(ImageId id) const noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+		const auto& image = m_slot_images[id];
+		_mm_prefetch(reinterpret_cast<const char*>(&image.binding), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char*>(&image.backing.first_level), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char*>(&image.block_alias), _MM_HINT_T0);
+#endif
+	}
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
+	// Notes that a dispatch just filled the range, for the images that are exactly this range. Unless
+	// anything else writes to them, their next use clears them instead of loading them from there. Returns
+	// whether there is one. See Image::Fill for value and head_bytes.
+	bool NoteImageFill(uint64_t address, uint64_t size, uint64_t value, uint32_t head_bytes);
+	// A shader may write to any address.
+	void ForgetImageFills() noexcept { m_fill_epoch++; }
 	// The images that overlap a range, as text, or nothing if none begins at its address.
 	[[nodiscard]] std::string DescribeImagesAt(uint64_t address, uint64_t size);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
@@ -129,6 +148,35 @@ public:
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
+	// Lock-free hints; nonzero callers still verify under m_write_back_mutex / m_lock.
+	[[nodiscard]] bool     HasPendingImageDownloads() const noexcept {
+		return m_pending_image_downloads.load(std::memory_order_acquire) != 0;
+	}
+	[[nodiscard]] bool     HasPendingImageDownload(uint64_t address, uint64_t size);
+	// After a store past the protection: whether an image download will land on it that did not see
+	// it. DownloadImageMemory notes itself before it reads the memory.
+	[[nodiscard]] bool     LandsOnStore(uint64_t address, uint64_t size) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return HasPendingImageDownload(address, size);
+	}
+	[[nodiscard]] uint64_t ImageDownloadTick(uint64_t address, uint64_t size);
+	[[nodiscard]] bool     MayOverlapMetaFills(uint64_t address, uint64_t size) const noexcept {
+		const auto s0 = m_meta_fill_seq.load(std::memory_order_acquire);
+		if ((s0 & 1u) != 0) [[unlikely]] {
+			return true;
+		}
+		const auto begin = m_meta_fill_begin.load(std::memory_order_relaxed);
+		const auto end   = m_meta_fill_end.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (m_meta_fill_seq.load(std::memory_order_relaxed) != s0) [[unlikely]] {
+			return true;
+		}
+		return begin < end && address < end && begin < address + size;
+	}
+	[[nodiscard]] uint64_t TrackEpoch() const noexcept {
+		return m_track_epoch.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool     HasCleanTrackedImage(uint64_t address, uint64_t size);
 	// GPU thread: returns once every recorded image download over the range is in guest memory.
 	void WaitImageDownloads(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
@@ -299,6 +347,10 @@ private:
 	void                        RefreshImage(ImageId id);
 	void                        ClearMetaLayer(ImageId id, uint32_t layer);
 	void                        ApplyMetaClears(ImageId id, uint32_t first, uint32_t count);
+	[[nodiscard]] bool          ClearFilledImage(ImageId id);
+	void                        CheckFill(const Image& image, const Image::Fill& fill);
+	[[nodiscard]] bool          TakeMetaFill(GuestRange range, uint32_t value);
+	uint64_t                    m_fill_epoch = 0; // GPU thread.
 	void                        ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta);
 	void                        DropMetaFills(uint64_t address, uint64_t size);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
@@ -353,6 +405,7 @@ private:
 	// and the download is dropped if the image changed meanwhile, so the caller must not keep
 	// references or iterators into the cache across the call.
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool unlocked_copy = false);
+	void (*m_download_read_hook)(uint64_t address, bool read) = nullptr; // For tests.
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;
@@ -366,12 +419,21 @@ private:
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
+	uint64_t m_lru_uses = 0, m_lru_moves = 0; // Since the last statistics.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::vector<WriteBack>                            m_image_downloads; // Not yet published.
+	void UpdateMetaFillRangeLocked();
+
+	std::atomic<uint32_t>                             m_pending_write_backs {0};
+	std::atomic<uint32_t>                             m_pending_image_downloads {0};
+	std::atomic<uint64_t>                             m_meta_fill_seq {0};
+	std::atomic<uint64_t>                             m_meta_fill_begin {UINT64_MAX};
+	std::atomic<uint64_t>                             m_meta_fill_end {0};
+	std::atomic<uint64_t>                             m_track_epoch {0};
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	std::map<uint64_t, MetaFill>                      m_meta_fills;
 	uint64_t                                          m_total_used_memory  = 0;

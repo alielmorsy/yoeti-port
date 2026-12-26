@@ -86,6 +86,8 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
 
 struct DrawRunsTestAccess {
   static void Close(DrawRuns &runs, uint64_t window) { runs.CloseForReaders(window); }
+  // Only while the runs are empty.
+  static void PlantDifference(DrawRuns &runs, bool plant) { runs.m_plants_difference = plant; }
 };
 
 namespace {
@@ -424,8 +426,11 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
 // same run, which was prepared before that store was recorded and has to follow the new address.
 // Each also adds a texel. Every fourth names a tile mode that does not exist and gets zero for it, no
 // matter which thread read its descriptor.
-void CheckDispatchRuns(VulkanHarness &vulkan) {
-  constexpr const char *name = "DispatchRuns";
+// gpu_words: each adds a word of its table too that the GPU wrote just before the run, but for one
+// dispatch, which finds the CPU's. The threads have to leave out the word of all but that one.
+void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
+  const char *const name = gpu_words ? "DispatchRunsGpuWords" : "DispatchRuns";
+  constexpr u32 by_cpu = 7;
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
   constexpr uint64_t lists = base + 0x10000, tables = base + 0x80000, output = base + 0x100000;
   constexpr uint64_t texture = base + 0x180000;
@@ -449,12 +454,15 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   std::memset(mapped, 0, size);
   LibKernel::Memory::InstallGpuResources(&context);
 
-  // s_load_dwordx4 s[4:7], s[0:1]; s_load_dwordx8 s[8:15], s[0:1], 0x20; stores s2 plus a texel.
+  // s_load_dwordx4 s[4:7], s[0:1]; s_load_dwordx8 s[8:15], s[0:1], 0x20; s_load_dword s3, s[0:1], 0x10;
+  // stores s2 plus s3 plus a texel.
   static const auto code = [] {
     std::vector<u32> words{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeSmem0(0x03, 8, 0),
-                           EncodeSmem1(0x20, 125), EncodeVop1(0x01, 0, InlineU32(0)),
+                           EncodeSmem1(0x20, 125), EncodeSmem0(0x00, 3, 0), EncodeSmem1(0x10, 125),
+                           EncodeVop1(0x01, 0, InlineU32(0)),
                            EncodeVop1(0x01, 1, InlineU32(0)), EncodeMimg0(0x00, 1), EncodeMimg1(2, 0, 2),
-                           EncodeVop2(0x25, 1, 2, 2), EncodeMubuf0(0x1cu, 0, false, false),
+                           EncodeVop2(0x25, 1, 2, 2), EncodeVop2(0x25, 1, 3, 1),
+                           EncodeMubuf0(0x1cu, 0, false, false),
                            EncodeMubuf1(1, 1, 0)};
     AppendEnd(&words);
     return words;
@@ -470,7 +478,9 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   std::fill_n(reinterpret_cast<u32 *>(texture), 0x400, texel);
   auto &prepared = PerfDiag::GetStats().dispatches_prepared;
   auto &refused = PerfDiag::GetStats().textures_refused;
+  auto &waits = PerfDiag::GetStats().run_wait_ns;
   prepared = refused = 0;
+  std::chrono::nanoseconds recording{}; // Reading the packets and recording the dispatches.
   for (u32 round = 0; round < rounds; ++round) {
     const bool last = round + 1 == rounds;
     const auto value = [&](u32 i) {
@@ -497,8 +507,9 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
                                static_cast<u32>(table), static_cast<u32>(table >> 32u), value(i),
                                KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
     }
+    // As the guest does, which waits here for what the GPU wrote.
+    std::memcpy(reinterpret_cast<void *>(tables), descriptors.data(), descriptors.size() * sizeof(u32));
     context.GetGpu().SendCommandSync([&] {
-      std::memcpy(reinterpret_cast<void *>(tables), descriptors.data(), descriptors.size() * sizeof(u32));
       std::memcpy(reinterpret_cast<void *>(lists), list.data(), list.size() * sizeof(u32));
       CommandProcessor processor(context, 0);
       processor.BufferInit();
@@ -512,10 +523,24 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
              std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
         std::this_thread::yield();
       }
+      // The writer's sum is an address in the last round.
+      const auto word = [&](u32 i) {
+        return gpu_words && i != by_cpu && !(last && i == writer) ? (round + 1u) * 0x1000000u + i : 0u;
+      };
+      context.GetBufferCache().EndDrawWindow(); // As before every list.
+      context.GetBufferCache().ApplyHostStores();
+      for (u32 i = 0; i < count; ++i) {
+        if (word(i) == 0u) continue;
+        (void)context.GetBufferCache().ObtainBuffer(tables + i * step + 0x10, 4, true);
+        context.GetBufferCache().FillBuffer(tables + i * step + 0x10, 4, word(i), false);
+      }
       ahead->Begin(submitted.get());
       Pm4Execution execution;
+      const auto began = std::chrono::steady_clock::now();
       Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
               "the command processor did not finish the packets");
+      if (round == 1) waits = 0;
+      if (round > 1) recording += std::chrono::steady_clock::now() - began;
       ahead->End(true);
       Require(name, "run end", runs->Empty(), "a list ended with dispatches that were not recorded");
       runs->CollectCounts();
@@ -528,9 +553,10 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
       for (u32 i = 0; i <= count; ++i) {
         // What the writer and the redirected dispatch stored in the round before is still there.
         const bool elsewhere = last && (i == writer || i == redirected);
-        const u32 expected = i == spare ? (last ? value(redirected) : 0u)
-                             : elsewhere ? (round - 1u) * 1000u + i + 1u
-                                         : value(i) + (describes_nothing(i) ? 0u : texel);
+        const u32 before = gpu_words && i != by_cpu ? round * 0x1000000u + i : 0u; // Of the last round.
+        const u32 expected = i == spare ? (last ? value(redirected) + word(redirected) : 0u)
+                             : elsewhere ? (round - 1u) * 1000u + i + 1u + before
+                                         : value(i) + word(i) + (describes_nothing(i) ? 0u : texel);
         const auto got = actual[i * step / sizeof(u32)];
         Require(name, "stored words", got == expected,
                 "round " + std::to_string(round) + " dispatch " + std::to_string(i) + " expected " +
@@ -539,9 +565,13 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
     });
   }
   const auto by_threads = prepared.load();
-  std::printf("%s: other threads prepared %llu of %u dispatches\n", name,
-              static_cast<unsigned long long>(by_threads), rounds * count);
-  Require(name, "use", g_dispatch_runs == 0 ? by_threads == 0 : by_threads > rounds * count / 4,
+  std::printf("%s: other threads prepared %llu of %u dispatches, %.2f us each on the GPU thread, %.2f of it waiting for them\n", name,
+              static_cast<unsigned long long>(by_threads), rounds * count,
+              static_cast<double>(recording.count()) / 1e3 / ((rounds - 2) * count),
+              static_cast<double>(waits.exchange(0)) / 1e3 / ((rounds - 2) * count));
+  const char *assumes = std::getenv("KYTY_ASSUME_GPU_WORDS");
+  const bool none = g_dispatch_runs == 0 || (gpu_words && assumes != nullptr && assumes[0] == '0');
+  Require(name, "use", none ? by_threads <= rounds : by_threads > rounds * count / 4,
           "other threads prepared hardly any dispatch, or did with the runs off");
   Require(name, "refused textures", refused != 0, "no texture was refused, so nothing was tested");
   Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
@@ -567,15 +597,161 @@ void CheckDispatchRuns(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// Four dispatches in a row share a table of which the GPU wrote two parts: an address that the shader loads
+// from, which the host needs too and reads back for the first of them, and a word far from it, which stays
+// with the GPU. The other three can be prepared by threads. In check mode each difference counts that is
+// planted in what they prepared: nothing the GPU thread read back itself may hide it.
+void CheckRunsWithHostWords(VulkanHarness &vulkan) {
+  constexpr const char *name = "DispatchRunsHostWords";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x400000, step = 0x40;
+  constexpr uint64_t lists = base + 0x10000, tables = base + 0x100000, output = base + 0x200000;
+  constexpr uint64_t leaves = base + 0x300000;
+  constexpr u32 distant = 0x20000, count = 120, shared = 4, rounds = 14;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  // s_load_dwordx2 s[8:9], s[0:1]; s_load_dword s10, s[0:1], distant; global_load_dword v1, v0, s[8:9];
+  // v1 += s10; stores v1 through s[4:7].
+  static const auto code = [] {
+    std::vector<u32> words{EncodeSmem0(0x01, 8, 0), EncodeSmem1(0, 125), EncodeSmem0(0x00, 10, 0),
+                           EncodeSmem1(distant, 125), EncodeVop1(0x01, 0, InlineU32(0)),
+                           EncodeFlat0(0x0c, 2), EncodeFlat1(1, 8, 0, 0), EncodeVop2(0x25, 1, 10, 1),
+                           EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+    AppendEnd(&words);
+    return words;
+  }();
+  std::memcpy(mapped, code.data(), code.size() * sizeof(u32));
+  ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                        static_cast<u32>(base >> 8u), static_cast<u32>(base >> 40u),
+                        KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 8u << 1u};
+  for (u32 i = 0; i < count; ++i) {
+    const auto table = tables + i / shared * step, target = output + i * step;
+    list.insert(list.end(), {KYTY_PM4(10, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
+                             static_cast<u32>(table), static_cast<u32>(table >> 32u), 0u, 0u,
+                             static_cast<u32>(target), static_cast<u32>(target >> 32u), 4u,
+                             DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u),
+                             KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+  }
+  std::memcpy(reinterpret_cast<void *>(lists), list.data(), list.size() * sizeof(u32));
+  for (u32 i = 0; i < 0x1000; ++i) reinterpret_cast<u32 *>(leaves)[i] = 100000u + i;
+  auto &prepared = PerfDiag::GetStats().dispatches_prepared;
+  auto &wrong = PerfDiag::GetStats().dispatches_wrong;
+  const auto wrong_before = wrong.load();
+  u32 late = 0, planted = 0, counted = 0; // In the last rounds, when the words are known.
+  for (u32 round = 0; round < rounds; ++round) {
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 8});
+      auto &cache = context.GetBufferCache();
+      const std::span commands{reinterpret_cast<const u32 *>(lists), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      const auto start = std::chrono::steady_clock::now();
+      while (ahead->TakeCounts().lists == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        std::this_thread::yield();
+      }
+      // The same address each time: what the threads read before it is read back is right, then.
+      const auto leaf = [&](u32 table) { return 40u + table; };
+      const auto word = [&](u32 table) { return (round + 1u) * 0x1000000u + table; };
+      const auto write = [&](uint64_t address, u32 value) {
+        (void)cache.ObtainBuffer(address, 4, true);
+        cache.FillBuffer(address, 4, value, false);
+      };
+      for (u32 table = 0; table < count / shared; ++table) {
+        const auto pointer = leaves + leaf(table) * sizeof(u32);
+        write(tables + table * step, static_cast<u32>(pointer));
+        write(tables + table * step + 4, static_cast<u32>(pointer >> 32u));
+        write(tables + table * step + distant, word(table));
+      }
+      const bool plants = round + 1 == rounds;
+      DrawRunsTestAccess::PlantDifference(*runs, plants);
+      const auto before = prepared.load();
+      const auto wrong_now = wrong.load();
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets");
+      ahead->End(true);
+      DrawRunsTestAccess::PlantDifference(*runs, false);
+      if (round + 3 >= rounds && !plants) late += static_cast<u32>(prepared - before);
+      if (plants) {
+        planted = static_cast<u32>(prepared - before);
+        counted = static_cast<u32>(wrong - wrong_now);
+        wrong = wrong_now;
+      }
+      runs->CollectCounts();
+      for (u32 i = 0; i < count; ++i) {
+        u32 got = 0;
+        cache.ReadMemory(output + i * step, sizeof(got));
+        LibKernel::Memory::TryReadBacking(output + i * step, &got, sizeof(got));
+        const u32 expected = 100000u + leaf(i / shared) + word(i / shared);
+        Require(name, "stored words", got == expected,
+                "round " + std::to_string(round) + " dispatch " + std::to_string(i) + " expected " +
+                    Hex(expected) + ", got " + Hex(got));
+      }
+    });
+  }
+  std::printf("%s: other threads prepared %u of %u late dispatches, %u of %u planted differences counted\n", name,
+              late, 2 * count, counted, planted);
+  const char *assumes = std::getenv("KYTY_ASSUME_GPU_WORDS");
+  Require(name, "use", g_dispatch_runs == 0 || (assumes != nullptr && assumes[0] == '0') || late > count,
+          "dispatches that share a table were not prepared by other threads");
+  Require(name, "check mode", wrong == wrong_before, "a prepared dispatch differs from one prepared in order");
+  Require(name, "planted difference", counted == (g_dispatch_runs == 2 ? planted : 0u),
+          "the check mode did not count a planted difference");
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
   const auto reads = g_worker_reads, dispatches = g_dispatch_runs;
   CheckDrawRuns(vulkan);
   CheckDispatchRuns(vulkan);
+  CheckDispatchRuns(vulkan, true);
+  CheckRunsWithHostWords(vulkan);
   if (reads == 1 && dispatches == 1) {
     g_worker_reads = g_dispatch_runs = 2;
     CheckDrawRuns(vulkan);
     CheckDispatchRuns(vulkan);
+    CheckDispatchRuns(vulkan, true);
+    CheckRunsWithHostWords(vulkan);
     g_worker_reads = g_dispatch_runs = 1;
   }
 }

@@ -2119,6 +2119,9 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	RenderColorInfo dst {};
 	ResolveRenderColorTarget(buffer, src, 0, true, true);
 	ResolveRenderColorTarget(buffer, dst, 1, true, true);
+	if (!src.image_id || !dst.image_id) {
+		return true; // Outside guest memory.
+	}
 	if (src.desc.info.data.address == dst.desc.info.data.address &&
 	    src.guest_mip_level == dst.guest_mip_level &&
 	    src.guest_array_layer == dst.guest_array_layer) {

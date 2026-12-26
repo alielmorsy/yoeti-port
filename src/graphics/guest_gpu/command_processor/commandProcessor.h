@@ -39,9 +39,13 @@ struct IndirectDrawRegisters {
 class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
+	[[nodiscard]] bool IsAwaitingReadback() const noexcept {
+		return m_awaiting_since != std::chrono::steady_clock::time_point {};
+	}
 
 private:
 	friend class CommandProcessor;
+	friend class GuestGpu;
 
 	struct BufferCursor {
 		std::span<const uint32_t> commands;
@@ -113,6 +117,7 @@ public:
 	                       IndirectDrawRegisters registers, uint32_t draw_initiator, bool indexed);
 	void ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address, uint64_t data,
 	                uint32_t interrupt_context_id, bool gl2_writeback);
+	void StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data);
 	void WriteBackImages();
 	void Flip(int handle, int index, int flip_mode, int64_t flip_arg);
 	void PrepareCpuFlip(uint64_t request_id);
@@ -204,6 +209,8 @@ private:
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
 	bool           m_needs_flush                 = false;
+	bool           m_stops_for_compute           = false; // After a CS_PARTIAL_FLUSH, see ProcessPm4.
+	bool           m_resumes_after_compute       = false; // Its list is stopped and will be tried again.
 	bool           m_context_changed             = true; // Since the last noted draw.
 };
 

@@ -26,6 +26,7 @@
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/skinMatrixWrites.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
@@ -662,6 +663,50 @@ static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, s
 	return true; // The load runs again.
 }
 
+// KYTY_SKIN_MATRICES: 0 off, 1 on (default), 2 also compares guest memory with what was written.
+static int SkinMatrixMode() noexcept {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_SKIN_MATRICES");
+		return value == nullptr ? 1 : value[0] == '0' ? 0 : value[0] == '2' ? 2 : 1;
+	}();
+	return mode;
+}
+
+static bool SkinMatricesWatched(uint64_t vaddr, uint64_t size) {
+	using Libs::LibKernel::Memory::WatchKind;
+	const auto watch   = Libs::LibKernel::Memory::PageWatchState(vaddr, size);
+	const bool watched = watch == WatchKind::WriteOnly || watch == WatchKind::Access;
+	if (!watched) {
+		Libs::Graphics::PerfDiag::GetStats().skin_open.fetch_add(1, std::memory_order_relaxed);
+	}
+	return watched;
+}
+
+static void WriteSkinMatrices(void* out, const void* data, size_t size) {
+	const auto vaddr = reinterpret_cast<uint64_t>(out);
+	auto&      stats = Libs::Graphics::PerfDiag::GetStats();
+	const auto done  = Libs::LibKernel::Memory::TryStoreGuest(
+	    vaddr, data, size, Libs::LibKernel::Memory::GuestWriteSource::Libc);
+	if (done == size) [[likely]] {
+		stats.skin_writes.fetch_add(1, std::memory_order_relaxed);
+		stats.skin_bytes.fetch_add(size, std::memory_order_relaxed);
+	} else {
+		stats.skin_fallback.fetch_add(1, std::memory_order_relaxed);
+		std::memcpy(static_cast<uint8_t*>(out) + done, static_cast<const uint8_t*>(data) + done,
+		            size - done);
+	}
+	if (SkinMatrixMode() == 2) [[unlikely]] {
+		std::vector<uint8_t> now(size);
+		stats.skin_checked.fetch_add(1, std::memory_order_relaxed);
+		if ((!Libs::LibKernel::Memory::TryReadBacking(vaddr, now.data(), size) ||
+		     std::memcmp(now.data(), data, size) != 0) &&
+		    stats.skin_wrong.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::fprintf(stderr, "[SKIN_MATRICES] wrong bytes at 0x%" PRIx64 ", size 0x%zx\n", vaddr,
+			             size);
+		}
+	}
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -732,8 +777,17 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			    place != CpuOnlyLoads::Count && ServeCpuOnlyLoad(*info, place)) [[unlikely]] {
 				return true;
 			}
+			if (Libs::LibKernel::Memory::CanLoadInPlace(info->exception_address,
+			                                            info->access_violation_vaddr) &&
+			    Loader::X64InstructionEmulator::TryEmulateLoad(
+			        info->native_context, info->access_violation_vaddr,
+			        Libs::LibKernel::Memory::LoadInPlace)) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+				return true;
+			}
 		}
 		if (access == GpuAccess::Write) {
+			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
 			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
 			        info->native_context, info->access_violation_vaddr, IsReadableRange);
 			    end != 0) {
@@ -1436,6 +1490,29 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 			    : emitter_loads == CpuOnlyLoads::Mode::All
 			        ? "Game: reads its emitter table sizes and first slots without a wait.\n"
 			        : "Game: reads its emitter table sizes without a wait.\n");
+		}
+	}
+	if (std::string title_id, version;
+	    SkinMatrixMode() != 0 && Libs::LibKernel::Memory::FastWritesMode() != 0 &&
+	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    SystemContentParamSfoGetString("APP_VER", &version)) {
+		const auto* game   = m_programs.front();
+		auto*       memory = reinterpret_cast<uint8_t*>(game->base_vaddr);
+		if (SkinMatrixWrites::Matches(title_id, version, memory, game->mapped_size)) {
+			const auto thunk = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+			    0, UNRESOLVED_STUB_PAGE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
+			    "skin_matrix_thunk");
+			EXIT_NOT_IMPLEMENTED(thunk == 0);
+			auto* function = memory + SkinMatrixWrites::Game.offset;
+			SkinMatrixWrites::Install(function, reinterpret_cast<uint8_t*>(thunk),
+			                          {SkinMatricesWatched, WriteSkinMatrices, [] {
+				                           Libs::Graphics::PerfDiag::GetStats().skin_refused.fetch_add(
+				                               1, std::memory_order_relaxed);
+			                           }});
+			(void)Common::VirtualMemory::FlushInstructionCache(thunk, SkinMatrixWrites::ThunkSize);
+			(void)Common::VirtualMemory::FlushInstructionCache(
+			    reinterpret_cast<uint64_t>(function), SkinMatrixWrites::Start.size());
+			Log::WriteToConsoleAndLog("Game: writes its bone matrices at once.\n");
 		}
 	}
 	CreateThreadTls();

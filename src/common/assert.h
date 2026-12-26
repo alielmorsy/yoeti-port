@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -32,6 +33,25 @@ std::optional<CheckFailed> FailedCheck(Fn&& fn) {
 	t_checks_throw = last;
 	return failed;
 }
+
+// What the thread works on, added to the message of a check that ends the emulator there.
+class CheckNote {
+public:
+	using Text = std::string (*)(const void* data);
+	CheckNote(Text text, const void* data) noexcept
+	    : m_text(text), m_data(data), m_outer(std::exchange(t_last, this)) {}
+	~CheckNote() { t_last = m_outer; }
+	KYTY_CLASS_NO_COPY(CheckNote);
+
+	[[nodiscard]] static std::string All();
+
+private:
+	static thread_local const CheckNote* t_last;
+
+	Text             m_text;
+	const void*      m_data;
+	const CheckNote* m_outer;
+};
 
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text);
 [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);

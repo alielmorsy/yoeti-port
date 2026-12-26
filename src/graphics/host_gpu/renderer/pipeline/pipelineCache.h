@@ -533,7 +533,6 @@ private:
 	std::vector<ListedSource>     m_listed_sources; // Compute programs, until the warm-up is done.
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
-	std::atomic<uint64_t>         m_unsaved_compile_ms {0}; // Driver compiles since the last save.
 	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;

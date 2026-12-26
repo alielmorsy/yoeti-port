@@ -5,6 +5,7 @@
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -76,6 +77,45 @@ void MappedOutput::Unmap() noexcept {
 	m_size = 0;
 }
 
+bool MappedInput::Open(const std::filesystem::path& path) {
+	Close();
+	auto* const file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+	                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+	                               nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	LARGE_INTEGER file_size {};
+	if (GetFileSizeEx(file, &file_size) == 0 || file_size.QuadPart <= 0) {
+		CloseHandle(file);
+		return false;
+	}
+	m_file = file;
+	auto* const mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+	if (mapping != nullptr) {
+		m_data = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+		CloseHandle(mapping);
+	}
+	if (m_data == nullptr) {
+		Close();
+		return false;
+	}
+	m_size = static_cast<uint64_t>(file_size.QuadPart);
+	return true;
+}
+
+void MappedInput::Close() noexcept {
+	if (m_data != nullptr) {
+		UnmapViewOfFile(m_data);
+		m_data = nullptr;
+	}
+	m_size = 0;
+	if (m_file != nullptr) {
+		CloseHandle(m_file);
+		m_file = nullptr;
+	}
+}
+
 #else
 
 bool MappedOutput::Create(const std::filesystem::path& path, uint64_t size) {
@@ -122,6 +162,40 @@ void MappedOutput::Unmap() noexcept {
 	}
 	m_data = nullptr;
 	m_size = 0;
+}
+
+bool MappedInput::Open(const std::filesystem::path& path) {
+	Close();
+	m_file = open(path.c_str(), O_RDONLY);
+	if (m_file < 0) {
+		return false;
+	}
+	struct stat st {};
+	if (fstat(m_file, &st) != 0 || st.st_size <= 0) {
+		Close();
+		return false;
+	}
+	auto* const data = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE,
+	                        m_file, 0);
+	if (data == MAP_FAILED) {
+		Close();
+		return false;
+	}
+	m_data = static_cast<const uint8_t*>(data);
+	m_size = static_cast<uint64_t>(st.st_size);
+	return true;
+}
+
+void MappedInput::Close() noexcept {
+	if (m_data != nullptr) {
+		munmap(const_cast<uint8_t*>(m_data), m_size);
+		m_data = nullptr;
+	}
+	m_size = 0;
+	if (m_file >= 0) {
+		close(m_file);
+		m_file = -1;
+	}
 }
 
 #endif

@@ -1726,18 +1726,22 @@ uint32_t SrtWalkerLoadUses(uint64_t rip) {
 	if (SrtWalkerLoadLength(rip) == 0u) return 0;
 	const auto  offset = rip - reinterpret_cast<uint64_t>(t_running_walker->getCode());
 	const auto& loads  = t_running_plan->srt_host_loads;
-	const auto  load   = std::ranges::find(loads, offset, &std::pair<uint32_t, uint32_t>::first);
-	return load == loads.end() ? 0 : load->second;
+	// The list is in the order of the code, as is the one below.
+	const auto  load   = std::ranges::lower_bound(loads, offset, {}, &std::pair<uint32_t, uint32_t>::first);
+	return load == loads.end() || load->first != offset ? 0 : load->second;
 }
 
-bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address) {
+bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address, const std::vector<uint32_t>* only) {
 	if (t_gpu_words == nullptr || SrtWalkerLoadLength(rip) == 0u) return false;
 	const auto offset = rip - reinterpret_cast<uint64_t>(t_running_walker->getCode());
 	const auto& loads = t_running_plan->srt_flat_loads;
-	const auto  load  = std::ranges::find(loads, offset, &std::pair<uint32_t, std::vector<uint32_t>>::first);
-	if (load == loads.end()) return false;
+	const auto  load  = std::ranges::lower_bound(loads, offset, {}, &std::pair<uint32_t, std::vector<uint32_t>>::first);
+	if (load == loads.end() || load->first != offset) return false;
+	if (only != nullptr && !std::ranges::all_of(load->second, [&](uint32_t index) {
+		    return std::ranges::binary_search(*only, index);
+	    })) return false;
 	const bool zero_test = (SrtWalkerLoadUses(rip) & SrtLoadZeroTest) != 0u;
-	if (zero_test && !t_assume_nonzero) return false;
+	if (zero_test && (!t_assume_nonzero || only != nullptr)) return false;
 	for (const auto index: load->second) t_gpu_words->emplace_back(index, address);
 	t_assumed_nonzero |= zero_test;
 	return true;

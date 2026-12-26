@@ -64,14 +64,18 @@ void TransferSubmits::Submit(GraphicContext& graphics, const TransferSubmit& sub
 	if (submit.submits != 0) {
 		CommandRecorder::SyncQueue(submit.submits);
 	}
-	// The semaphore wait also makes the finished graphics-queue writes visible to the copy.
-	const vk::PipelineStageFlags          stage = vk::PipelineStageFlagBits::eTransfer;
-	const vk::TimelineSemaphoreSubmitInfo timeline {.waitSemaphoreValueCount = 1,
-	                                                .pWaitSemaphoreValues    = &submit.tick};
+	// The semaphore wait also makes the finished writes of the other queues visible to the copy.
+	const std::array semaphores {submit.master, submit.compute};
+	const std::array ticks {submit.tick, submit.compute_tick};
+	const std::array<vk::PipelineStageFlags, 2> stages {vk::PipelineStageFlagBits::eTransfer,
+	                                                    vk::PipelineStageFlagBits::eTransfer};
+	const uint32_t                        waits = submit.compute ? 2 : 1;
+	const vk::TimelineSemaphoreSubmitInfo timeline {.waitSemaphoreValueCount = waits,
+	                                                .pWaitSemaphoreValues    = ticks.data()};
 	const vk::SubmitInfo info {.pNext              = &timeline,
-	                           .waitSemaphoreCount = 1,
-	                           .pWaitSemaphores    = &submit.master,
-	                           .pWaitDstStageMask  = &stage,
+	                           .waitSemaphoreCount = waits,
+	                           .pWaitSemaphores    = semaphores.data(),
+	                           .pWaitDstStageMask  = stages.data(),
 	                           .commandBufferCount = 1,
 	                           .pCommandBuffers    = &submit.command};
 	RequireVulkanSuccess(graphics.device.resetFences(1, &submit.fence), "reset readback fence");

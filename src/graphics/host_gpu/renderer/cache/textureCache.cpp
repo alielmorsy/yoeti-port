@@ -42,6 +42,10 @@ namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 constexpr uint64_t RetiredImageFrames     = 4;
+// Color metadata slices consist of complete blocks of this size.
+constexpr uint64_t MetadataBlockSize = 0x1000;
+// The DCC code of a block of one color, which its first texel holds.
+constexpr uint32_t DccSingleColor = 0x10;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
@@ -340,6 +344,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+	image.used_tick  = image.listed_tick = m_gc_tick;
 	m_resolve_cache.Invalidate(data);
 	m_total_used_memory += image.AccountedSize();
 	ForEachBlockAlias(image.info, [&](Image& other) { image.block_alias = other.block_alias = true; });
@@ -437,9 +442,25 @@ void TextureCache::FreeImage(ImageId id, std::source_location from) {
 	DeleteImage(id);
 }
 
+// KYTY_LAZY_LRU=0 moves an image to the end of the collector's list in every frame that uses it.
+static const bool g_lazy_lru = [] {
+	const char* value = std::getenv("KYTY_LAZY_LRU");
+	return value == nullptr || value[0] != '0';
+}();
+
 void TextureCache::TouchImage(Image& image) {
-	if (image.registered) {
+	if (!image.registered || image.used_tick >= m_gc_tick) [[likely]] {
+		return;
+	}
+	image.used_tick = m_gc_tick;
+	m_lru_uses++;
+	// Moving an entry loads it and its neighbours, all far apart. One move in four frames, not in the same
+	// one for all images, keeps the used ones away from the old end. The collector asks used_tick.
+	constexpr uint64_t Every = 4;
+	if (!g_lazy_lru || m_gc_tick - image.listed_tick >= Every || (m_gc_tick + image.lru_id) % Every == 0) {
+		image.listed_tick = m_gc_tick;
 		m_lru_cache.Touch(image.lru_id, m_gc_tick);
+		m_lru_moves++;
 	}
 }
 
@@ -458,6 +479,7 @@ void TextureCache::TrackImage(ImageId id) {
 	if (image_begin == image.track_addr && image_end == image.track_addr_end) {
 		return;
 	}
+	m_track_epoch.fetch_add(1, std::memory_order_release);
 	if (!image.IsTracked()) {
 		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
 	} else {
@@ -573,6 +595,15 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 	     (desc.view_info.base_layer >= desc.info.resources.layers ||
 	      desc.view_info.layer_count > desc.info.resources.layers - desc.view_info.base_layer))) {
 		EXIT("TextureCache: invalid image view description\n");
+	}
+	const auto& range  = desc.info.metadata.range;
+	const auto  layers = desc.info.TransferLayers();
+	if ((desc.info.metadata.kind == ImageMetadataKind::Dcc ||
+	     desc.info.metadata.kind == ImageMetadataKind::Cmask) &&
+	    range.size != 0 && desc.view_info.level_count == 1 &&
+	    (!range.Valid() || range.address % MetadataBlockSize != 0 || layers == 0 ||
+	     range.size % layers != 0 || (range.size / layers) % MetadataBlockSize != 0)) {
+		EXIT("TextureCache: color metadata slices must contain aligned 4 KiB blocks\n");
 	}
 	if (desc.type == BindingType::DepthTarget && !IsSupportedDepthTargetFormat(desc.info)) {
 		EXIT("TextureCache: unsupported depth image description\n");
@@ -1277,6 +1308,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload && image.KnownFill() && ClearFilledImage(id)) [[unlikely]] {
+		return;
+	}
 	if (upload) {
 		const auto  reason = !image.WasFilled()         ? PerfDiag::UploadReason::New
 		                     : image.IsBufferModified() ? PerfDiag::UploadReason::GpuWrite
@@ -1325,13 +1359,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			return;
 		}
 	}
-	const auto layers = desc.info.TransferLayers();
-	// Color metadata slices consist of complete 4 KiB blocks.
-	constexpr uint64_t MetadataBlockSize = 0x1000;
-	if (!range.Valid() || range.address % MetadataBlockSize != 0 || layers == 0 ||
-	    range.size % layers != 0 || (range.size / layers) % MetadataBlockSize != 0) {
-		EXIT("TextureCache: color metadata slices must contain aligned 4 KiB blocks\n");
-	}
+	const auto layers = desc.info.TransferLayers(); // ValidateImageDesc checked the slices.
 	const bool volume_texture = desc.info.IsVolume() && view.type == vk::ImageViewType::e3D;
 	const auto first          = volume_texture ? 0u : metadata_base_layer;
 	const auto image_first    = volume_texture ? 0u : view.base_layer;
@@ -2162,6 +2190,95 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	return true;
 }
 
+bool TextureCache::NoteImageFill(uint64_t address, uint64_t size, uint64_t value,
+                                 uint32_t head_bytes) {
+	std::scoped_lock lock {m_lock};
+	bool             noted = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (image.info.data == GuestRange {address, size} && image.IsBufferModified() &&
+		    !image.IsCpuDirty() && !image.depth_id && !image.block_alias && !image.info.IsDepth()) {
+			image.NoteFill({value, m_fill_epoch, head_bytes});
+			noted = true;
+		}
+	});
+	return noted;
+}
+
+// The clear that leaves the bytes of a fill in every texel, if a clear can.
+static bool DecodeImageFill(const ImageInfo& info, uint64_t value, vk::ClearColorValue& clear) {
+	const auto low = static_cast<uint32_t>(value);
+	// An sRGB clear would encode the bytes again.
+	if (SrgbUnormViewFormat(info.pixel_format) != info.pixel_format ||
+	    info.GetColorTransform() != ColorTransform::None) {
+		return false;
+	}
+	if (info.bytes_per_block == 8 && value != 0) {
+		return DecodePackedColorClear(info.pixel_format, value, clear);
+	}
+	return low == static_cast<uint32_t>(value >> 32u) &&
+	       DecodeColorDwordFill(info.pixel_format, low, clear, true);
+}
+
+bool TextureCache::ClearFilledImage(ImageId id) {
+	auto&          image = m_slot_images[id];
+	const auto     fill  = *image.KnownFill();
+	const auto&    info  = image.info;
+	auto&          stats = PerfDiag::GetStats();
+	vk::ClearValue clear {};
+	if (fill.epoch != m_fill_epoch || image.block_alias || info.samples != 1 ||
+	    image.backing.first_level != 0 || !DecodeImageFill(info, fill.value, clear.color) ||
+	    // Only DCC spreads the texel at the start of a block over it. A game fills it with this code for
+	    // its fast clears to any color.
+	    (fill.head_bytes != 0 &&
+	     (info.resources != ImageSubresources {1, 1} || info.IsVolume() ||
+	      info.bytes_per_block != fill.head_bytes || info.metadata.kind != ImageMetadataKind::Dcc ||
+	      !TakeMetaFill(info.metadata.range, DccSingleColor * 0x01010101u)))) {
+		stats.image_fills_loaded.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (g_image_fills == 2) [[unlikely]] {
+		CheckFill(image, fill);
+	}
+	(fill.head_bytes != 0 ? stats.image_fills_dcc : stats.image_fills_cleared)
+	    .fetch_add(1, std::memory_order_relaxed);
+	stats.image_fill_bytes.fetch_add(info.data.size, std::memory_order_relaxed);
+	const auto layers = info.IsVolume() ? info.extent.depth : image.backing.layers;
+	ClearImage(m_scheduler.Current(), id, image.backing.format,
+	           {vk::ImageAspectFlagBits::eColor, 0, info.resources.levels, 0, layers}, clear);
+	if (fill.head_bytes == 0) {
+		image.ClearGpuModified(); // As after an upload: the buffer holds the same bytes.
+	}
+	return true;
+}
+
+// Compares the bytes the image is not loaded from with the fill, once the GPU has written them.
+void TextureCache::CheckFill(const Image& image, const Image::Fill& fill) {
+	const auto range            = image.info.data;
+	const auto [source, offset] = m_buffer_cache.ObtainBufferForImage(range.address, range.size);
+	const auto bytes = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+	                                            vk::BufferUsageFlagBits::eTransferDst, range.size);
+	bytes->CopyFrom(m_scheduler.Current(), *source, offset, 0, range.size);
+	m_scheduler.DeferOperation([bytes, fill, range] {
+		bytes->Invalidate(0, range.size);
+		const auto step  = fill.head_bytes != 0 ? 256u : 8u;
+		const auto count = fill.head_bytes != 0 ? fill.head_bytes : 8u;
+		auto&      stats = PerfDiag::GetStats();
+		stats.image_fills_checked.fetch_add(1, std::memory_order_relaxed);
+		for (uint64_t at = 0; at < range.size; at += step) {
+			if (std::memcmp(bytes->Mapped().data() + at, &fill.value,
+			                std::min<uint64_t>(count, range.size - at)) != 0) {
+				if (stats.image_fills_wrong.fetch_add(1, std::memory_order_relaxed) < 8) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "KYTY_IMAGE_FILLS: image 0x{:x} size 0x{:x} was cleared to 0x{:016x} ({} bytes of "
+					    "each block), but its memory holds something else at 0x{:x}\n",
+					    range.address, range.size, fill.value, fill.head_bytes, range.address + at));
+				}
+				return;
+			}
+		}
+	});
+}
+
 std::string TextureCache::DescribeImagesAt(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	std::string      text;
@@ -2418,6 +2535,25 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 	const auto range = image->info.data;
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(range.size, std::max<uint64_t>(image->info.bytes_per_block, 4));
+	// Before the memory is read: a store then either gets into the copy or sees that one is under way.
+	{
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		m_image_downloads.push_back({range, m_scheduler.CurrentTick()});
+		m_pending_image_downloads.store(static_cast<uint32_t>(m_image_downloads.size()),
+		                                std::memory_order_release);
+	}
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	const auto drop = [this] {
+		// Only this thread adds any, so it is the last one.
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		m_image_downloads.pop_back();
+		m_pending_image_downloads.store(static_cast<uint32_t>(m_image_downloads.size()),
+		                                std::memory_order_release);
+		return false;
+	};
+	if (m_download_read_hook != nullptr) [[unlikely]] {
+		m_download_read_hook(range.address, false);
+	}
 	if (unlocked_copy) {
 		// Guest write faults wait for m_lock in InvalidateMemory and would spin for the whole copy.
 		// A write that lands meanwhile marks the image CPU dirty, and a freed slot can be reused,
@@ -2429,10 +2565,13 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 		image = m_slot_images.try_get(id);
 		if (!read || image == nullptr || image->serial != serial || !image->registered ||
 		    !image->SafeToDownload()) {
-			return false;
+			return drop();
 		}
 	} else if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
-		return false;
+		return drop();
+	}
+	if (m_download_read_hook != nullptr) [[unlikely]] {
+		m_download_read_hook(range.address, true);
 	}
 	download.buffer->Flush(download.offset, range.size);
 
@@ -2453,14 +2592,17 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
 	{
+		// The commands before it may have been submitted meanwhile.
 		std::scoped_lock write_back_lock {m_write_back_mutex};
-		m_image_downloads.push_back({range, m_scheduler.CurrentTick()});
+		m_image_downloads.back().tick = m_scheduler.CurrentTick();
 	}
 	// With storage readback, guest accesses to its pages wait until the stored data lands.
 	if (m_readback_storage_images) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
+			m_pending_write_backs.store(static_cast<uint32_t>(m_write_backs.size()),
+			                            std::memory_order_release);
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
@@ -2471,19 +2613,24 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_image_downloads.erase(m_image_downloads.begin());
+			m_pending_image_downloads.store(static_cast<uint32_t>(m_image_downloads.size()),
+			                                std::memory_order_release);
 		}
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
+			m_pending_write_backs.store(static_cast<uint32_t>(m_write_backs.size()),
+			                            std::memory_order_release);
 		}
 	});
 	return true;
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
+	if (!m_readback_storage_images || m_pending_write_backs.load(std::memory_order_acquire) == 0)
+	    [[likely]] {
 		return 0;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -2499,18 +2646,35 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
+uint64_t TextureCache::ImageDownloadTick(uint64_t address, uint64_t size) {
 	uint64_t tick = 0;
-	{
+	if (HasPendingImageDownloads()) [[unlikely]] {
 		std::scoped_lock write_back_lock {m_write_back_mutex};
 		for (const auto& download: m_image_downloads) {
 			if (download.range.address < address + size && address < download.range.End()) {
-				tick = download.tick;
+				tick = std::max(tick, download.tick);
 			}
 		}
 	}
-	if (tick != 0) {
-		m_scheduler.Wait(tick);
+	return tick;
+}
+
+bool TextureCache::HasPendingImageDownload(uint64_t address, uint64_t size) {
+	if (m_pending_image_downloads.load(std::memory_order_acquire) == 0) [[likely]] {
+		return false;
+	}
+	std::scoped_lock write_back_lock {m_write_back_mutex};
+	for (const auto& download: m_image_downloads) {
+		if (download.range.address < address + size && address < download.range.End()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
+	if (const auto tick = ImageDownloadTick(address, size); tick != 0) {
+		m_scheduler.WaitFinished(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 	}
 }
@@ -2519,6 +2683,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		image.ForgetFill();
 		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it.
 		if (image.info.data.address != address && (!image.block_alias || image.IsGpuModified())) {
 			return;
@@ -2593,6 +2758,19 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 	}
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
 	return true;
+}
+
+bool TextureCache::HasCleanTrackedImage(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	bool             found      = false;
+	ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, Image& owner) {
+		if (owner.Overlaps(address, size) && owner.IsTracked()) {
+			found = true;
+		}
+	});
+	return found;
 }
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
@@ -2674,6 +2852,24 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 	return cleared;
 }
 
+void TextureCache::UpdateMetaFillRangeLocked() {
+	uint64_t lo = UINT64_MAX;
+	uint64_t hi = 0;
+	if (!m_meta_fills.empty()) {
+		lo              = m_meta_fills.begin()->first;
+		const auto last = std::prev(m_meta_fills.end());
+		hi              = last->first + last->second.size;
+	}
+	auto seq = m_meta_fill_seq.load(std::memory_order_relaxed);
+	if ((seq & 1u) == 0) {
+		seq += 1u;
+		m_meta_fill_seq.store(seq, std::memory_order_release);
+	}
+	m_meta_fill_begin.store(lo, std::memory_order_relaxed);
+	m_meta_fill_end.store(hi, std::memory_order_relaxed);
+	m_meta_fill_seq.store(seq + 1u, std::memory_order_seq_cst);
+}
+
 bool TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory,
                                 bool keeps_stencil) {
 	const bool clear   = IsHtileClear(value) && size != 0 && size <= UINT64_MAX - address;
@@ -2684,7 +2880,10 @@ bool TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value,
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
 	if (clear) {
+		const auto seq = m_meta_fill_seq.load(std::memory_order_relaxed);
+		m_meta_fill_seq.store(seq + 1u, std::memory_order_seq_cst);
 		m_meta_fills[address] = {size, m_gc_tick, value, in_memory};
+		UpdateMetaFillRangeLocked();
 	}
 	return cleared;
 }
@@ -2715,12 +2914,28 @@ void TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
 			break;
 		}
 	}
+	UpdateMetaFillRangeLocked();
 }
 
 static bool HoldsFill(uint64_t address, uint64_t size, uint32_t value) {
 	std::vector<uint32_t> words(size / sizeof(uint32_t));
 	return LibKernel::Memory::TryReadBacking(address, words.data(), words.size() * sizeof(uint32_t)) &&
 	       std::ranges::all_of(words, [value](uint32_t word) { return word == value; });
+}
+
+// Whether the range still holds a fill with value made in this frame or the last; then forgets it.
+bool TextureCache::TakeMetaFill(GuestRange range, uint32_t value) {
+	auto entry = m_meta_fills.upper_bound(range.address);
+	if (!range.Valid() || entry == m_meta_fills.begin()) {
+		return false;
+	}
+	const auto& [address, fill] = *--entry;
+	if (fill.value != value || address + fill.size < range.End() || m_gc_tick - fill.tick > 1 ||
+	    (fill.in_memory && !HoldsFill(range.address, range.size, value))) {
+		return false;
+	}
+	DropMetaFills(range.address, range.size);
+	return true;
 }
 
 void TextureCache::ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta) {
@@ -2927,6 +3142,7 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::array<Kept, 5> kept {{{"heap"}, {"stencil_plane"}, {"has_stencil"}, {"no_download"}, {"evictable"}}};
 	m_lru_cache.ForEachItemBelow(m_gc_tick - std::min<uint64_t>(80, m_gc_tick), [&](ImageId id) {
 		const auto& img  = m_slot_images[id];
+		if (m_gc_tick - img.used_tick < std::min<uint64_t>(80, m_gc_tick)) return;
 		const bool  heap = img.heap_refs.load(std::memory_order_relaxed) != 0u;
 		const auto  slot = heap                                          ? 0
 		                   : img.depth_id                                ? 1
@@ -2953,7 +3169,7 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 		}
 	}
 	const auto age = [&](const Image& img) {
-		return img.registered ? m_gc_tick - m_lru_cache.LastTick(img.lru_id) : 0;
+		return img.registered ? m_gc_tick - img.used_tick : 0;
 	};
 	constexpr std::array<uint64_t, 5> age_limits {2, 16, 40, 80, UINT64_MAX};
 	std::array<std::pair<uint64_t, uint64_t>, age_limits.size()> ages {};
@@ -2998,6 +3214,9 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	}
 	std::fprintf(out, "    retired images: %zu kept (%.1f MB) %.1f/s reused\n", m_retired_images.size(),
 	             retired_bytes / (1024.0 * 1024.0), std::exchange(m_reused_images, 0) / seconds);
+	std::fprintf(out, "    images used, once per frame: %.0f/s, moved in the collector's list: %.0f/s\n",
+	             static_cast<double>(std::exchange(m_lru_uses, 0)) / seconds,
+	             static_cast<double>(std::exchange(m_lru_moves, 0)) / seconds);
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 	PerfDiag::PrintImageUploads(out);
 }
@@ -3006,6 +3225,7 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	std::erase_if(m_meta_fills, [this](const auto& fill) { return m_gc_tick - fill.second.tick > 1; });
+	UpdateMetaFillRangeLocked();
 	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
@@ -3042,6 +3262,8 @@ void TextureCache::RunGarbageCollector() {
 		// first.
 		m_lru_cache.ForEachItemBelow(tick - texture_age,
 		                             [&](ImageId id) { candidates.push_back(id); });
+		// The list only tells about when, see TouchImage. Looked at where the image is loaded anyway.
+		const auto in_use = [&](const Image& image) { return image.used_tick > tick - texture_age; };
 		if (m_card_full) {
 			// The limit counts images: thousands of tiny ones that a loading screen left kept 1 GB of
 			// idle targets waiting behind them. Without the table textures, which stay anyway, there is
@@ -3049,7 +3271,7 @@ void TextureCache::RunGarbageCollector() {
 			std::erase_if(candidates, [&](ImageId id) {
 				auto& image = m_slot_images[id];
 				if (image.heap_refs.load(std::memory_order_relaxed) == 0u) {
-					return false;
+					return in_use(image);
 				}
 				TouchImage(image);
 				return true;
@@ -3063,7 +3285,7 @@ void TextureCache::RunGarbageCollector() {
 				break;
 			}
 			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id) {
+			if (owner == nullptr || !owner->registered || owner->depth_id || in_use(*owner)) {
 				continue;
 			}
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
@@ -3071,7 +3293,7 @@ void TextureCache::RunGarbageCollector() {
 				TouchImage(*owner);
 				continue;
 			}
-			if (tick - m_lru_cache.LastTick(owner->lru_id) < age &&
+			if (tick - owner->used_tick < age &&
 			    (!owner->info.IsBlock() || owner->SafeToDownload())) {
 				continue;
 			}

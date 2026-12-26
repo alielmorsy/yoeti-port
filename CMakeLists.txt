@@ -833,7 +833,9 @@ target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
 add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
 
 set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
-foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
+foreach(test_shader_file gpu_test_ms_depth.comp gpu_test_ray_query.comp gpu_test_queue_walk.comp
+		gpu_test_queue_draw.frag)
+	get_filename_component(test_shader "${test_shader_file}" NAME_WE)
 	set(test_shader_spv "${gpu_test_generated_dir}/${test_shader}.spv")
 	set(test_shader_header "${gpu_test_generated_dir}/${test_shader}_spv.h")
 	string(TOUPPER "${test_shader}_SPV" test_shader_symbol)
@@ -841,11 +843,11 @@ foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
 		OUTPUT "${test_shader_header}"
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_test_generated_dir}"
 		COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-		        -o "${test_shader_spv}" "${gpu_tiler_shader_dir}/${test_shader}.comp"
+		        -o "${test_shader_spv}" "${gpu_tiler_shader_dir}/${test_shader_file}"
 		COMMAND ${CMAKE_COMMAND} -DINPUT=${test_shader_spv}
 		        -DOUTPUT=${test_shader_header} -DSYMBOL=${test_shader_symbol}
 		        -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-		DEPENDS "${gpu_tiler_shader_dir}/${test_shader}.comp"
+		DEPENDS "${gpu_tiler_shader_dir}/${test_shader_file}"
 		VERBATIM
 	)
 	target_sources(shader_recompiler_compute_tests PRIVATE "${test_shader_header}")
@@ -1011,6 +1013,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
 	add_test(NAME command_scheduler_timeline
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --scheduler-only)
+	add_test(NAME async_compute_queue
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --async-compute-only)
 	add_test(NAME stream_buffer_ring
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stream-buffer-only)
 	add_test(NAME gpu_command_lane

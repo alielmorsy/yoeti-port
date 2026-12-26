@@ -110,6 +110,7 @@ vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
 	}
 	m_synced       = true;
 	m_bda_followed = true;
+	m_touched      = true;
 	return m_buffer;
 }
 
@@ -196,7 +197,7 @@ void CommandBuffer::PrepareComputeBda() const {
 	auto&      cache  = m_context.GetBufferCache();
 	auto&      stats  = PerfDiag::GetStats();
 	const auto window = cache.DrawWindow();
-	const auto tick   = m_context.GetCommandScheduler().CurrentTick();
+	const auto tick   = m_context.GetCommandScheduler().DrawTick();
 	if (m_bda_window == window && m_bda_tick == tick && m_bda_table == cache.PageTableChanges()) [[likely]] {
 		if (!m_bda_followed || g_keep_bda_window == 1) [[likely]] {
 			stats.compute_bda_reused.fetch_add(1, std::memory_order_relaxed);
@@ -210,7 +211,7 @@ void CommandBuffer::PrepareComputeBda() const {
 	}
 	m_context.PrepareBda();
 	m_bda_window   = window;
-	m_bda_tick     = m_context.GetCommandScheduler().CurrentTick();
+	m_bda_tick     = m_context.GetCommandScheduler().DrawTick();
 	m_bda_table    = cache.PageTableChanges();
 	m_bda_followed = false;
 }

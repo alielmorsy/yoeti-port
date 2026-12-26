@@ -14,6 +14,7 @@
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
+#include "SkinMatrixFixture.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -2232,6 +2234,20 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	Check(test, rejected_read == transaction_sentinel,
 	      "failed backing reads must not modify a destination prefix");
 	Check(test,
+	      !Libs::LibKernel::Memory::TryFillBacking(crossing_address, 0x5a, sizeof(sparse_write)),
+	      "TryFillBacking should reject a range crossing an unmapped span");
+	Check(test,
+	      Libs::LibKernel::Memory::TryFillBacking(base + SceKernelPageSize * 2, 0x5a, 64),
+	      "TryFillBacking should fill a backed direct span");
+	{
+		std::array<uint8_t, 64> filled {};
+		Check(test,
+		      Libs::LibKernel::Memory::TryReadBacking(base + SceKernelPageSize * 2, filled.data(),
+		                                              filled.size()) &&
+		          std::ranges::all_of(filled, [](uint8_t b) { return b == 0x5au; }),
+		      "TryFillBacking wrote unexpected bytes");
+	}
+	Check(test,
 	      Libs::LibKernel::Memory::ClampRangeSize(base + SceKernelPageSize - 0xf30, 0x1560) ==
 	          0xf30,
 	      "ClampRangeSize did not stop at an unmapped span");
@@ -2666,6 +2682,109 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	Check(test, processed == 1, "batch unmap count is wrong");
 	ExpectUnmapped(test, base + page);
 	CheckOk(test, KernelReleaseDirectMemory(physical, page), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestBatchMapCoalescing() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test = "BatchMapCoalescing";
+	TestSetJoinMaps(2);
+	constexpr auto page = SceKernelPageSize;
+	int64_t physical = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), page * 4, page,
+	                                         SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	void* reservation = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reservation, page * 4, 0, page),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reservation);
+
+	// 4 contiguous VA + physical direct-map entries should coalesce into one GPU map call.
+	std::array<KernelBatchMapEntry, 4> contig_map {{
+	    {reinterpret_cast<void*>(base), static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page), static_cast<uint64_t>(physical + page), page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 2), static_cast<uint64_t>(physical + page * 2), page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 3), static_cast<uint64_t>(physical + page * 3), page, SceKernelProtCpuRw, 0, 0, 0},
+	}};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	int processed = -1;
+	CheckOk(test, KernelBatchMap(contig_map.data(), contig_map.size(), &processed),
+	        "KernelBatchMap(contiguous direct)");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test, processed == 4, "coalesced direct batch processed count mismatch");
+	Check(test,
+	      g_gpu_range_events ==
+	          std::vector<GpuRangeEvent> {{false, base, page * 4}, {true, base, page * 4}},
+	      "contiguous direct batch did not coalesce into a single map");
+	ExpectRange(test, Query(test, base), base, base + page * 4, SceKernelProtCpuRw, 0, 1, 0, 1,
+	            "anon", physical);
+
+	// 4 contiguous protect + 4 contiguous unmap entries should coalesce as well.
+	std::array<KernelBatchMapEntry, 4> contig_prot {{
+	    {reinterpret_cast<void*>(base), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	    {reinterpret_cast<void*>(base + page), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	    {reinterpret_cast<void*>(base + page * 2), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	    {reinterpret_cast<void*>(base + page * 3), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	}};
+	CheckOk(test, KernelBatchMap(contig_prot.data(), contig_prot.size(), &processed),
+	        "KernelBatchMap(contiguous protect)");
+	Check(test, processed == 4, "coalesced protect processed count mismatch");
+	ExpectRange(test, Query(test, base), base, base + page * 4, SceKernelProtCpuRead, 0, 1, 0, 1,
+	            "anon", physical);
+
+	std::array<KernelBatchMapEntry, 4> contig_unmap {{
+	    {reinterpret_cast<void*>(base), 0, page, 0, 0, 0, 1},
+	    {reinterpret_cast<void*>(base + page), 0, page, 0, 0, 0, 1},
+	    {reinterpret_cast<void*>(base + page * 2), 0, page, 0, 0, 0, 1},
+	    {reinterpret_cast<void*>(base + page * 3), 0, page, 0, 0, 0, 1},
+	}};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap(contig_unmap.data(), contig_unmap.size(), &processed),
+	        "KernelBatchMap(contiguous unmap)");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test, processed == 4, "coalesced unmap processed count mismatch");
+	Check(test, g_gpu_range_events == std::vector<GpuRangeEvent> {{false, base, page * 4}},
+	      "contiguous unmap batch did not coalesce into a single unmap");
+	ExpectUnmapped(test, base);
+
+	// Partial failure inside a contiguous run must fall back and preserve exact prefix count.
+	void* blocker = reinterpret_cast<void*>(base + page);
+	CheckOk(test,
+	        KernelMapDirectMemory(&blocker, page, SceKernelProtCpuRw, 0x10, physical + page, 0),
+	        "KernelMapDirectMemory(blocker)");
+	std::array<KernelBatchMapEntry, 2> partial_contig {{
+	    {reinterpret_cast<void*>(base), static_cast<uint64_t>(physical), page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page), static_cast<uint64_t>(physical + page), page, SceKernelProtCpuRw, 0, 0, 0},
+	}};
+	constexpr int GUEST_MAP_FIXED_NO_OVERWRITE = 0x10 | 0x80;
+	Check(test,
+	      KernelBatchMap2(partial_contig.data(), partial_contig.size(), &processed,
+	                      GUEST_MAP_FIXED_NO_OVERWRITE) == Libs::LibKernel::KERNEL_ERROR_ENOMEM &&
+	          processed == 1,
+	      "failed coalesced run did not preserve exact completed prefix count");
+	ExpectRange(test, Query(test, base), base, base + page, SceKernelProtCpuRw, 0, 1, 0, 1,
+	            "anon", physical);
+
+	CheckOk(test, KernelMunmap(base, page * 2), "KernelMunmap(cleanup)");
+
+	// Maps stay single by default, so that later partial unmaps need not map the rest anew.
+	TestSetJoinMaps(1);
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap(contig_map.data(), contig_map.size(), &processed),
+	        "KernelBatchMap(single maps)");
+	Check(test, processed == 4 && std::ranges::count(g_gpu_range_events, true, &GpuRangeEvent::mapped) == 4,
+	      "maps were joined although only unmaps and protections should be");
+	g_gpu_range_events.clear();
+	CheckOk(test, KernelBatchMap(contig_unmap.data(), contig_unmap.size(), &processed),
+	        "KernelBatchMap(joined unmap of single maps)");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test, g_gpu_range_events == std::vector<GpuRangeEvent> {{false, base, page * 4}},
+	      "unmaps of single maps were not joined");
+	ExpectUnmapped(test, base);
+	CheckOk(test, KernelReleaseDirectMemory(physical, page * 4), "KernelReleaseDirectMemory");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -5866,6 +5985,10 @@ void TestStoreEmulation() {
 	};
 	const std::vector<uint64_t> any {0x100, 0x7fd, page - 1, page - 3, page - 9, page - 17, 0};
 	const std::vector<uint64_t> aligned {0x100, page - 32, 0};
+	const bool extract_emulated = [] {
+		const char* env = std::getenv("KYTY_EMULATE_EXTRACT_STORES");
+		return env == nullptr || env[0] != '0';
+	}();
 	const std::vector<Case>     cases {
         {"mov r8", [](Code& c) { c.mov(c.byte[c.rdi], c.al); }, any},
         {"mov ah", [](Code& c) { c.mov(c.byte[c.rdi], c.ah); }, any},
@@ -5900,6 +6023,16 @@ void TestStoreEmulation() {
          any},
         {"vextractf128 1", [](Code& c) { c.vextractf128(c.ptr[c.rdi], c.ymm9, 1); }, any},
         {"vextracti128 0", [](Code& c) { c.vextracti128(c.ptr[c.rdi], c.ymm1, 0); }, any},
+        {"vextractps 0", [](Code& c) { c.vextractps(c.dword[c.rdi], c.xmm0, 0); }, any, 0, extract_emulated},
+        {"vextractps 1", [](Code& c) { c.vextractps(c.dword[c.rdi], c.xmm1, 1); }, any, 0, extract_emulated},
+        {"vextractps 2", [](Code& c) { c.vextractps(c.dword[c.rdi], c.xmm9, 2); }, any, 0, extract_emulated},
+        {"vextractps 3", [](Code& c) { c.vextractps(c.dword[c.rdi], c.xmm0, 3); }, any, 0, extract_emulated},
+        {"vextractps 6", [](Code& c) { c.vextractps(c.dword[c.rdi], c.xmm9, 6); }, any, 0, extract_emulated},
+        {"extractps 2", [](Code& c) { c.extractps(c.dword[c.rdi], c.xmm1, 2); }, any, 0, extract_emulated},
+        {"vpextrd 2", [](Code& c) { c.vpextrd(c.dword[c.rdi], c.xmm9, 2); }, any, 0, extract_emulated},
+        {"vpextrw 5", [](Code& c) { c.vpextrw(c.word[c.rdi], c.xmm1, 5); }, any, 0, extract_emulated},
+        {"vpextrb 13", [](Code& c) { c.vpextrb(c.byte[c.rdi], c.xmm0, 13); }, any, 0, extract_emulated},
+        {"vpextrq 1", [](Code& c) { c.vpextrq(c.qword[c.rdi], c.xmm9, 1); }, any, 0, extract_emulated},
         {"stosb", [](Code& c) { c.stosb(); }, any, 3},
         {"rep stosb", [](Code& c) { c.rep(); c.stosb(); }, any, 5000},
         {"rep stosq", [](Code& c) { c.rep(); c.stosq(); }, any, 700},
@@ -5992,9 +6125,194 @@ void TestStoreEmulation() {
 	std::printf("[host]    %-48s ok (%.2f us a store)\n", test, cost.count() / rounds);
 }
 
+struct LoadState {
+	uint8_t* target = nullptr;
+	uint8_t* memory = nullptr;
+	uint64_t size   = 0;
+	bool     refuse = false;
+	uint32_t loads  = 0;
+} g_load;
+
+bool ReadEmulatedLoad(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	const auto offset = vaddr - reinterpret_cast<uint64_t>(g_load.target);
+	if (g_load.refuse || offset >= g_load.size || size > g_load.size - offset) {
+		return false;
+	}
+	std::memcpy(data, g_load.memory + offset, size);
+	g_load.loads++;
+	return true;
+}
+
+LONG CALLBACK EmulatedLoadHandler(EXCEPTION_POINTERS* exception) {
+	const auto& record = *exception->ExceptionRecord;
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto before = *exception->ContextRecord;
+	if (record.ExceptionInformation[0] == 0 &&
+	    Loader::X64InstructionEmulator::TryEmulateLoad(
+	        exception->ContextRecord, record.ExceptionInformation[1], ReadEmulatedLoad)) {
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	const auto& after = *exception->ContextRecord;
+	DWORD       old   = 0;
+	if (after.Rip != before.Rip || after.EFlags != before.EFlags ||
+	    VirtualProtect(g_load.target, g_load.size, PAGE_READWRITE, &old) == 0) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void TestLoadEmulation() {
+	const char*        test = "LoadEmulation";
+	constexpr uint64_t page = 4096, size = 3 * page;
+	const auto         allocate = [&] {
+		return static_cast<uint8_t*>(
+		    VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	};
+	auto* expected = allocate();
+	g_load         = {.target = allocate(), .memory = allocate(), .size = size};
+	for (uint64_t i = 0; i < size; ++i) {
+		const auto v = static_cast<uint8_t>(i * 53 + (i >> 8) * 7 + 3);
+		expected[i] = g_load.memory[i] = g_load.target[i] = v;
+	}
+	auto* handler = AddVectoredExceptionHandler(1, EmulatedLoadHandler);
+	Check(test, handler != nullptr, "failed to install the load handler");
+
+	using Code = Xbyak::CodeGenerator;
+	struct Result {
+		uint64_t rax = 0;
+		uint64_t flags = 0;
+		uint8_t  ymm0[32] {};
+	};
+	struct Case {
+		const char*           name;
+		void (*emit)(Code&);
+		std::vector<uint64_t> offsets;
+		bool                  emulated = true;
+		bool                  check_flags = false;
+	};
+	const std::vector<uint64_t> any {0x100, 0x7fd, page - 1, page - 4, page - 8, 0};
+	const std::vector<Case> cases {
+	    {"mov r32", [](Code& c) { c.mov(c.eax, c.dword[c.rdi]); }, any},
+	    {"mov r64", [](Code& c) { c.mov(c.rax, c.qword[c.rdi]); }, any},
+	    {"movzx r32, b", [](Code& c) { c.movzx(c.eax, c.byte[c.rdi]); }, any},
+	    {"movsx r64, w", [](Code& c) { c.movsx(c.rax, c.word[c.rdi]); }, any},
+	    {"movsxd r64, d", [](Code& c) { c.movsxd(c.rax, c.dword[c.rdi]); }, any},
+	    {"vmovss", [](Code& c) { c.vmovss(c.xmm0, c.dword[c.rdi]); }, any},
+	    {"vmovsd", [](Code& c) { c.vmovsd(c.xmm0, c.qword[c.rdi]); }, any},
+	    {"vmovups", [](Code& c) { c.vmovups(c.xmm0, c.ptr[c.rdi]); }, any},
+	    {"vmovdqu", [](Code& c) { c.vmovdqu(c.xmm0, c.ptr[c.rdi]); }, any},
+	    {"cmp d, 0", [](Code& c) { c.cmp(c.dword[c.rdi], 0); }, any, true, true},
+	    {"cmp d, 1", [](Code& c) { c.cmp(c.dword[c.rdi], 1); }, any, true, true},
+	    {"cmp d, -1", [](Code& c) { c.cmp(c.dword[c.rdi], -1); }, any, true, true},
+	    {"cmp q, 0", [](Code& c) { c.cmp(c.qword[c.rdi], 0); }, any, true, true},
+	    {"cmp q, -1", [](Code& c) { c.cmp(c.qword[c.rdi], -1); }, any, true, true},
+	    {"cmp q, 0x10", [](Code& c) { c.cmp(c.qword[c.rdi], 0x10); }, any, true, true},
+	    {"mov r8 refused", [](Code& c) { c.mov(c.al, c.byte[c.rdi]); }, {0x100}, false},
+	    {"mov r16 refused", [](Code& c) { c.mov(c.ax, c.word[c.rdi]); }, {0x100}, false},
+	    {"vmovups ymm refused", [](Code& c) { c.vmovups(c.ymm0, c.ptr[c.rdi]); }, {0x100}, false},
+	    {"add mem refused", [](Code& c) { c.add(c.dword[c.rdi], 1); }, {0x100}, false},
+	};
+	const auto protect = [&](DWORD mode) {
+		DWORD old = 0;
+		Check(test, VirtualProtect(g_load.target, size, mode, &old) != 0, "protect target");
+	};
+	for (const auto& item: cases) {
+		Code code(4096);
+		code.push(code.rdi);
+		code.mov(code.rdi, code.rcx);
+		code.mov(code.rax, 0xdeadbeefcafebabeull);
+		code.vpcmpeqd(code.ymm0, code.ymm0, code.ymm0);
+		code.mov(code.rcx, 0x5555555555555555ull);
+		code.test(code.rcx, code.rcx); // known initial flags
+		item.emit(code);
+		code.pushfq();
+		code.pop(code.rcx);
+		code.mov(code.ptr[code.rdx], code.rax);
+		code.mov(code.ptr[code.rdx + 8], code.rcx);
+		code.vmovups(code.ptr[code.rdx + 16], code.ymm0);
+		code.vzeroupper();
+		code.pop(code.rdi);
+		code.ret();
+		const auto run = code.getCode<void (*)(const uint8_t*, Result*)>();
+		for (const auto offset: item.offsets) {
+			Result want {}, got {};
+			run(expected + offset, &want);
+			protect(PAGE_NOACCESS);
+			g_load.refuse = false;
+			g_load.loads  = 0;
+			run(g_load.target + offset, &got);
+			protect(PAGE_READWRITE);
+			constexpr uint64_t status_mask = 0x8d5u;
+			const bool flags_ok = !item.check_flags ||
+			                      ((want.flags & status_mask) == (got.flags & status_mask));
+			Check(test,
+			      want.rax == got.rax && flags_ok &&
+			          std::memcmp(want.ymm0, got.ymm0, sizeof(want.ymm0)) == 0 &&
+			          (g_load.loads != 0) == item.emulated,
+			      item.name);
+		}
+	}
+	// Edge values for CMP flags: 0 vs 0, 0 vs 1, INT32_MIN vs 1, INT32_MAX vs -1, 0x10 vs 1.
+	{
+		const std::array<std::pair<uint64_t, int32_t>, 6> edges {
+		    {{0u, 0}, {0u, 1}, {0x80000000u, 1}, {0x7fffffffu, -1}, {0x10u, 1}, {0x03u, 0}}};
+		for (const auto [lhs, rhs]: edges) {
+			Code c32(256), c64(256);
+			for (int is64 = 0; is64 <= 1; ++is64) {
+				auto& code = is64 ? c64 : c32;
+				code.push(code.rdi);
+				code.mov(code.rdi, code.rcx);
+				if (is64) {
+					code.cmp(code.qword[code.rdi], rhs);
+				} else {
+					code.cmp(code.dword[code.rdi], rhs);
+				}
+				code.pushfq();
+				code.pop(code.rax);
+				code.pop(code.rdi);
+				code.ret();
+				const auto run = code.getCode<uint64_t (*)(const uint64_t*)>();
+				const uint64_t val = is64 && lhs == 0x80000000u ? 0x8000000000000000ull
+				                   : is64 && lhs == 0x7fffffffu ? 0x7fffffffffffffffull
+				                                                : lhs;
+				std::memcpy(expected, &val, sizeof(val));
+				std::memcpy(g_load.memory, &val, sizeof(val));
+				std::memcpy(g_load.target, &val, sizeof(val));
+				const uint64_t want = run(reinterpret_cast<const uint64_t*>(expected));
+				protect(PAGE_NOACCESS);
+				g_load.loads = 0;
+				const uint64_t got = run(reinterpret_cast<const uint64_t*>(g_load.target));
+				protect(PAGE_READWRITE);
+				Check(test, g_load.loads == 1 && (want & 0x8d5u) == (got & 0x8d5u),
+				      is64 ? "cmp qword edge flags" : "cmp dword edge flags");
+			}
+		}
+	}
+	// EVEX vmovups xmm16, [rdi] must be rejected without out-of-bounds XMM access.
+	{
+		alignas(16) const std::array<uint8_t, 7> evex {0x62, 0xe1, 0x7c, 0x08, 0x10, 0x07, 0xc3};
+		CONTEXT ctx {};
+		ctx.Rip = reinterpret_cast<DWORD64>(evex.data());
+		ctx.Rdi = reinterpret_cast<DWORD64>(g_load.target);
+		g_load.loads = 0;
+		Check(test,
+		      !Loader::X64InstructionEmulator::TryEmulateLoad(&ctx, ctx.Rdi, ReadEmulatedLoad) &&
+		          g_load.loads == 0 && ctx.Rip == reinterpret_cast<DWORD64>(evex.data()),
+		      "evex xmm16 rejected");
+	}
+	RemoveVectoredExceptionHandler(handler);
+	for (auto* memory: {expected, g_load.target, g_load.memory}) {
+		VirtualFree(memory, 0, MEM_RELEASE);
+	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 // Where the emulation of a loop stops, counted from the faulting store; 0 for its end.
-uint64_t g_loop_limit = 0;
-uint32_t g_loops      = 0;
+uint64_t g_loop_limit          = 0;
+uint32_t g_loops               = 0;
+uint32_t g_loop_readable_calls = 0;
 
 LONG CALLBACK LoopHandler(EXCEPTION_POINTERS* exception) {
 	namespace Emulator  = Loader::X64InstructionEmulator;
@@ -6005,7 +6323,10 @@ LONG CALLBACK LoopHandler(EXCEPTION_POINTERS* exception) {
 	    address < target || address >= target + g_store.size) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
-	const auto readable = [](uint64_t, uint64_t) { return true; };
+	const auto readable = [](uint64_t, uint64_t) {
+		g_loop_readable_calls++;
+		return true;
+	};
 	auto       end      = Emulator::LoopStoreEnd(exception->ContextRecord, address, readable);
 	if (end != 0 && g_loop_limit != 0) {
 		end = std::min(end, address + g_loop_limit);
@@ -6116,9 +6437,10 @@ void TestLoopEmulation() {
 				for (const uint64_t limit: {uint64_t {0}, uint64_t {16}, 3 * page}) {
 					std::memset(expected, 0xcc, size);
 					std::memset(g_store.memory, 0xcc, size);
-					g_loop_limit   = limit;
-					g_loops        = 0;
-					g_store.stores = 0;
+					g_loop_limit          = limit;
+					g_loops               = 0;
+					g_loop_readable_calls = 0;
+					g_store.stores        = 0;
 					std::array<uint64_t, 3> want {}, got {};
 					run(expected + offset, source + 256, rounds, want.data());
 					protect(PAGE_NOACCESS);
@@ -6130,6 +6452,10 @@ void TestLoopEmulation() {
 					Check(test, std::memcmp(expected, g_store.memory, size) == 0, "a loop stored other bytes");
 					Check(test, (g_loops != 0) == (kind != OtherFill), "a loop was not recognized, or a stranger was");
 					Check(test, limit != 0 || kind == OtherFill || g_loops == 1, "a loop took more than one fault");
+					if (kind == Copy && limit == 16 && rounds > 1) {
+						Check(test, g_loop_readable_calls == 0,
+						      "FindStoreLoop hit cache should skip readable probe on repeated faults");
+					}
 				}
 			}
 		}
@@ -6230,6 +6556,102 @@ void TestCpuOnlyLoads() {
 	Check(test, rax == static_cast<uint32_t>(reinterpret_cast<uint64_t>(closed) + 0x48),
 	      "the third load's value, zero-extended");
 	VirtualFree(code, 0, MEM_RELEASE);
+	VirtualFree(closed, 0, MEM_RELEASE);
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+std::vector<uint8_t> g_skin_written;
+uint64_t             g_skin_target  = 0;
+int                  g_skin_writes  = 0;
+int                  g_skin_refused = 0;
+bool                 g_skin_watched = true;
+
+// Only the known code of the known version is replaced. Then the results are those of the function as
+// it was, and it stores none of them to watched pages itself.
+void TestSkinMatrixWrites() {
+	const char* test = "SkinMatrixWrites";
+	using Writes     = Loader::SkinMatrixWrites;
+	SkinMatrixFixture reference, patched;
+	const auto        code  = patched.Code();
+	const auto        finds = [&](const char* title, const char* version, uint64_t size) {
+        return Writes::Matches(title, version, patched.Bytes(), size, code);
+	};
+	Check(test, finds("PPSA26344", "01.512.000", code.length), "the known version");
+	Check(test, !finds("PPSA26344", "01.511.000", code.length), "another version");
+	Check(test, !finds("PPSA00001", "01.512.000", code.length), "another game");
+	Check(test, !finds("PPSA26344", "01.512.000", code.length - 1), "a program that ends too early");
+	Check(test, !Writes::Matches("PPSA26344", "01.512.000", patched.Bytes(), code.length),
+	      "a program that ends before the function");
+	for (const uint64_t changed: {uint64_t {0}, uint64_t {11}, uint64_t {12}, code.length - 1}) {
+		patched.Bytes()[changed] ^= 1;
+		Check(test, !finds("PPSA26344", "01.512.000", code.length), "changed code");
+		patched.Bytes()[changed] ^= 1;
+	}
+
+	auto* thunk = static_cast<uint8_t*>(
+	    VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+	constexpr size_t closed_size = 1024 * 1024;
+	auto*            closed      = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, closed_size, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+	Check(test, thunk != nullptr && closed != nullptr, "failed to allocate the fixture");
+	Writes::Install(patched.Bytes(), thunk,
+	                {[](uint64_t, uint64_t) { return g_skin_watched; },
+	                 [](void* out, const void* data, size_t size) {
+		                 const auto* bytes = static_cast<const uint8_t*>(data);
+		                 g_skin_written.assign(bytes, bytes + size);
+		                 g_skin_target = reinterpret_cast<uint64_t>(out);
+		                 g_skin_writes++;
+	                 },
+	                 [] { g_skin_refused++; }});
+
+	constexpr size_t     most = Writes::MaxCount + 1;
+	std::vector<float>   bones(most * 16), bind(most * 12), world(16);
+	std::vector<uint8_t> flags(most);
+	for (size_t i = 0; i < bones.size(); ++i) {
+		bones[i] = static_cast<float>(i % 1013);
+	}
+	for (size_t i = 0; i < bind.size(); ++i) {
+		bind[i] = static_cast<float>(i % 911) * 0.5f;
+	}
+	std::iota(world.begin(), world.end(), 3.0f);
+	const auto run = [&](const SkinMatrixFixture& function, int32_t count, void* out) {
+		function.Get()(world.data(), count, bones.data(), bind.data(), flags.data(), out);
+	};
+	for (const int32_t count: {1, 2, 10, 664, Writes::MaxCount}) {
+		std::vector<uint8_t> want(count * Writes::MatrixSize);
+		run(reference, count, want.data());
+		g_skin_writes = 0;
+		run(patched, count, closed + 20);
+		Check(test, g_skin_writes == 1 && g_skin_target == reinterpret_cast<uint64_t>(closed) + 20,
+		      "one write to the target");
+		Check(test, g_skin_written == want, "the results of the function");
+	}
+	Check(test, g_skin_refused == 0, "calls that need no refusal");
+	g_skin_writes = 0;
+	run(patched, 0, closed);
+	run(patched, -1, closed);
+	Check(test, g_skin_writes == 0, "nothing to compute");
+
+	// What the function has to store itself.
+	const auto direct = [&](int32_t count, const char* what) {
+		std::vector<uint8_t> want(count * Writes::MatrixSize), got(want.size());
+		run(reference, count, want.data());
+		g_skin_writes = 0;
+		run(patched, count, got.data());
+		Check(test, g_skin_writes == 0 && got == want, what);
+	};
+	direct(most, "more matrices than the buffer takes");
+	Check(test, g_skin_refused == 1, "the count of refused calls, too many matrices");
+	g_skin_watched = false;
+	direct(664, "open pages");
+	Check(test, g_skin_refused == 1, "open pages are no refusal");
+	g_skin_watched = true;
+	auto want = bind;
+	reference.Get()(world.data(), 100, bones.data(), want.data(), flags.data(), want.data() + 12);
+	patched.Get()(world.data(), 100, bones.data(), bind.data(), flags.data(), bind.data() + 12);
+	Check(test, g_skin_refused == 2, "the count of refused calls, overlap");
+	Check(test, g_skin_writes == 0 && bind == want, "results over the matrices still to be read");
+	VirtualFree(thunk, 0, MEM_RELEASE);
 	VirtualFree(closed, 0, MEM_RELEASE);
 	std::printf("[host]    %-48s ok\n", test);
 }
@@ -6971,8 +7393,10 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
 		RunTest(TestStoreEmulation);
+		RunTest(TestLoadEmulation);
 		RunTest(TestLoopEmulation);
 		RunTest(TestCpuOnlyLoads);
+		RunTest(TestSkinMatrixWrites);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 #endif
@@ -6997,8 +7421,10 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestStoreEmulation);
+	RunTest(TestLoadEmulation);
 	RunTest(TestLoopEmulation);
 	RunTest(TestCpuOnlyLoads);
+	RunTest(TestSkinMatrixWrites);
 #endif
 	RunTest(TestPackedReciprocalSquareRoot);
 	RunTest(TestPackedBitFieldExtract);
@@ -7062,6 +7488,7 @@ int main(int argc, char** argv) {
 #endif
 	RunTest(TestDirectMappingNamesTypesAndValidation);
 	RunTest(TestBatchMappingOperationsAndPartialFailure);
+	RunTest(TestBatchMapCoalescing);
 	RunTest(TestDirectMapValidationBeforeOwnerMutation);
 	RunTest(TestDirectReleaseUnmapsGpuRuns);
 	RunTest(TestDirectReleaseContracts);

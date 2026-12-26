@@ -32,6 +32,7 @@ namespace Libs::Graphics {
 
 class DrawRuns;
 class GuestGpu;
+struct RenderContextTestAccess;
 
 class RenderContext {
 public:
@@ -48,6 +49,8 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	// Runs a signal of the GPU on its thread, or here if there is none.
+	void SendToGpu(Common::UniqueFunction<void>&& command);
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
@@ -73,6 +76,16 @@ public:
 	[[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 	// Performs such a store. False, with nothing stored, if the fault must be handled instead.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+	// Direct host-mediated writes (LibC memcpy/memmove/memset and Agc packet builders) through
+	// the writable backing alias. Returns bytes completed from vaddr (0 = fall back to plain store).
+	[[nodiscard]] size_t TryStoreGuest(uint64_t vaddr, const void* data, uint64_t size,
+	                                   LibKernel::Memory::GuestWriteSource source) noexcept;
+	[[nodiscard]] size_t TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
+	                                  LibKernel::Memory::GuestWriteSource source) noexcept;
+	// Whether a load at pc that faulted here can read clean bytes beside GPU-written ones.
+	[[nodiscard]] bool CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
+	// Performs such a load. False if the fault must be handled instead.
+	[[nodiscard]] bool LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept;
 	// For a loop that faulted at vaddr and still stores up to `end`: opens the closed pages ahead of
 	// it in one go, or lowers `end` to what is better stored in place, or does nothing.
 	// KYTY_COPY_LOOPS=0 turns it off.
@@ -109,8 +122,11 @@ private:
 		int                                 event_id = 0;
 	};
 
-	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
-	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+	// Waits for the image write-backs over the range's pages; returns whether any overlapped. For a
+	// store of another thread also for downloads of images that go, which close no page.
+	bool   WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store = false);
+	size_t TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte, bool is_fill,
+	                           uint64_t size, LibKernel::Memory::GuestWriteSource source) noexcept;
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
@@ -131,11 +147,16 @@ private:
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
+	uint32_t                  m_fault_delays          = 0; // Frames it has waited.
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
+	void (*m_before_store_hook)(uint64_t)        = nullptr; // Before the regions are locked.
+	void (*m_after_backing_write_hook)(uint64_t) = nullptr; // Between the store and its mark.
+
+	friend struct RenderContextTestAccess;
 };
 
 } // namespace Libs::Graphics

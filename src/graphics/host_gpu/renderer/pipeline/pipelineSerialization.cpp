@@ -305,6 +305,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	if (!stop.stop_requested() &&
 	    (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty())) {
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
+		// Everything was built anew, which can take many minutes: a crash must not cost that again.
+		if (m_driver_cache_size == 0) m_next_driver_cache_save = {};
 		CheckpointDriverCache();
 	}
 	std::string split_waves;

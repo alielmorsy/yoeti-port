@@ -120,7 +120,8 @@ uint32_t SrtWalkerLoadLength(uint64_t rip);
 // the host uses its value or conditions only test it for zero against values the host cannot know.
 // The load must then complete with a nonzero value, for which the walk follows both successors.
 // WalkSrt walks again with the real value if a buffer that activates must not be bound unproven.
-bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address);
+// only: sorted flattened words; other loads and zero tests are not left out.
+bool DeferSrtWalkerLoad(uint64_t rip, uint64_t address, const std::vector<uint32_t>* only = nullptr);
 // Whether this thread's last walk left such a zero-tested value to the GPU, so the shader may do
 // nothing at all.
 bool LastWalkAssumedNonzero();

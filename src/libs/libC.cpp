@@ -5,6 +5,7 @@
 #include "common/singleton.h"
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/hostMemory.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/guestPrintf.h"
@@ -620,17 +621,130 @@ int KYTY_SYSV_ABI fflush(FILE* stream) {
 	return ::fflush(stream);
 }
 
-void* KYTY_SYSV_ABI memset(void* s, int c, size_t n) {
-	PRINT_NAME();
+static bool RangesOverlap(uint64_t a, uint64_t b, size_t n) noexcept {
+	return a < b ? (b - a) < n : (a - b) < n;
+}
 
+static void* FastMemcpy(void* dest, const void* src, size_t n) {
+	if (n == 0) [[unlikely]] {
+		return dest;
+	}
+	const auto d     = reinterpret_cast<uint64_t>(dest);
+	const auto watch = LibKernel::Memory::PageWatchState(d, n);
+	if (watch == LibKernel::Memory::WatchKind::WriteOnly ||
+	    watch == LibKernel::Memory::WatchKind::Access) [[unlikely]] {
+		const auto s = reinterpret_cast<uint64_t>(src);
+		if (!RangesOverlap(d, s, n)) {
+			const auto done = LibKernel::Memory::TryStoreGuest(
+			    d, src, n, LibKernel::Memory::GuestWriteSource::Libc);
+			if (done == n) [[likely]] {
+				return dest;
+			}
+			if (done > 0) {
+				::memcpy(static_cast<uint8_t*>(dest) + done,
+				         static_cast<const uint8_t*>(src) + done, n - done);
+				return dest;
+			}
+		}
+	}
+	return ::memcpy(dest, src, n);
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+static void* FastMemmoveBackward(void* dest, const void* src, size_t n) {
+	// Overlap with dest > src: stage backward in 4 KiB chunks so unread source bytes stay
+	// intact and no lock is held while reading src.
+	const auto          d = reinterpret_cast<uint64_t>(dest);
+	alignas(16) uint8_t stage[4096];
+	size_t              rem = n;
+	while (rem > 0) {
+		const auto chunk = std::min<size_t>(rem, sizeof(stage));
+		const auto off   = rem - chunk;
+		std::memcpy(stage, static_cast<const uint8_t*>(src) + off, chunk);
+		const auto done = LibKernel::Memory::TryStoreGuest(
+		    d + off, stage, chunk, LibKernel::Memory::GuestWriteSource::Libc);
+		if (done != chunk) {
+			::memcpy(static_cast<uint8_t*>(dest) + off + done, stage + done, chunk - done);
+			if (off > 0) {
+				::memmove(dest, src, off);
+			}
+			return dest;
+		}
+		rem = off;
+	}
+	return dest;
+}
+
+static void* FastMemmove(void* dest, const void* src, size_t n) {
+	if (n == 0 || dest == src) [[unlikely]] {
+		return dest;
+	}
+	const auto d     = reinterpret_cast<uint64_t>(dest);
+	const auto watch = LibKernel::Memory::PageWatchState(d, n);
+	if (watch == LibKernel::Memory::WatchKind::WriteOnly ||
+	    watch == LibKernel::Memory::WatchKind::Access) [[unlikely]] {
+		const auto s = reinterpret_cast<uint64_t>(src);
+		if (!RangesOverlap(d, s, n) || d < s) {
+			const auto done = LibKernel::Memory::TryStoreGuest(
+			    d, src, n, LibKernel::Memory::GuestWriteSource::Libc);
+			if (done == n) [[likely]] {
+				return dest;
+			}
+			if (done > 0) {
+				::memmove(static_cast<uint8_t*>(dest) + done,
+				          static_cast<const uint8_t*>(src) + done, n - done);
+				return dest;
+			}
+		} else {
+			return FastMemmoveBackward(dest, src, n);
+		}
+	}
+	return ::memmove(dest, src, n);
+}
+
+static void* FastMemset(void* dest, int c, size_t n) {
+	if (n == 0) [[unlikely]] {
+		return dest;
+	}
+	const auto d     = reinterpret_cast<uint64_t>(dest);
+	const auto watch = LibKernel::Memory::PageWatchState(d, n);
+	if (watch == LibKernel::Memory::WatchKind::WriteOnly ||
+	    watch == LibKernel::Memory::WatchKind::Access) [[unlikely]] {
+		const auto done = LibKernel::Memory::TryFillGuest(
+		    d, static_cast<uint8_t>(c), n, LibKernel::Memory::GuestWriteSource::Libc);
+		if (done == n) [[likely]] {
+			return dest;
+		}
+		if (done > 0) {
+			::memset(static_cast<uint8_t*>(dest) + done, c, n - done);
+			return dest;
+		}
+	}
+	return ::memset(dest, c, n);
+}
+
+void* KYTY_SYSV_ABI memset(void* s, int c, size_t n) {
+	if (LibKernel::Memory::FastWritesMode() != 0) [[likely]] {
+		return FastMemset(s, c, n);
+	}
 	return ::memset(s, c, n);
 }
 
 void* KYTY_SYSV_ABI memcpy(void* dest, const void* src, size_t n) {
+	if (LibKernel::Memory::FastWritesMode() != 0) [[likely]] {
+		return FastMemcpy(dest, src, n);
+	}
 	return ::memcpy(dest, src, n);
 }
 
 void* KYTY_SYSV_ABI memmove(void* dest, const void* src, size_t n) {
+	if (LibKernel::Memory::FastWritesMode() != 0) [[likely]] {
+		return FastMemmove(dest, src, n);
+	}
 	return ::memmove(dest, src, n);
 }
 
@@ -784,10 +898,28 @@ LIB_DEFINE(InitLibcInternal_1) {
 
 namespace LibC {
 
+static void* KYTY_SYSV_ABI libc_memcpy(void* dest, const void* src, size_t n) {
+	return LibcInternal::FastMemcpy(dest, src, n);
+}
+
+static void* KYTY_SYSV_ABI libc_memmove(void* dest, const void* src, size_t n) {
+	return LibcInternal::FastMemmove(dest, src, n);
+}
+
+static void* KYTY_SYSV_ABI libc_memset(void* dest, int c, size_t n) {
+	return LibcInternal::FastMemset(dest, c, n);
+}
+
 LIB_DEFINE(InitLibC_1) {
 	LibcInternal::InitLibcInternal_1(s);
 
 	LIB_OBJECT("P330P3dFF68", &LibC::g_need_flag);
+
+	if (LibKernel::Memory::FastWritesMode() != 0) {
+		LIB_FUNC("Q3VBxCXhUHs", LibC::libc_memcpy);
+		LIB_FUNC("+P6FRGH4LfA", LibC::libc_memmove);
+		LIB_FUNC("8zTFvBIAIN8", LibC::libc_memset);
+	}
 
 	LIB_FUNC("uMei1W9uyNo", LibC::exit);
 	LIB_FUNC("L1SBTkC+Cvw", LibC::abort);

@@ -57,6 +57,7 @@ public:
 		         changed = 0, gpu_written = 0, other_heap = 0, wrong = 0;
 		uint64_t used_heaps = 0; // Of the used ones.
 		uint64_t read_here  = 0; // Stages read by ReadHere.
+		uint64_t assumed_words = 0, assumed_wrongly = 0; // Checked on the GPU thread, and stages given up for one.
 		uint64_t words = 0, words_held = 0, compare_ns = 0; // Compared, and not because of a stamp.
 		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
 		// Helper, by stage: read, and why not.
@@ -133,14 +134,18 @@ public:
 		// thread knows which bytes those are.
 		std::vector<Range>    open;
 		std::vector<uint32_t> open_words;
+		std::vector<uint64_t> assumed; // Words left to the GPU, which must have written them. See LearnGpuWords.
 		uint32_t              mappings = 0; // As the stamps need it.
 		uint64_t              shader_base = 0; // After ReadHere, until NoteUse.
+		Shader*               shader = nullptr; // Whose stage it is, for NoteUse.
 
 		void Clear() {
 			held.clear();
 			open.clear();
 			open_words.clear();
+			assumed.clear();
 			shader_base = 0;
+			shader      = nullptr;
 		}
 	};
 	// The same on any thread, for stages without image heaps. Without a result it could use, it
@@ -155,7 +160,7 @@ public:
 	              Snapshot& resources, Specialization& specialization, Origin& read,
 	              uint64_t* hash = nullptr);
 	// GPU thread: false if what was read has changed since.
-	[[nodiscard]] bool Holds(const Origin& read) const;
+	[[nodiscard]] bool Holds(const Origin& read);
 	// GPU thread: whether the result could be used. Other threads read shaders whose results mostly
 	// cannot only now and then.
 	void NoteUse(Origin& read, bool used);
@@ -167,6 +172,13 @@ public:
 	}
 	// Tells the helper which plan the shader at runtime.shader_base has. The plan must outlive it.
 	void Learn(const ResourcePlan& plan, const SrtRuntime& runtime);
+	// GPU thread, after it materialized a stage itself and read back what the host needs. Only this thread knows which bytes the GPU wrote,
+	// and it leaves such words to the GPU. The others now do so for the same flattened words of the shader,
+	// and a result holds only if this thread finds each of them GPU-written at its turn: then it would
+	// have left out just these, and every other word is compared or stamped as always.
+	// The words change only once eight more stages found other ones than results were used, so that a
+	// few draws with another kind of table do not cost all others their results.
+	void LearnGpuWords(const ResourcePlan& plan, const SrtRuntime& runtime, const Snapshot& resources);
 
 	[[nodiscard]] bool Checks() const { return m_check; }
 	// GPU thread: the counts since the last call.
@@ -176,6 +188,8 @@ public:
 	void   DumpDiagStats(FILE* out, double seconds);
 
 private:
+	// GPU thread: whether the GPU wrote all these words and nobody read them back.
+	[[nodiscard]] bool GpuWrote(std::span<const uint64_t> assumed, Counts& counts) const;
 	// A view of a resident image heap, as the GPU thread last got it. Where its slots are is not
 	// kept: the guest moves its tables, and Take asks for them anyway.
 	struct HeapView {
@@ -255,6 +269,8 @@ private:
 	// Programs of one shader that differ in other state usually have the same plan: the plan the
 	// helper uses for it, or itself. The GPU thread adds, with m_readers held.
 	std::unordered_map<const ResourcePlan*, const ResourcePlan*> m_same_plan;
+	std::deque<std::vector<uint32_t>>                            m_gpu_words; // GPU thread adds, see Shader.
+	std::vector<uint32_t>                                        m_learned_words; // Scratch.
 	std::shared_mutex* const                                     m_readers;
 	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
 

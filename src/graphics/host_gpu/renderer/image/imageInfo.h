@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -546,22 +547,67 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 // Unlike a register clear, a DWORD fill repeats the same word across the entire pixel.
 // Keep this separate: the first register word alone cannot describe a 64-bit color.
 [[nodiscard]] inline bool DecodeColorDwordFill(vk::Format format, uint32_t packed,
-                                               vk::ClearColorValue& clear) {
+                                               vk::ClearColorValue& clear,
+                                               bool snorm = g_snorm_image_clears) {
 	if ((format == vk::Format::eR16Sfloat || format == vk::Format::eR16Unorm ||
-	     format == vk::Format::eR16Uint || format == vk::Format::eR8G8Unorm ||
+	     format == vk::Format::eR16Snorm || format == vk::Format::eR16Uint ||
+	     format == vk::Format::eR8G8Unorm || format == vk::Format::eR8G8Snorm ||
 	     format == vk::Format::eR8G8Uint) &&
 	    (packed & 0xffffu) != (packed >> 16u)) {
 		return false;
 	}
-	if ((format == vk::Format::eR8Unorm || format == vk::Format::eR8Uint) &&
+	if ((format == vk::Format::eR8Unorm || format == vk::Format::eR8Snorm ||
+	     format == vk::Format::eR8Uint) &&
 	    packed != (packed & 0xffu) * 0x01010101u) {
 		return false;
 	}
-	if (format == vk::Format::eR16G16B16A16Sfloat) {
-		if (packed != 0) {
+	if (format == vk::Format::eR16G16B16A16Sfloat || format == vk::Format::eR16G16B16A16Snorm) {
+		if (packed != 0 || (format == vk::Format::eR16G16B16A16Snorm && !snorm)) {
 			return false;
 		}
 		clear = vk::ClearColorValue {};
+		return true;
+	}
+	if (format == vk::Format::eR16G16Snorm || format == vk::Format::eR16Snorm ||
+	    format == vk::Format::eR8G8B8A8Snorm || format == vk::Format::eR8G8Snorm ||
+	    format == vk::Format::eR8Snorm) {
+		if (!snorm) {
+			return false;
+		}
+		const auto snorm8 = [](uint32_t value, float& out) {
+			const auto signed_value = static_cast<int8_t>(value & 0xffu);
+			if (signed_value == -128) return false;
+			out = static_cast<float>(signed_value) / 127.0f;
+			return true;
+		};
+		const auto snorm16 = [](uint32_t value, float& out) {
+			const auto signed_value = static_cast<int16_t>(value & 0xffffu);
+			if (signed_value == -32768) return false;
+			out = static_cast<float>(signed_value) / 32767.0f;
+			return true;
+		};
+		vk::ClearColorValue next {};
+		switch (format) {
+			case vk::Format::eR16G16Snorm:
+				if (!snorm16(packed >> 16u, next.float32[1])) return false;
+				[[fallthrough]];
+			case vk::Format::eR16Snorm:
+				if (!snorm16(packed, next.float32[0])) return false;
+				break;
+			case vk::Format::eR8G8B8A8Snorm:
+				if (!snorm8(packed >> 16u, next.float32[2]) ||
+				    !snorm8(packed >> 24u, next.float32[3]))
+					return false;
+				[[fallthrough]];
+			case vk::Format::eR8G8Snorm:
+				if (!snorm8(packed >> 8u, next.float32[1])) return false;
+				[[fallthrough]];
+			case vk::Format::eR8Snorm:
+				if (!snorm8(packed, next.float32[0])) return false;
+				break;
+			default: return false;
+		}
+		clear = next;
 		return true;
 	}
 	return DecodePackedColorClear(format, uint64_t {packed} | (uint64_t {packed} << 32u), clear);

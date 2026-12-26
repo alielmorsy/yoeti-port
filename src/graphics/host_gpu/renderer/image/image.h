@@ -74,7 +74,20 @@ public:
 	void CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler);
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
 
+	// The guest bytes of a buffer-modified image while they are those of one fill: value over and over
+	// or, with head_bytes, only that much of it at the start of each 256-byte block, as DCC stores a
+	// block of one color.
+	struct Fill {
+		uint64_t value      = 0;
+		uint64_t epoch      = 0; // See TextureCache::ForgetImageFills.
+		uint32_t head_bytes = 0;
+	};
+	void                                     NoteFill(const Fill& fill) noexcept { m_fill = fill; }
+	void                                     ForgetFill() noexcept { m_fill.reset(); }
+	[[nodiscard]] const std::optional<Fill>& KnownFill() const noexcept { return m_fill; }
+
 	void MarkCpuDirty() {
+		m_fill.reset();
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
 		HeapChanged();
@@ -84,6 +97,7 @@ public:
 	[[nodiscard]] bool IsDefinitelyCpuDirty() const { return m_cpu_dirty; }
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty() {
+		m_fill.reset();
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
@@ -114,6 +128,7 @@ public:
 		depth_only           = {};
 		m_buffer_modified    = false;
 		m_filled             = false;
+		m_fill.reset();
 	}
 
 	void RefreshComplete() {
@@ -131,6 +146,7 @@ public:
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
 		m_buffer_modified = true;
+		m_fill.reset();
 		stale             = {};
 		HeapChanged();
 	}
@@ -146,7 +162,10 @@ public:
 			stale.size    = std::max(known.End(), range.End()) - stale.address;
 		}
 	}
-	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
+	void               ClearBufferModified() noexcept {
+		m_buffer_modified = false;
+		m_fill.reset();
+	}
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const noexcept {
 		return info.data.address < address + size && address < info.data.End();
@@ -191,6 +210,10 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
+	// PS5: the collector's tick at the last use, and at the last move to the end of its list. Beside the
+	// binding, which each use loads anyway, unlike the entry of the list.
+	uint64_t         used_tick      = 0;
+	uint64_t         listed_tick    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	// XXH3 of the image's bytes on its untracked head and tail pages; 0 while tracked.
@@ -231,6 +254,7 @@ private:
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
 	bool              m_filled          = false;
+	std::optional<Fill> m_fill;
 };
 
 namespace ImageOps {

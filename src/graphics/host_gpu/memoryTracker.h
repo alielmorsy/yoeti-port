@@ -30,10 +30,96 @@ public:
 	// Any thread: closes the CPU-modified pages to stores before their upload is due. Leaves out
 	// those of a region that is busy, since the upload closes them anyway.
 	void               CloseCpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasRegion(uint64_t vaddr) const noexcept {
+		return vaddr < TRACKER_ADDRESS_SIZE &&
+		       m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire) != nullptr;
+	}
 	// The caller stored to pages without GPU-modified bytes past their protection.
 	void               MarkRegionAsStored(uint64_t vaddr, uint64_t size);
-	// The same on any thread. False if one of the pages has GPU-modified bytes by now.
-	[[nodiscard]] bool TryMarkRegionAsStored(uint64_t vaddr, uint64_t size);
+	template <typename OnMarked>
+	void MarkRegionAsStored(uint64_t vaddr, uint64_t size, OnMarked&& on_marked) {
+		ValidateRange(vaddr, size);
+		uint64_t remaining = size;
+		uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+		uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+		while (remaining != 0) {
+			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+			auto*      manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				on_marked(index * TRACKER_REGION_SIZE + offset, bytes);
+			} else {
+				std::scoped_lock lock(manager->lock);
+				(void)manager->MarkStored(offset, bytes);
+				on_marked(index * TRACKER_REGION_SIZE + offset, bytes);
+			}
+			remaining -= bytes;
+			offset = 0;
+			index++;
+		}
+	}
+	enum class StorePastResult : uint8_t { BlockedByGpu, NotStored, AlreadyDirty, MarkedDirty };
+	// The same on any thread, together with the store itself. Apart, the GPU thread could mark a page
+	// between the two, read its old bytes back over the new ones and unmark it, and nobody would know.
+	// So `store` runs with the regions locked: it may not touch guest memory by its address, which can
+	// fault, nor take a lock under which others come here. It returns whether it stored.
+	// Without a store or a mark if one of the pages has GPU-modified bytes. AlreadyDirty: every page
+	// was dirty and closed. on_marked runs per region otherwise, still with the lock.
+	template <typename Store, typename OnMarked>
+	[[nodiscard]] StorePastResult StorePast(uint64_t vaddr, uint64_t size, Store&& store,
+	                                        OnMarked&& on_marked) {
+		ValidateRange(vaddr, size);
+		EXIT_IF(size == 0 || size > TRACKER_REGION_SIZE);
+		const auto offset = vaddr % TRACKER_REGION_SIZE;
+		const auto first  = std::min(TRACKER_REGION_SIZE - offset, size);
+		// Without a region the GPU thread could make one meanwhile.
+		auto* const lower = GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE);
+		auto* const upper = first != size ? GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE + 1u) : nullptr;
+		// In ascending order, as ForEachUploadRange.
+		std::unique_lock lower_lock(lower->lock);
+		std::unique_lock<TrackingSpinLock> upper_lock;
+		if (upper != nullptr) [[unlikely]] {
+			upper_lock = std::unique_lock(upper->lock);
+		}
+		if (lower->IsModified<DirtySource::Gpu>(offset, first) ||
+		    (upper != nullptr && upper->IsModified<DirtySource::Gpu>(0, size - first))) [[unlikely]] {
+			return StorePastResult::BlockedByGpu;
+		}
+		if (!store()) [[unlikely]] {
+			return StorePastResult::NotStored;
+		}
+		bool marked = lower->MarkStored(offset, first);
+		if (marked) {
+			on_marked(vaddr, first);
+		}
+		if (upper != nullptr && upper->MarkStored(0, size - first)) [[unlikely]] {
+			on_marked(vaddr + first, size - first);
+			marked = true;
+		}
+		return marked ? StorePastResult::MarkedDirty : StorePastResult::AlreadyDirty;
+	}
+	// Non-blocking page open for hot closed pages; returns false if any page is GPU-dirty.
+	template <typename Dirty>
+	[[nodiscard]] bool TryInvalidateCpuRegion(uint64_t vaddr, uint64_t size, Dirty&& on_dirty) {
+		ValidateRange(vaddr, size);
+		uint64_t remaining = size;
+		uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+		uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+		while (remaining != 0) {
+			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+			auto*      manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager != nullptr) {
+				std::scoped_lock lock(manager->lock);
+				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) [[unlikely]] {
+					return false;
+				}
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+			}
+			remaining -= bytes;
+			offset = 0;
+			index++;
+		}
+		return true;
+	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	// on_dirty(watched) runs per region before its pages open, so no store can land that it does not
 	// know of; on_flush takes care of its own. watched: the region had closed one of the pages, so a

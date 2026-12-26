@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -718,6 +719,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    dedicated_compute_family != static_cast<uint32_t>(-1);
 	graphics.compute_queue_family =
 	    graphics.has_dedicated_compute_queue ? dedicated_compute_family : queue_family;
+	graphics.async_compute = g_async_compute != 0 && graphics.has_dedicated_compute_queue;
+	std::fprintf(stderr, "Vulkan: async compute %s (%s compute queue family)\n",
+	             graphics.async_compute ? "on" : "off",
+	             graphics.has_dedicated_compute_queue ? "separate" : "no separate");
 	graphics.sparse_buffers_enabled =
 	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;

@@ -742,6 +742,7 @@ struct ResourcePlan {
 	struct SelectorKeys {
 		std::vector<uint32_t> values;
 		std::vector<uint32_t> selected; // Only to check an offer of all keys.
+		std::optional<uint32_t> offered; // How many rows of a table, see KYTY_FULL_ROWS.
 		bool                  resolved = false;
 	};
 
@@ -779,6 +780,8 @@ struct ResourcePlan {
 	std::vector<std::pair<uint32_t, std::vector<uint32_t>>> srt_flat_loads;
 	// What the host uses loads for: code offset, SrtLoadUse bits.
 	std::vector<std::pair<uint32_t, uint32_t>> srt_host_loads;
+	// Per image, from memory_info: whether no access has an operand whose place follows from the dimension.
+	std::vector<uint8_t>                    only_coordinates;
 	// GPU-thread scratch for walker results and material keys; see PlanScratch.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;

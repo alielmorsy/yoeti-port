@@ -28,6 +28,8 @@ public:
 	// The live watcher table (TRACKER_PAGE_STATE_SIZE), for code that asks without a lock whether a
 	// read would trap. The count changes before the protection does, so a page can still trap.
 	[[nodiscard]] const void* Watchers() const noexcept;
+	// Maximum write-watcher count across the range, or 2+ capped at 2. Lock-free read.
+	[[nodiscard]] uint8_t     MaxWriteWatchers(uint64_t vaddr, uint64_t size) const noexcept;
 
 	// Any thread, without a lock. While a page's stamp is odd, stores to it trap and none of its
 	// bytes are GPU-written; any change of the page also changes the stamp. So bytes read after an
@@ -47,6 +49,7 @@ public:
 	// watchers close their pages at once, also those that wait for it.
 	//
 	// KYTY_LATE_CLOSES=0 turns it off, 2 also checks the protections and counts what is wrong.
+	// KYTY_CLOSE_UNLOCKED=0: whoever asks for a close waits for those being made in the same region.
 	void StartLateCloses();
 	// The calling thread, for this manager. Without StartLateCloses it changes nothing.
 	void CloseLateHere(bool late) const noexcept;
@@ -62,11 +65,15 @@ public:
 
 	struct LateCloseCounts {
 		uint64_t asked = 0, made = 0, made_by_thread = 0, waits = 0, wrong = 0;
+		uint64_t passed = 0; // Asked for while a call for the same region was made.
 	};
 	// Since the last call; wrong since the start.
 	[[nodiscard]] LateCloseCounts TakeLateCloseCounts() noexcept;
 	// Tests: while it is set, only FinishCloses closes pages.
 	void                          HoldLateCloses(bool hold) noexcept;
+	// Tests: while it is set, late closes stop before their protection call; the other waits for that.
+	void                          HoldCloseCall(bool hold) noexcept;
+	void                          AwaitHeldCall() const noexcept;
 
 private:
 	struct Impl;

@@ -406,6 +406,9 @@ void ImageHeap::MarkDirty(Memory& memory, size_t begin, size_t end) {
 
 template <bool track>
 void ImageHeap::Watch(const Memory& memory, size_t begin, size_t end) {
+	if constexpr (track) {
+		m_watch_epoch.fetch_add(1, std::memory_order_release);
+	}
 	const auto [address, limit] = PageRange(memory.base, memory.size, begin, end);
 	m_page_manager.UpdatePageWatchers<track>(address, limit - address);
 }
@@ -414,6 +417,25 @@ void ImageHeap::Unwatch(const Memory& memory) {
 	ForEachRun(
 	    0, memory.dirty_pages.size(), [&](size_t page) { return memory.dirty_pages[page] == 0u; },
 	    [&](size_t begin, size_t end) { Watch<false>(memory, begin, end); });
+}
+
+bool ImageHeap::HasCleanWatchedTable(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	for (const auto& memory: m_memories) {
+		const auto origin = Common::AlignDown(memory->base, TRACKER_PAGE_SIZE);
+		const auto begin  = std::max(address, origin);
+		const auto end    = std::min(address + size,
+		                             origin + memory->dirty_pages.size() * TRACKER_PAGE_SIZE);
+		if (begin >= end) continue;
+		const auto first_page = (begin - origin) / TRACKER_PAGE_SIZE;
+		const auto last_page  = (end - 1u - origin) / TRACKER_PAGE_SIZE + 1u;
+		for (size_t page = first_page; page < last_page; ++page) {
+			if (memory->dirty_pages[page] == 0u) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {

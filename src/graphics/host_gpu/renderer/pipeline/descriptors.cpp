@@ -17,8 +17,10 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -35,6 +37,7 @@
 #include <atomic>
 #include <bit>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
@@ -43,7 +46,12 @@
 #include <mutex>
 #include <span>
 #include <vector>
+#include <variant>
 #include <xxhash.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -859,9 +867,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	TextureDescription texture;
 	bool               used   = false;
 	const auto         failed = Common::FailedCheck([&] {
-		used = DescribeTexture(m_context, resource, descriptor, stencil_clear, texture);
-		if (used) {
+		if (DescribeTexture(m_context, resource, descriptor, stencil_clear, texture)) {
 			texture_cache.ValidateImageDesc(texture.desc);
+			used = true; // Only now: a failed check leaves the lambda.
 		}
 	});
 	if (failed) [[unlikely]] {
@@ -875,6 +883,17 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	auto& desc = texture.desc;
 
+	// What still fails below is a fault of ours, or images at the address that cannot be told apart.
+	const std::pair         described {&resource, &value};
+	const Common::CheckNote note(
+	    [](const void* data) {
+		    const auto& [bound, words] = *static_cast<const decltype(described)*>(data);
+		    return fmt::format("while binding a texture of shader 0x{:016x}: source={} first_use_pc=0x{:x} "
+		                       "written={} heap={} descriptor={:08x}",
+		                       PerfDiag::g_image_shader, bound->source, bound->first_use_pc, bound->written,
+		                       bound->heap, fmt::join(words->dwords, ","));
+	    },
+	    &described);
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {
 		if (!texture_cache.CanCreate(desc.info, false)) [[unlikely]] {
@@ -932,6 +951,18 @@ void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view 
 	    shader, unsupported ? "texture that is not supported" : "descriptor of no texture", place,
 	    fmt::join(used.dwords, ","), file.substr(file.find_last_of("/\\") + 1u),
 	    check.line, reader, state));
+}
+
+void ReportBadTarget(std::string_view kind, uint32_t slot, GuestRange range,
+                     std::span<const std::byte> registers) {
+	if (!ShaderRecompiler::IR::FirstBadDescriptor(range.address, slot, kind)) {
+		return;
+	}
+	std::vector<uint32_t> words(registers.size() / sizeof(uint32_t));
+	std::memcpy(words.data(), registers.data(), words.size() * sizeof(uint32_t));
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "GPU: {} {} lies outside guest memory, bound as null: address=0x{:016x} size=0x{:x} registers={:08x}\n",
+	    kind, slot, range.address, range.size, fmt::join(words, ",")));
 }
 
 static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
@@ -1042,12 +1073,77 @@ static bool SameDescriptorValues(
 	       (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(Value)) == 0);
 }
 
+void RenderExecutor::FetchAhead(const NotedDraw& draw) const {
+#if defined(__x86_64__) || defined(_M_X64)
+	constexpr size_t MaxLines = 8; // Of one array.
+	const auto       fetch    = [](const auto&... arrays) {
+		const auto one = [](const void* data, size_t bytes) {
+			for (size_t at = 0; at < std::min(bytes, MaxLines * 64u); at += 64u) {
+				_mm_prefetch(static_cast<const char*>(data) + at, _MM_HINT_T0);
+			}
+		};
+		(one(arrays.data(), arrays.size() * sizeof(arrays[0])), ...);
+	};
+	const auto stage = [&](const PipelineCache::DrawTables::Stage& tables,
+	                       const std::vector<ShaderBufferRange>&   ranges) {
+		const auto& resources = tables.resources;
+		fetch(tables.read.held, resources.buffers, resources.samplers, resources.flattened_srt,
+		      resources.user_data);
+		const auto& images = tables.module->info.info.images;
+		if (g_lookup_tables && !m_lod_stats && images.size() == resources.images.size()) {
+			for (size_t i = 0; i < images.size(); ++i) {
+				if (!images[i].heap) m_context.GetResolveCache().PrefetchTexture(images[i], resources.images[i]);
+			}
+		}
+		for (const auto& range: ranges) m_context.GetBufferCache().FetchLookup(range.address);
+	};
+	stage(draw.tables.vertex, draw.vertex_stage_buffers);
+	if (!std::holds_alternative<DispatchArgs>(draw.args) && draw.state.ps_active) {
+		stage(draw.tables.pixel, draw.pixel_stage_buffers);
+	}
+	PerfDiag::GetStats().fetched_ahead.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
+
+// A copy for one draw. Where the levels lie in guest memory is most of a binding and serves only
+// FindImage, whose result is what was kept; RebindImages, which may call it, resolves anew.
+static void CopyKept(TextureBinding& to, const TextureBinding& from) {
+	if (!g_fetch_ahead) [[unlikely]] {
+		to = from;
+		return;
+	}
+	using Desc = TextureCache::ImageDesc;
+	static_assert(std::is_trivially_copyable_v<Desc> && std::is_standard_layout_v<ImageInfo>);
+	// Copy a field that is new to one of these below as well. The one of ImageInfo is copied anyway.
+	static_assert(sizeof(Desc) - sizeof(ImageInfo) == 104u);
+	static_assert(sizeof(TextureBinding) - sizeof(Desc) == 48u);
+	constexpr size_t Levels = offsetof(ImageInfo, mip_layout);
+	constexpr size_t After  = Levels + sizeof(ImageInfo::mip_layout);
+	to.image_id   = from.image_id;
+	to.image_view = from.image_view;
+	to.layout     = from.layout;
+	to.mip_views  = from.mip_views;
+	auto*       target = reinterpret_cast<char*>(&to.desc.info);
+	const auto* source = reinterpret_cast<const char*>(&from.desc.info);
+	std::memcpy(target, source, Levels);
+	std::memcpy(target + After, source + After, sizeof(ImageInfo) - After);
+	to.desc.view_info     = from.desc.view_info;
+	to.desc.type          = from.desc.type;
+	to.desc.heap          = from.desc.heap;
+	to.desc.stencil_clear = from.desc.stencil_clear;
+	to.desc.overwritten   = from.desc.overwritten;
+	to.desc.stamp         = from.desc.stamp;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
+	if (program.has_address_writes) [[unlikely]] {
+		m_context.GetTextureCache().ForgetImageFills();
+	}
 	prepared.runtime = &runtime;
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
 	prepared.gds_ordered = true;
@@ -1097,6 +1193,16 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					if (!program.info.images[i].heap && (source.module != runtime.module->id ||
 					                                     source.value != snapshot.images[i])) {
 						resolve_cache.PrefetchTexture(program.info.images[i], snapshot.images[i]);
+					} else if (g_fetch_ahead && prepared.images[i].image_id) {
+						texture_cache.FetchImage(prepared.images[i].image_id);
+					}
+				}
+				// The images themselves, each a load after the one that names it.
+				for (uint32_t i = 0; g_fetch_ahead && image_count > 1u && i < image_count; i++) {
+					const auto& source = prepared.image_sources[i];
+					if (!program.info.images[i].heap && (source.module != runtime.module->id ||
+					                                     source.value != snapshot.images[i])) {
+						resolve_cache.FetchKeptImage(program.info.images[i], snapshot.images[i]);
 					}
 				}
 			}
@@ -1126,7 +1232,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					    m_lod_stats ? nullptr
 					                : resolve_cache.FindTexture(resource, snapshot.images[i]);
 					if (known != nullptr) {
-						image = *known;
+						CopyKept(image, *known);
 						kept++;
 					} else {
 						resolved++;
@@ -1450,7 +1556,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	if (uses_dma) {
 		const auto window = m_context.GetBufferCache().DrawWindow();
-		const auto tick   = m_context.GetCommandScheduler().CurrentTick();
+		const auto tick   = m_context.GetCommandScheduler().DrawTick();
 		// Same rationale as CommandBuffer::PrepareComputeBda(): the guest wrote what draws read
 		// before the draw window began, so re-draining m_bda_sync on every draw inside the same
 		// window re-closes pages that another CPU thread is actively writing for the next frame.
@@ -1782,11 +1888,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;
 			}
-			m_context.GetGraphics().device.updateDescriptorSets(
-			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
-			    nullptr);
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
-			                             0, nullptr);
+			CommandRecorder::WriteAndBindSet(m_context.GetGraphics().device, vk_buffer, pipeline_bind_point,
+			                                 pipeline.pipeline_layout, set, m_descriptor_writes);
 		}
 	}
 }
