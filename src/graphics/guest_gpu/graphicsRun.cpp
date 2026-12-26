@@ -1108,6 +1108,21 @@ static bool StoresFromProcessor(uint32_t opcode) {
 	}
 }
 
+// Whether the packet may store to guest memory or tell the guest anything.
+static bool StoresOrSignals(const uint32_t* packet, uint32_t opcode) {
+	if (!g_cp_op_keeps_front[opcode]) {
+		return true;
+	}
+	switch (opcode) {
+		// Also flips and others, see SQ_THREAD_TRACE_USERDATA_2.
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] == Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		// The dump of the occlusion counters has an address.
+		case Pm4::IT_EVENT_WRITE: return (packet[1] & 0x3fu) == 0x39u;
+		default: return false;
+	}
+}
+
 // Before a packet: closes the pages it could give the guest a signal for, and those it reads itself.
 void CommandProcessor::FinishCloses(const uint32_t* packet, uint32_t opcode) {
 	auto& pages = m_renderer.GetPageManager();
@@ -1293,8 +1308,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				ResumeReadAhead(execution);
 			}
 		}
+		const bool signals = StoresOrSignals(packet, opcode);
+		if (signals) {
+			GetScheduler().NoteGuestSignal();
+		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		if (signals) {
+			GetScheduler().NoteGuestSignal(); // The packet may have submitted before.
+		}
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			// The copies and fills of the command processor itself are done for the next packet.
 			m_renderer.GetPageManager().FinishCloses();
@@ -1445,6 +1467,11 @@ void CommandProcessor::RecordNotedDraws() {
 		}
 		runs->Done();
 	} while (!runs->Empty());
+	// Before the caller can submit: a write noted for a later tick than its dispatch on the compute queue
+	// would count as finished without it.
+	if (m_renderer.GetBufferCache().StampGpuWrites()) {
+		GetScheduler().SubmitRecorded();
+	}
 	GetScheduler().BindRegisters(m_ctx, m_ucfg, m_sh_ctx);
 	read_ahead.GoTo(here);
 	PerfDiag::g_cp_opcode = opcode;
@@ -1916,6 +1943,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 }
 
 void CommandProcessor::StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data) {
+	GetScheduler().NoteGuestSignal(); // It may come between packets.
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.

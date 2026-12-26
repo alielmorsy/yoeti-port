@@ -34,6 +34,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <format>
 #include <atomic>
 #include <bit>
 #include <cinttypes>
@@ -1036,6 +1037,59 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 	m_bound_images.push_back(id);
 }
 
+// The images of a stage as they are bound. Whether a sampler skips degamma (S# bit 31), which selects
+// the view of an sRGB image, changes from draw to draw without another module.
+class StageImages {
+public:
+	explicit StageImages(const ShaderStageRuntime& runtime)
+	    : m_info(runtime.module->info.info), m_snapshot(*runtime.resources), m_module(runtime.module->id),
+	      m_key(m_module) {
+		for (size_t i = 0; i < m_snapshot.samplers.size(); ++i) {
+			if ((m_snapshot.samplers[i].dwords[0] >> 31u) == 0u) continue;
+			m_any_skips = true;
+			m_key       = (m_key ^ (i + 1u)) * 0x9e3779b97f4a7c15ull;
+		}
+	}
+	// What the kept images of the whole stage hold for, besides the descriptors.
+	[[nodiscard]] uint64_t Key() const { return m_key; }
+	// The same of one image.
+	[[nodiscard]] uint64_t Key(uint32_t image) const { return Skips(image) ? ~m_module : m_module; }
+	// Valid until the next call.
+	[[nodiscard]] const ShaderRecompiler::IR::ImageResource& Resource(uint32_t image) {
+		if (!Skips(image)) [[likely]] {
+			return m_info.images[image];
+		}
+		m_skipping              = m_info.images[image];
+		m_skipping.skip_degamma = true;
+		return m_skipping;
+	}
+
+private:
+	[[nodiscard]] bool Skips(uint32_t image) const {
+		using ShaderRecompiler::IR::ImageResource;
+		if (!m_any_skips) [[likely]] {
+			return false;
+		}
+		const auto& resource = m_info.images[image];
+		const auto  format   = static_cast<Prospero::BufferFormat>(
+		    (m_snapshot.images[image].dwords[1] >> 20u) & 0x1ffu);
+		if (resource.heap || !Prospero::IsSrgbFormat(format)) return false;
+		const auto root = resource.indirect_root != ImageResource::NoIndirectImage ? resource.indirect_root : image;
+		return std::ranges::any_of(m_info.sampled_pairs, [&](const auto& pair) {
+			const auto sampler = m_info.samplers[pair.sampler].snapshot_index;
+			return pair.image == root && sampler < m_snapshot.samplers.size() &&
+			       (m_snapshot.samplers[sampler].dwords[0] >> 31u) != 0u;
+		});
+	}
+
+	const ShaderRecompiler::IR::ShaderInfo&       m_info;
+	const ShaderRecompiler::IR::ResourceSnapshot& m_snapshot;
+	uint64_t                                      m_module;
+	uint64_t                                      m_key;
+	bool                                          m_any_skips = false;
+	ShaderRecompiler::IR::ImageResource           m_skipping;
+};
+
 void RenderExecutor::ResetBindings() {
 	for (const auto id: m_bound_images) {
 		m_context.GetTextureCache().m_slot_images[id].binding = {};
@@ -1158,6 +1212,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
 	const auto& images   = program.info.images;
+	StageImages stage_images {runtime};
 	prepared.images_cache_valid = false;
 	prepared.buffers_table      = 0;
 	// Before the lookups: they hold as long as the GPU thread still finds these.
@@ -1193,12 +1248,13 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 				}
 			}
 			bool whole = false;
-			if (!cache.PeekTexture(resource, value, image, whole)) {
+			const auto place = static_cast<uint32_t>(i);
+			if (!cache.PeekTexture(stage_images.Resource(place), value, image, whole)) {
 				all = false;
 				continue;
 			}
 			image.mip_views.clear();
-			prepared.image_sources[i] = {value, runtime.module->id};
+			prepared.image_sources[i] = {value, stage_images.Key(place)};
 			all &= whole;
 			if (const auto& stamp = image.desc.stamp; stamp.clear_keys) {
 				all &= stamp.window == window && (!clear_keys || stamp.tick == tick);
@@ -1208,7 +1264,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 		}
 		if (all) [[likely]] {
 			prepared.image_values          = snapshot.images;
-			prepared.images_module         = runtime.module->id;
+			prepared.images_module         = stage_images.Key();
 			prepared.images_resolve_epoch  = epoch;
 			prepared.images_window         = window;
 			// A tick that a stamp was made in. If it is still the current one, it is DrawTick as well.
@@ -1281,10 +1337,11 @@ static void ReportAhead(uint64_t wrong, std::string_view what, uint64_t shader) 
 void RenderExecutor::CheckAhead(const ShaderStageRuntime& runtime, const PreparedBindings& prepared) {
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
+	StageImages stage_images {runtime};
 	uint64_t    wrong    = 0;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (program.info.images[i].heap) continue;
-		const auto  again = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		const auto  again = ResolveTexture(stage_images.Resource(i), snapshot.images[i]);
 		const auto& found = prepared.images[i];
 		// The view that TextureCache::FindTexture would give: LookUpAhead leaves out images that lack a level
 		// or have a view for each.
@@ -1327,6 +1384,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shader_data.clear();
 	const auto image_count = program.info.images.size();
 	if (image_count != 0) {
+		StageImages stage_images {runtime};
 		auto&       resolve_cache = m_context.GetResolveCache();
 		auto&       texture_cache = m_context.GetTextureCache();
 		const auto  resolve_epoch = resolve_cache.Epoch();
@@ -1336,7 +1394,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 
 		const bool images_fast_hit =
 		    !m_lod_stats && prepared.images_cache_valid &&
-		    prepared.images_module == runtime.module->id &&
+		    prepared.images_module == stage_images.Key() &&
 		    prepared.images_resolve_epoch == resolve_epoch &&
 		    prepared.images.size() == image_count &&
 		    (!prepared.images_has_clear_keys ||
@@ -1397,11 +1455,11 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					}
 				}
 				// ResolveTexture counts mip stats.
-				if (m_lod_stats || source.module != runtime.module->id ||
+				if (m_lod_stats || source.module != stage_images.Key(i) ||
 				    source.value != snapshot.images[i] ||
 				    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-					const auto& resource = program.info.images[i];
-					source               = {snapshot.images[i], runtime.module->id};
+					const auto& resource = stage_images.Resource(i);
+					source               = {snapshot.images[i], stage_images.Key(i)};
 					const auto* known =
 					    m_lod_stats ? nullptr
 					                : resolve_cache.FindTexture(resource, snapshot.images[i]);
@@ -1443,7 +1501,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			                        m_context.GetCommandScheduler().CurrentTick() == tick);
 			if (all_cacheable && resolve_cache.Epoch() == resolve_epoch && clear_keys_stable) {
 				prepared.image_values          = snapshot.images;
-				prepared.images_module         = runtime.module->id;
+				prepared.images_module         = stage_images.Key();
 				prepared.images_resolve_epoch  = resolve_epoch;
 				prepared.images_window         = window;
 				prepared.images_tick           = tick;
@@ -1478,6 +1536,27 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
 	}
 	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	if (const auto dword = program.bindings.table_offset_dword;
+	    dword != ShaderRecompiler::IR::PushData::NoStart) {
+		EXIT_IF(dword + snapshot.table_offsets.size() > program.bindings.memory_offset_dword);
+		std::ranges::copy(snapshot.table_offsets, prepared.shader_data.begin() + dword);
+	}
+	if (const auto dword = program.bindings.clip_space_dword;
+	    dword != ShaderRecompiler::IR::PushData::NoStart) [[unlikely]] {
+		const auto& viewport =
+		    m_context.GetCommandScheduler().Buffer().GetRegisters().GetScreenViewport().viewports[0];
+		// The host viewport that CLIP_DISABLE draws use, see UpdateGraphicsDynamicState.
+		const auto&           limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+		const std::array      scale {viewport.xscale, viewport.yscale};
+		const std::array      offset {viewport.xoffset, viewport.yoffset};
+		for (uint32_t axis = 0; axis < 2u; ++axis) {
+			const auto half_extent =
+			    static_cast<float>(std::min(limits.maxViewportDimensions[axis], 16384u)) * 0.5f;
+			prepared.shader_data[dword + axis * 2u]      = std::bit_cast<uint32_t>(scale[axis] / half_extent);
+			prepared.shader_data[dword + axis * 2u + 1u] =
+			    std::bit_cast<uint32_t>(offset[axis] / half_extent - 1.0f);
+		}
+	}
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
 	}
@@ -1708,6 +1787,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	if (texture_cache.AccessTextures(images)) {
 		return;
 	}
+	StageImages stage_images {*prepared.runtime};
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
@@ -1715,7 +1795,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		if (!old_image.registered || old_image.binding.needs_rebind) {
 			old_image.binding           = {};
 			prepared.images_cache_valid = false;
-			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			images[i] = ResolveTexture(stage_images.Resource(i), snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
 			if (!images[i].image_id) [[unlikely]] {
@@ -1742,7 +1822,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			const bool unknown = binding.image_view == nullptr;
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
 			if (unknown) {
-				m_context.GetResolveCache().SetTextureView(resource, snapshot.images[i],
+				m_context.GetResolveCache().SetTextureView(stage_images.Resource(i), snapshot.images[i],
 				                                           binding.image_id, binding.image_view);
 			}
 		}
@@ -1767,9 +1847,12 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		static thread_local const RenderContext* s_last_bda_context = nullptr;
 		static thread_local uint64_t             s_last_bda_window  = UINT64_MAX;
 		static thread_local uint64_t             s_last_bda_tick    = UINT64_MAX;
+		// As there, a new buffer brings pages that were not uploaded.
+		static thread_local uint64_t             s_last_bda_table   = UINT64_MAX;
 		if (s_last_bda_context != &m_context || s_last_bda_window != window ||
-		    s_last_bda_tick != tick) {
+		    s_last_bda_tick != tick || s_last_bda_table != m_context.GetBufferCache().PageTableChanges()) {
 			m_context.PrepareBda();
+			s_last_bda_table   = m_context.GetBufferCache().PageTableChanges();
 			s_last_bda_context = &m_context;
 			s_last_bda_window  = window;
 			s_last_bda_tick    = tick;
@@ -1834,6 +1917,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	bool                           has_push_data = false;
 	for (const auto* prepared: prepared_bindings) {
 		const auto& program = prepared->runtime->module->info;
+		if (program.has_address_writes) [[unlikely]] {
+			m_context.GetCommandScheduler().NoteAddressWrites();
+		}
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 			const auto index = std::countr_zero(mask);
 			const auto count = program.bindings.descriptor_counts[index];
@@ -1872,6 +1958,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (buffer.ComputePending()) {
 			PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
 		}
+		if (GpuTimer::TimesGroups()) [[unlikely]] {
+			GpuTimer::NoteImageBarrier();
+		}
 		s_image_barriers.clear();
 	};
 	const auto queue_image_barriers = [&](Image& image, vk::ImageLayout layout,
@@ -1899,6 +1988,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    return queued.image == image.backing.image;
 		    })) {
 			flush_barriers();
+		}
+		if (GpuTimer::TimesGroups()) [[unlikely]] {
+			GpuTimer::Describe(std::format(" bind:{:x}:{}/{:x}>{}/{:x}", image.info.data.address,
+			                               vk::to_string(barriers[0].oldLayout),
+			                               static_cast<uint64_t>(static_cast<VkAccessFlags2>(barriers[0].srcAccessMask)),
+			                               vk::to_string(barriers[0].newLayout),
+			                               static_cast<uint64_t>(static_cast<VkAccessFlags2>(barriers[0].dstAccessMask))));
 		}
 		s_image_barriers.insert(s_image_barriers.end(), barriers.begin(), barriers.end());
 	};

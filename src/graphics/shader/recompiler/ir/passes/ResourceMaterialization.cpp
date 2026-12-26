@@ -1317,16 +1317,17 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		    static_cast<Prospero::TileMode>((descriptor.dwords[3] >> 20u) & 0x1fu) ==
 		        Prospero::TileMode::kDepth;
 		image.conversion_format = depth_bits ? format : ImageConversionFormat(format);
-		// SKIP_DEGAMMA (S# bit 31) reads sRGB texels as stored.
-		image.skip_degamma = Prospero::IsSrgbFormat(format) &&
+		// SKIP_DEGAMMA (S# bit 31) reads sRGB texels as stored. The host selects the view for it.
+		const bool skip_degamma = Prospero::IsSrgbFormat(format) &&
 		    std::ranges::any_of(program.info.sampled_pairs, [&](const auto& pair) {
 			    return pair.image == base_index && pair.sampler < snapshot.samplers.size() &&
 			           (snapshot.samplers[pair.sampler].dwords[0] >> 31u) != 0u;
 		    });
 		// The shader decodes direct 8 and 8_8 sRGB textures where the device has no sRGB view.
-		if (!storage && !base.depth_compare && !image.skip_degamma &&
+		if (!storage && !base.depth_compare && !skip_degamma &&
 		    image.indirect_root == ImageResource::NoIndirectImage &&
-		    (format == Prospero::BufferFormat::k8Srgb || format == Prospero::BufferFormat::k8_8Srgb)) {
+		    ((format == Prospero::BufferFormat::k8Srgb && !g_native_srgb_views.r8) ||
+		     (format == Prospero::BufferFormat::k8_8Srgb && !g_native_srgb_views.r8g8))) {
 			image.srgb_decode = format;
 		}
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
@@ -1514,7 +1515,6 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			image.conversion_format = image_class.conversion_format;
 			image.shader_swizzle    = image_class.shader_swizzle;
 			image.cube              = image_class.cube;
-			image.skip_degamma      = false;
 		}
 	}
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
@@ -2319,7 +2319,12 @@ static bool Materialize(const ResourcePlan& program, const SrtRuntime& runtime,
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	if (!BuildResourceSpecialization(program, snapshot, specialization)) return false;
+	snapshot.table_offsets.clear();
+	ForEachTable(specialization, [&](const auto& root) {
+		snapshot.table_offsets.push_back(root.indirect_mapping_offset);
+	});
+	return true;
 }
 
 namespace {
@@ -2735,7 +2740,7 @@ bool ServesDirectSampler(const ResourceSpecialization::Sampler& compiled,
 
 uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
 	const auto& [buffers, images, samplers] = specialization;
-	constexpr size_t BufferWords = 8, ImageWords = 10, SamplerWords = 4;
+	constexpr size_t BufferWords = 7, ImageWords = 9, SamplerWords = 3;
 
 	static thread_local std::vector<uint32_t> words;
 	words.resize(3u + buffers.size() * BufferWords + images.size() * ImageWords +
@@ -2745,16 +2750,19 @@ uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
 	put(buffers.size(), images.size(), samplers.size());
 	// Field by field: padding differs, and a new field does not compile here.
 	for (const auto& [stride, format, swizzle, zero_stride, empty, root, offset, iterations]: buffers) {
-		put(stride, format, swizzle, zero_stride, empty, root, offset, iterations);
+		(void)offset;
+		put(stride, format, swizzle, zero_stride, empty, root, iterations);
 	}
 	for (const auto& [numeric_class, dimension, mips, conversion, swizzle, srgb, root, offset, iterations,
 	                  cube, skip_degamma, fmask, heap]: images) {
-		put(numeric_class, dimension, mips, conversion, swizzle, srgb, root, offset, iterations,
+		(void)offset;
+		put(numeric_class, dimension, mips, conversion, swizzle, srgb, root, iterations,
 		    uint32_t {cube} | uint32_t {skip_degamma} << 1u | uint32_t {fmask} << 2u |
 		        uint32_t {heap} << 3u);
 	}
 	for (const auto& [root, offset, iterations, unnormalized]: samplers) {
-		put(root, offset, iterations, unnormalized);
+		(void)offset;
+		put(root, iterations, unnormalized);
 	}
 	EXIT_IF(next != words.data() + words.size());
 	return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
@@ -2789,24 +2797,12 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 	// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
 	if (std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask) &&
 	    !std::ranges::equal(compiled.images, wanted.images, ServesShape<ResourceSpecialization::Image>)) return false;
-	// Each table's keys must fit before the next table's, and none may reach the words before them.
-	const auto ours   = Tables(program, compiled, NoRoot);
-	const auto needed = Tables(program, wanted, FlatSize(snapshot));
-	const auto fixed  = needed.empty() ? FlatSize(snapshot) : needed.front().offset;
-	for (size_t i = 0; i < ours.size(); ++i) {
-		const auto room = i + 1u < ours.size() ? ours[i + 1u].offset - ours[i].offset : NoRoot;
-		if (i + 1u < ours.size() && ours[i + 1u].offset < ours[i].offset) return false;
-		if (fixed != NoRoot && ours[i].offset < fixed) return false;
-		const auto* table = FindTable(needed, ours[i]);
-		if (table != nullptr && room != NoRoot && table->length > room) return false;
-	}
 	return true;
 }
 
 void ServingInputs(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                    std::vector<uint32_t>& inputs) {
 	inputs.clear();
-	inputs.push_back(FlatSize(&snapshot));
 	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
 		inputs.push_back(EmptyDescriptor(program, i, snapshot) ? 1u : 0u);
 	}
@@ -2853,21 +2849,23 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 	    place(compiled.buffers, wanted.buffers, program.info.buffers.size(), 4u, snapshot.buffers),
 	    place(compiled.images, wanted.images, program.info.images.size(), 8u, snapshot.images),
 	    place(compiled.samplers, wanted.samplers, program.info.samplers.size(), 4u, snapshot.samplers)};
+	// The keys stay where they are. Tables that only the module has follow them, without keys.
 	auto&      flat   = snapshot.flattened_srt;
 	const auto ours   = Tables(program, compiled, NoRoot);
 	const auto needed = Tables(program, wanted, FlatSize(&snapshot));
-	if (places[0].empty() && places[1].empty() && places[2].empty() &&
-	    std::ranges::equal(ours, needed, [](const TableKeys& lhs, const TableKeys& rhs) {
-		    return lhs.kind == rhs.kind && lhs.root == rhs.root && lhs.offset == rhs.offset;
-	    })) return;
-	// Zeros fill the gaps, so a table without keys counts none.
-	const auto old = flat;
-	if (!needed.empty()) flat.resize(needed.front().offset);
+	snapshot.table_offsets.clear();
 	for (const auto& table: ours) {
 		const auto* keys = FindTable(needed, table);
-		flat.resize(std::max<size_t>(flat.size(), table.offset + (keys != nullptr ? keys->length : 2u)), 0u);
-		if (keys == nullptr) continue;
-		std::copy_n(old.begin() + keys->offset, keys->length, flat.begin() + table.offset);
+		if (keys == nullptr) {
+			// The count and the first key and ordinal, which a search loads even so. An image of either
+			// dimension reads the first word only.
+			snapshot.table_offsets.push_back(static_cast<uint32_t>(flat.size()));
+			const bool volume = table.kind == 1u && EitherDimension(compiled.images[table.root]) &&
+			                    wanted.images[table.root].dimension == Decoder::ImageDimension::Dim3D;
+			flat.insert(flat.end(), {volume ? 1u : 0u, 0u, 0u});
+			continue;
+		}
+		snapshot.table_offsets.push_back(keys->offset);
 		// The words of an image heap are its slot count and slot address.
 		if ((table.kind == 1u && wanted.images[table.root].heap) ||
 		    places[table.kind].empty() || places[table.kind][table.root].empty()) continue;
@@ -2876,17 +2874,15 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 		                    : table.kind == 1u ? wanted.images[table.root].indirect_search_iterations
 		                                       : wanted.samplers[table.root].indirect_search_iterations) == 0u;
 		const uint32_t step = dense ? 1u : 2u;
-		for (uint32_t key = 0; key < flat[table.offset]; ++key) {
-			auto& ordinal = flat[table.offset + (key + 1u) * step];
+		for (uint32_t key = 0; key < flat[keys->offset]; ++key) {
+			auto& ordinal = flat[keys->offset + (key + 1u) * step];
 			if (ordinal != 0u) ordinal = places[table.kind][table.root][ordinal - 1u];
 		}
 	}
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		if (!EitherDimension(compiled.images[i]) || EitherDimension(wanted.images[i])) continue;
 		// The dimension that is not read stays null.
-		const bool volume = wanted.images[i].dimension == Decoder::ImageDimension::Dim3D;
-		flat[compiled.images[i].indirect_mapping_offset] = volume ? 1u : 0u;
-		if (volume) {
+		if (wanted.images[i].dimension == Decoder::ImageDimension::Dim3D) {
 			const auto child = TableChildren(compiled.images, program.info.images.size())[i].front();
 			std::swap(snapshot.images[i], snapshot.images[child]);
 		}
@@ -2999,7 +2995,7 @@ void MergeSpecializations(const ResourcePlan& program,
 	};
 	pad(merged.buffers, buffer_kinds);
 	if (std::ranges::none_of(merged.images, &ResourceSpecialization::Image::fmask)) pad(merged.images, image_kinds);
-	// The keys need the same room, and a search enough steps for it.
+	// A search needs enough steps for as many keys. The offsets only tell later merges how many.
 	// Tables follow the words that the program reads itself.
 	uint32_t next = keys.empty() ? static_cast<uint32_t>(program.srt_reads.size()) : NoRoot;
 	for (const auto& table: keys) next = std::min(next, table.offset);
@@ -3116,7 +3112,6 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.indirect_mapping_offset    = source.indirect_mapping_offset;
 		image.indirect_search_iterations = source.indirect_search_iterations;
 		image.cube                       = source.cube;
-		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
 		image.indirect_resources.clear();
 	}

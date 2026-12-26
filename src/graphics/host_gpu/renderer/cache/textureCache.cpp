@@ -167,6 +167,10 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
+	// KYTY_KEEP_TEXTURES_MB=0 frees idle textures by age as before.
+	if (const auto* limit = std::getenv("KYTY_KEEP_TEXTURES_MB"); limit != nullptr) {
+		m_max_kept_bytes = std::strtoull(limit, nullptr, 10) << 20u;
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		ConfigureGarbageCollectionBudget(m_graphics.GetTotalMemoryBudget());
 	}
@@ -366,7 +370,14 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 		entries.erase(entry);
 	});
-	m_lru_cache.Free(image.lru_id);
+	if (image.kept) {
+		m_kept_textures.Free(image.lru_id);
+		m_kept_bytes -= KeptSize(image);
+		image.kept = false;
+	} else if (!image.parked) {
+		m_lru_cache.Free(image.lru_id);
+	}
+	image.parked = false;
 	m_total_used_memory -= image.AccountedSize();
 	image.registered = false;
 	m_resolve_cache.Invalidate(image.info.data);
@@ -454,14 +465,71 @@ void TextureCache::TouchImage(Image& image) {
 	}
 	image.used_tick = m_gc_tick;
 	m_lru_uses++;
+	if (image.parked) {
+		return;
+	}
 	// Moving an entry loads it and its neighbours, all far apart. One move in four frames, not in the same
 	// one for all images, keeps the used ones away from the old end. The collector asks used_tick.
 	constexpr uint64_t Every = 4;
 	if (!g_lazy_lru || m_gc_tick - image.listed_tick >= Every || (m_gc_tick + image.lru_id) % Every == 0) {
 		image.listed_tick = m_gc_tick;
+		if (image.kept) [[unlikely]] { // Older than Every, so its first use gets here.
+			const auto id = m_kept_textures.Get(image.lru_id);
+			m_kept_textures.Free(image.lru_id);
+			m_kept_bytes -= KeptSize(image);
+			image.kept   = false;
+			image.lru_id = m_lru_cache.Insert(id, m_gc_tick);
+			return;
+		}
 		m_lru_cache.Touch(image.lru_id, m_gc_tick);
 		m_lru_moves++;
 	}
+}
+
+// About what the image takes: the levels it was created without are not in it.
+uint64_t TextureCache::KeptSize(const Image& image) noexcept {
+	return image.AccountedSize() >> (2u * image.backing.first_level);
+}
+
+void TextureCache::KeepTexture(ImageId id, Image& image) {
+	m_lru_cache.Free(image.lru_id);
+	image.lru_id = m_kept_textures.Insert(id, m_gc_tick);
+	image.kept   = true;
+	m_kept_bytes += KeptSize(image);
+}
+
+void TextureCache::ParkImage(Image& image) {
+	m_lru_cache.Free(image.lru_id);
+	image.parked = true;
+}
+
+void TextureCache::UnparkImage(ImageId id, Image& image) {
+	if (!image.parked || !image.registered) {
+		return;
+	}
+	image.parked      = false;
+	image.used_tick   = m_gc_tick;
+	image.listed_tick = m_gc_tick;
+	image.lru_id      = m_lru_cache.Insert(id, m_gc_tick);
+}
+
+void TextureCache::TrimKeptTextures() {
+	const uint64_t limit = m_card_full ? m_max_kept_bytes / 2 : m_max_kept_bytes;
+	if (m_kept_bytes <= limit) [[likely]] {
+		return;
+	}
+	size_t deletions = m_card_full ? 60 : 20;
+	m_kept_textures.ForEachItemBelow(m_gc_tick, [&](ImageId id) {
+		auto& image = m_slot_images[id];
+		if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+			TouchImage(image); // An image heap took it up without a use.
+		} else {
+			FreeImage(id);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+			--deletions;
+		}
+		return deletions == 0 || m_kept_bytes <= limit;
+	});
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
@@ -730,6 +798,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
 	destination.RefreshComplete();
+	destination.missed_write = source.missed_write;
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
@@ -794,6 +863,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
+	destination.missed_write |= source.missed_write;
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 		if (m_download_images.contains(source_id)) {
@@ -1156,7 +1226,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		FreeImage(cached_id);
 		return {merged_id};
 	}
-	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
+	// The guest gave the memory of an idle texture to something else.
+	if ((requested.data.address >= cached.info.data.address || cached.kept) && safe_to_delete) {
 		FreeImage(cached_id);
 	}
 	return {merged_id};
@@ -1308,6 +1379,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	bool       missed = image.missed_write; // Unless all of it is loaded.
 	if (upload && image.KnownFill() && ClearFilledImage(id)) [[unlikely]] {
 		return;
 	}
@@ -1327,6 +1399,7 @@ void TextureCache::InitializeImage(ImageId id) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
 			}
 			UploadImage(image, *source, source_offset);
+			missed = false;
 		}
 		if (auto& name = PerfDiag::RecordImageUpload(image.info.data.address, image.info.data.size,
 		                                             static_cast<uint32_t>(image.info.pixel_format), reason,
@@ -1337,6 +1410,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
+	image.missed_write = missed;
 }
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
@@ -1524,6 +1598,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
 				LibKernel::Memory::WriteBacking(address + offset, block.data(), size);
 			}
+			m_buffer_cache.NoteUploadInPlace(address, mip.size);
 		}
 	}
 }
@@ -2684,8 +2759,11 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		image.ForgetFill();
-		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it.
-		if (image.info.data.address != address && (!image.block_alias || image.IsGpuModified())) {
+		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it. Nor
+		// does an idle texture, which would otherwise show its old bytes when it is used again.
+		if (image.info.data.address != address && !image.kept &&
+		    (!image.block_alias || image.IsGpuModified())) {
+			image.missed_write = true;
 			return;
 		}
 		image.ClearGpuModified();
@@ -3217,6 +3295,8 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::fprintf(out, "    images used, once per frame: %.0f/s, moved in the collector's list: %.0f/s\n",
 	             static_cast<double>(std::exchange(m_lru_uses, 0)) / seconds,
 	             static_cast<double>(std::exchange(m_lru_moves, 0)) / seconds);
+	std::fprintf(out, "    idle textures kept: %.1f of %.1f MB\n", m_kept_bytes / (1024.0 * 1024.0),
+	             m_max_kept_bytes / (1024.0 * 1024.0));
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 	PerfDiag::PrintImageUploads(out);
 }
@@ -3273,7 +3353,7 @@ void TextureCache::RunGarbageCollector() {
 				if (image.heap_refs.load(std::memory_order_relaxed) == 0u) {
 					return in_use(image);
 				}
-				TouchImage(image);
+				ParkImage(image);
 				return true;
 			});
 			std::ranges::stable_sort(candidates, std::greater {}, [&](ImageId id) {
@@ -3290,11 +3370,18 @@ void TextureCache::RunGarbageCollector() {
 			}
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
 				// Resident heaps sample it without touching it.
-				TouchImage(*owner);
+				ParkImage(*owner);
 				continue;
 			}
 			if (tick - owner->used_tick < age &&
 			    (!owner->info.IsBlock() || owner->SafeToDownload())) {
+				continue;
+			}
+			// The game turns back to what it showed seconds ago: in a walk through a town 3 of 4 textures
+			// made in the slow frames had left shortly before, 20 a frame, with room on the card.
+			if (m_max_kept_bytes != 0 && owner->info.IsBlock() && !owner->IsGpuModified() &&
+			    !owner->IsCpuDirty() && !owner->missed_write) {
+				KeepTexture(id, *owner);
 				continue;
 			}
 			// Largest first, one frame could otherwise copy hundreds of MB. One image always goes. A
@@ -3332,6 +3419,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory >= m_critical_gc_memory) {
 		collect(true);
 	}
+	TrimKeptTextures();
 }
 
 void TextureCache::ProcessDownloadImages() {

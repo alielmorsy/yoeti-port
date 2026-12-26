@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -199,15 +200,18 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
-	const vk::BufferMemoryBarrier before[] = {
-	    source.Barrier(source_offset, size, vk::AccessFlagBits::eMemoryWrite,
-	                   vk::AccessFlagBits::eTransferRead),
-	    Barrier(destination_offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite),
-	};
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 2, before, 0, nullptr);
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	                                  : command.Handle();
+	if (!g_one_barrier) [[unlikely]] {
+		const vk::BufferMemoryBarrier before[] = {
+		    source.Barrier(source_offset, size, vk::AccessFlagBits::eMemoryWrite,
+		                   vk::AccessFlagBits::eTransferRead),
+		    Barrier(destination_offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite),
+		};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, before, 0, nullptr);
+	}
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
 	GpuTimer::Note(GpuTimer::BufferCopy);
 	native.copyBuffer(source.Handle(), Handle(), 1, &copy);
@@ -226,11 +230,14 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	}
 	auto& command = Scheduler().Current();
 	command.EndRendering();
-	const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 1, &before, 0, nullptr);
+	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
+	                                  : command.Handle();
+	if (!g_one_barrier) [[unlikely]] {
+		const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &before, 0, nullptr);
+	}
 	GpuTimer::Note(GpuTimer::BufferCopy);
 	native.fillBuffer(Handle(), offset, size, value);
 	const auto after = Barrier(offset, size, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS);

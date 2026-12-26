@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -50,9 +51,21 @@ uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
+uint32_t EmitTableOffset(EmitterState& state, const void* root) {
+	const auto& bindings = state.program.bindings;
+	uint32_t    table = 0, found = IR::PushData::NoStart;
+	IR::ForEachTable(state.program.info, [&](const auto& resource) {
+		if (&resource == root) found = table;
+		table++;
+	});
+	EXIT_IF(found == IR::PushData::NoStart || bindings.table_offset_dword == IR::PushData::NoStart);
+	return EmitShaderDataDwordLoad(state, bindings.table_offset_dword + found);
+}
+
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
 	const auto Mapping = [&](uint32_t word) {
-		return LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + word));
+		return LoadFlattenedSrt(state, EmitBinaryU32(state, spv::OpIAdd, mapping_offset,
+		                                             ConstantU32(state, word)));
 	};
 	// Keys past the table select its trailing null slot.
 	const auto index = EmitUMin32(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
@@ -72,23 +85,20 @@ uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_
 
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource) {
-	const auto mapping = ConstantU32(state, mapping_offset);
-	const auto count = LoadFlattenedSrt(state, mapping);
+	const auto count = LoadFlattenedSrt(state, mapping_offset);
+	const auto first = EmitBinaryU32(state, spv::OpIAdd, mapping_offset, ConstantU32(state, 1u));
 	if (search_iterations == 0u) {
 		const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
 		                          ConstantU32(state, 2u));
 		const auto valid = Binary(state, spv::OpULessThan, TypeBool(state), index, count);
 		const auto safe = Select(state, TypeU32(state), valid, index, ConstantU32(state, 0u));
-		const auto entry = Binary(state, spv::OpIAdd, TypeU32(state), safe,
-		                          ConstantU32(state, mapping_offset + 1u));
+		const auto entry = EmitBinaryU32(state, spv::OpIAdd, first, safe);
 		return Select(state, TypeU32(state), valid, LoadFlattenedSrt(state, entry),
 		              ConstantU32(state, default_resource));
 	}
 	const auto entry_at = [&](uint32_t index) {
-		return Binary(state, spv::OpIAdd, TypeU32(state), mapping,
-		              Binary(state, spv::OpIAdd, TypeU32(state),
-		                     Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index,
-		                            ConstantU32(state, 1u)), ConstantU32(state, 1u)));
+		return EmitBinaryU32(state, spv::OpIAdd, first,
+		                     EmitBinaryU32(state, spv::OpShiftLeftLogical, index, ConstantU32(state, 1u)));
 	};
 	auto low = ConstantU32(state, 0u);
 	auto high = count;
@@ -320,6 +330,51 @@ static bool IsClothSolver(uint64_t shader_hash) {
 	       shader_hash == 0x41e54626019036bdull || shader_hash == 0x666c48a90778606cull;
 }
 
+bool SeesWorkgroupStoresOnly(const EmitterState& state, const IR::MemoryInfo& mem) {
+	return state.workgroup_visibility &&
+	       (mem.workgroup_coherent || IsClothSolver(state.program.shader_hash));
+}
+
+bool LoopsWithoutSync(EmitterState& state, const IR::Block* block) {
+	const auto synchronizes = [](const IR::Block& candidate) {
+		return std::ranges::any_of(candidate, [](const IR::Inst& inst) {
+			const auto op = inst.GetOpcode();
+			return op == IR::ValueOpcode::Barrier || op == IR::ValueOpcode::DataCacheInvalidate ||
+			       IR::BufferAccessOf(op) == IR::BufferAccess::Atomic;
+		});
+	};
+	const auto [found, inserted] = state.unsynced_loops.try_emplace(block, false);
+	if (!inserted) return found->second;
+	std::vector<const IR::Block*>        work {block};
+	std::unordered_set<const IR::Block*> visited;
+	while (!work.empty()) {
+		const auto* current = work.back();
+		work.pop_back();
+		if (synchronizes(*current)) continue;
+		for (const auto* next: current->ImmSuccessors()) {
+			if (next == block) return found->second = true;
+			if (visited.insert(next).second) work.push_back(next);
+		}
+	}
+	return false;
+}
+
+bool LoadPolls(EmitterState& state) {
+	return state.current_block != nullptr ? LoopsWithoutSync(state, state.current_block)
+	                                      : state.helper_polls;
+}
+
+static spv::MemoryAccessMask CoherentMemoryAccess(EmitterState& state, const IR::MemoryInfo& mem,
+                                                  bool load) {
+	if (!mem.coherent || SeesWorkgroupStoresOnly(state, mem)) return spv::MemoryAccessMaskNone;
+	if (!state.drop_volatile || (load && mem.data_dwords <= 1u && LoadPolls(state))) {
+		return spv::MemoryAccessVolatileMask;
+	}
+	// The buffer is Coherent. The Vulkan memory model has no such decoration, NameObservers needs a mark.
+	return state.workgroup_visibility ? spv::MemoryAccessNonPrivatePointerMask
+	                                  : spv::MemoryAccessMaskNone;
+}
+
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
@@ -337,11 +392,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
 	                             .non_uniform      = non_uniform,
-	                             .memory_access    = mem.coherent && !(state.workgroup_visibility &&
-	                                                                   (mem.workgroup_coherent ||
-	                                                                    IsClothSolver(state.program.shader_hash)))
-	                                                     ? spv::MemoryAccessVolatileMask
-	                                                     : spv::MemoryAccessMaskNone};
+	                             .memory_access    = CoherentMemoryAccess(state, mem, load)};
 	// Loads of a buffer this shader writes stay coherent, so they see what other lanes stored.
 	const auto& buffers = state.program.info.buffers;
 	const bool  written = non_uniform ? std::ranges::any_of(buffers, &IR::BufferResource::written)

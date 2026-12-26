@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -56,7 +57,7 @@ BufferAddress CalculateBufferAddress(EmitterState& state, uint32_t index, uint32
 		offset = add(offset, ConstantU32(state, immediate));
 	}
 	auto address = add(mul(index, stride), offset);
-	if (swizzle != 0u) {
+	const auto swizzled = [&]() {
 		const auto index_shift =
 		    Binary(state, spv::OpIAdd, TypeU32(state), index_stride, ConstantU32(state, 3));
 		const auto indices = Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
@@ -73,7 +74,13 @@ BufferAddress CalculateBufferAddress(EmitterState& state, uint32_t index, uint32
 		const auto msb = mul(add(mul(index_msb, stride), offset_msb), indices);
 		const auto lsb = add(Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index_lsb,
 		                            ConstantU32(state, 2u)), offset_lsb);
-		address = Select(state, TypeU32(state), swizzle, add(msb, lsb), address);
+		return add(msb, lsb);
+	};
+	if (swizzle != 0u) {
+		// Most V#s known at run time only are linear: branch around the arithmetic, which loads nothing.
+		address = state.linear_indirect || swizzle == ConstantBool(state, true)
+		              ? EmitValueOrDefaultIfCondition(state, swizzle, TypeU32(state), address, swizzled)
+		              : Select(state, TypeU32(state), swizzle, swizzled(), address);
 	}
 	return {offset, add(address, soffset)};
 }
@@ -185,8 +192,10 @@ void RecordBdaFault(EmitterState& state, uint32_t page) {
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone), bit);
 }
 
-// A dword at a translated address, 0 where get_bda_pointer found no page.
-uint32_t LoadTranslatedDword(ValueEmitContext& ctx, uint32_t bda, bool coherent) {
+// A dword at a translated address, 0 where get_bda_pointer found no page. Under the Vulkan memory
+// model a coherent load sees the stores of `scope`.
+uint32_t LoadTranslatedDword(ValueEmitContext& ctx, uint32_t bda, bool coherent,
+                             spv::Scope scope = spv::ScopeQueueFamily) {
 	auto&      state   = ctx.state;
 	const auto present =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
@@ -214,10 +223,18 @@ uint32_t LoadTranslatedDword(ValueEmitContext& ctx, uint32_t bda, bool coherent)
 		}
 		const auto         value     = state.builder.AllocateId();
 		constexpr uint32_t alignment = sizeof(uint32_t);
-		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
-		                          spv::MemoryAccessAlignedMask |
-		                              (coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone),
-		                          alignment);
+		auto               access    = spv::MemoryAccessAlignedMask;
+		if (coherent && (!state.drop_volatile || LoadPolls(state))) {
+			access = access | spv::MemoryAccessVolatileMask;
+		}
+		if (coherent && state.workgroup_visibility) {
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
+			                          access | spv::MemoryAccessNonPrivatePointerMask |
+			                              spv::MemoryAccessMakePointerVisibleMask,
+			                          alignment, ConstantU32(state, scope));
+		} else {
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access, alignment);
+		}
 		return value;
 	});
 }
@@ -253,15 +270,54 @@ uint32_t LookUpNearBase(ValueEmitContext& ctx, const IR::Inst& load, uint32_t ad
 	                                     [&]() { return GetBdaPointer(state, address); });
 }
 
+// Whether the value is known to be a multiple of four, also after 32-bit wrap-around.
+bool IsAligned4(IR::Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value.IsImmediate()) return value.GetType() == IR::Type::U32 && (value.U32() & 3u) == 0u;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || depth == 8u) return false;
+	const auto aligned = [&](size_t arg) { return IsAligned4(inst->Arg(arg), depth + 1u); };
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::BitwiseAnd32:
+		case IR::ValueOpcode::IMul32: return aligned(0) || aligned(1);
+		case IR::ValueOpcode::ShiftLeftLogical32: {
+			const auto shift = inst->Arg(1).Resolve();
+			return aligned(0) || (shift.IsImmediate() && (shift.U32() & 31u) >= 2u);
+		}
+		case IR::ValueOpcode::IAdd32:
+		case IR::ValueOpcode::ISub32:
+		case IR::ValueOpcode::BitwiseOr32:
+		case IR::ValueOpcode::BitwiseXor32: return aligned(0) && aligned(1);
+		case IR::ValueOpcode::SelectU32: return aligned(1) && aligned(2);
+		default: return false;
+	}
+}
+
+// Whether GuestAddress gives a multiple of four for this vector load.
+bool IsGuestAddressAligned4(const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	if ((mem.offset & 3u) != 0u || !IsAligned4(inst.Arg(1))) return false;
+	if (mem.address_is_full) return true;
+	const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+	return handle != nullptr && handle->GetOpcode() == IR::ValueOpcode::GetAddressResource &&
+	       handle->NumArgs() == 2 && IsAligned4(handle->Arg(0));
+}
+
 uint32_t LoadBda(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, uint32_t active,
-                 uint32_t bits, bool coherent) {
-	auto&      state  = ctx.state;
-	const auto offset = ctx.Memory(inst).offset;
+                 uint32_t bits) {
+	auto&       state    = ctx.state;
+	const auto& mem      = ctx.Memory(inst);
+	const auto  offset   = mem.offset;
+	const bool  coherent = mem.coherent;
+	const auto  scope    = state.drop_volatile && SeesWorkgroupStoresOnly(state, mem)
+	                           ? spv::ScopeWorkgroup : spv::ScopeQueueFamily;
 	return EmitValueOrZeroIfCondition(state, active, [&]() {
+		if (bits == 32u && state.aligned_bda && IsGuestAddressAligned4(inst, mem)) {
+			return LoadTranslatedDword(ctx, LookUpNearBase(ctx, inst, address, offset), coherent, scope);
+		}
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address,
 		                            ConstantU64(state, ~uint64_t {3}));
 		const auto first =
-		    LoadTranslatedDword(ctx, LookUpNearBase(ctx, inst, aligned, offset), coherent);
+		    LoadTranslatedDword(ctx, LookUpNearBase(ctx, inst, aligned, offset), coherent, scope);
 		const auto byte =
 		    Binary(state, spv::OpBitwiseAnd, TypeU32(state),
 		           Unary(state, spv::OpUConvert, TypeU32(state), address), ConstantU32(state, 3));
@@ -273,7 +329,7 @@ uint32_t LoadBda(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, 
 			const auto next = Binary(state, spv::OpIAdd, TypeU64(state), aligned,
 			                         ConstantU64(state, sizeof(uint32_t)));
 			return LoadTranslatedDword(
-			    ctx, LookUpNearBase(ctx, inst, next, offset + 4u), coherent);
+			    ctx, LookUpNearBase(ctx, inst, next, offset + 4u), coherent, scope);
 		});
 		const auto shift =
 		    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte, ConstantU32(state, 3));
@@ -1075,39 +1131,54 @@ IndirectBufferAccess PrepareIndirectBuffer(EmitterState& state,
 	};
 }
 
-uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess& buffer,
-                                uint32_t displacement, uint32_t bytes, bool formatted) {
-	const auto offset = displacement == 0u ? buffer.offset : Binary(
-	    state, spv::OpIAdd, TypeU32(state), buffer.offset, ConstantU32(state, displacement));
-	const auto has_payload = [&](uint32_t size) {
-		return AndCondition(
-		    state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, bytes),
-		    Binary(state, spv::OpULessThanEqual, TypeBool(state), offset,
-		           Binary(state, spv::OpISub, TypeU32(state), size, bytes)));
+// An access of some bytes at `offset` is in bounds where `valid` holds and offset <= last.
+struct IndirectBufferBounds {
+	uint32_t offset;
+	uint32_t valid;
+	uint32_t last;
+};
+
+IndirectBufferBounds PrepareIndirectBufferBounds(EmitterState& state, const IndirectBufferAccess& buffer,
+                                                 uint32_t bytes, bool formatted) {
+	const auto u32     = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto is_mode = [&](uint32_t mode) {
+		return Binary(state, spv::OpIEqual, boolean, buffer.mode, ConstantU32(state, mode));
 	};
-	const auto structured = AndCondition(
-	    state, buffer.index_in_bounds,
-	    formatted ? has_payload(buffer.stride)
-	              : Binary(state, spv::OpULessThan, TypeBool(state), offset, buffer.stride));
+	const auto fits = [&](uint32_t size, uint32_t count) {
+		return Binary(state, spv::OpUGreaterThanEqual, boolean, size, count);
+	};
+	const auto structured = is_mode(0), raw = is_mode(3);
+	// OOB_SELECT=0 checks only the first byte of an unformatted access.
+	const auto structured_bytes = formatted ? bytes : ConstantU32(state, 1);
 	// OOB_SELECT=3 reduces NUM_RECORDS by SOFFSET before its offset/index checks.
-	const auto raw = AndCondition(
-	    state, buffer.scalar_in_bounds,
-	    Select(state, TypeBool(state), buffer.swizzle,
-	           AndCondition(state, buffer.raw_index_in_bounds, has_payload(buffer.stride)),
-	           has_payload(buffer.raw_records)));
-	auto in_bounds = Select(
-	    state, TypeBool(state),
-	    Binary(state, spv::OpIEqual, TypeBool(state), buffer.mode, ConstantU32(state, 0)),
-	    structured, buffer.index_in_bounds);
-	in_bounds = Select(
-	    state, TypeBool(state),
-	    Binary(state, spv::OpULessThan, TypeBool(state), buffer.mode, ConstantU32(state, 2)),
-	    in_bounds,
-	    Select(state, TypeBool(state),
-	           Binary(state, spv::OpIEqual, TypeBool(state), buffer.mode, ConstantU32(state, 2)),
-	           Binary(state, spv::OpINotEqual, TypeBool(state), buffer.records, ConstantU32(state, 0)),
-	           raw));
-	return in_bounds;
+	const auto raw_size  = Select(state, u32, buffer.swizzle, buffer.stride, buffer.raw_records);
+	const auto raw_valid = AndCondition(
+	    state, AndCondition(state, buffer.scalar_in_bounds, fits(raw_size, bytes)),
+	    Select(state, boolean, buffer.swizzle, buffer.raw_index_in_bounds, ConstantBool(state, true)));
+	const auto has_records =
+	    Binary(state, spv::OpINotEqual, boolean, buffer.records, ConstantU32(state, 0));
+	const auto structured_valid =
+	    AndCondition(state, buffer.index_in_bounds, fits(buffer.stride, structured_bytes));
+	// Where an access does not fit, `last` wraps, but `valid` is false then.
+	return {
+	    .offset = buffer.offset,
+	    .valid  = Select(state, boolean, structured, structured_valid,
+	                     Select(state, boolean, raw, raw_valid,
+	                            Select(state, boolean, is_mode(2), has_records, buffer.index_in_bounds))),
+	    .last   = Select(state, u32, structured,
+	                     Binary(state, spv::OpISub, u32, buffer.stride, structured_bytes),
+	                     Select(state, u32, raw, Binary(state, spv::OpISub, u32, raw_size, bytes),
+	                            ConstantU32(state, UINT32_MAX))),
+	};
+}
+
+uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferBounds& bounds,
+                                uint32_t displacement) {
+	const auto offset = displacement == 0u ? bounds.offset : Binary(
+	    state, spv::OpIAdd, TypeU32(state), bounds.offset, ConstantU32(state, displacement));
+	return AndCondition(state, bounds.valid,
+	                    Binary(state, spv::OpULessThanEqual, TypeBool(state), offset, bounds.last));
 }
 
 // Two to four dwords in a row touch at most two pages: translate the first and the last dword that
@@ -1120,10 +1191,10 @@ void LoadIndirectDwords(ValueEmitContext& ctx, const IndirectBufferAccess& buffe
 	auto&      state = ctx.state;
 	const auto u64   = TypeU64(state);
 	const auto zero  = ConstantU64(state, 0);
+	const auto bounds = PrepareIndirectBufferBounds(state, buffer, ConstantU32(state, 4u), false);
 	std::array<uint32_t, 4> in_bounds {}, address {};
 	for (uint32_t i = 0; i < components; ++i) {
-		in_bounds[i] = AndCondition(state, valid, IndirectBufferInBounds(state, buffer, i * 4u,
-		                                                                 ConstantU32(state, 4u), false));
+		in_bounds[i] = AndCondition(state, valid, IndirectBufferInBounds(state, bounds, i * 4u));
 		address[i]   = i == 0u ? base : Binary(state, spv::OpIAdd, u64, base, ConstantU64(state, i * 4u));
 	}
 	auto first = address[components - 1u], last = address[0], any = in_bounds[0];
@@ -1146,6 +1217,7 @@ void LoadIndirectDwords(ValueEmitContext& ctx, const IndirectBufferAccess& buffe
 	});
 	for (uint32_t i = 0; i < components; ++i) {
 		values[i] = EmitValueOrZeroIfCondition(state, in_bounds[i], [&]() {
+			if (i == 0u) return LoadTranslatedDword(ctx, first_bda, coherent); // It is the first one.
 			const auto near_first = same_page(address[i], first);
 			const auto from = Select(state, u64, near_first, first, last);
 			const auto bda  = Select(state, u64, near_first, first_bda, last_bda);
@@ -1169,14 +1241,13 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 		LoadIndirectDwords(ctx, buffer, valid_format, base, components, coherent, values);
 		return ConstructU32Composite(state, components, values);
 	}
+	const auto bounds = PrepareIndirectBufferBounds(state, buffer, ConstantU32(state, bits / 8u), false);
 	for (uint32_t component = 0; component < components; ++component) {
 		const auto address = component == 0u ? base
 		                                     : Binary(state, spv::OpIAdd, TypeU64(state), base,
 		                                              ConstantU64(state, component * 4u));
 		values[component] = EmitValueOrZeroIfCondition(
-		    state, AndCondition(state, valid_format,
-		                        IndirectBufferInBounds(state, buffer, component * 4u,
-		                                               ConstantU32(state, bits / 8u), false)),
+		    state, AndCondition(state, valid_format, IndirectBufferInBounds(state, bounds, component * 4u)),
 		    [&]() {
 			    const auto value = LoadBdaDword(ctx, address, coherent);
 			    if (bits == 32u) return value;
@@ -1249,7 +1320,8 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 	// MTBUF overrides the format and selects channels in order. An invalid V# is still unbound.
 	const auto valid = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
 	                          ConstantU32(state, 0u));
-	const auto in_bounds = IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, info.byte_size), true);
+	const auto in_bounds = IndirectBufferInBounds(
+	    state, PrepareIndirectBufferBounds(state, buffer, ConstantU32(state, info.byte_size), true), 0u);
 	const auto loaded = EmitValueOrDefaultIfCondition(
 	    state, AndCondition(state, valid, in_bounds), TypeU32Composite(state, count),
 	    ConstantU32CompositeZero(state, count), [&] {
@@ -1303,7 +1375,7 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 	const auto spacing = field(2);
 	const auto in_bounds = AndCondition(
 	    state, Binary(state, spv::OpINotEqual, TypeBool(state), bytes, ConstantU32(state, 0)),
-	    IndirectBufferInBounds(state, buffer, 0u, bytes, true));
+	    IndirectBufferInBounds(state, PrepareIndirectBufferBounds(state, buffer, bytes, true), 0u));
 	std::array<uint32_t, 4> values {};
 	for (uint32_t output = 0; output < count; ++output) {
 		const auto selector = EmitBitFieldUExtract(state, buffer.selectors,
@@ -1722,13 +1794,27 @@ uint32_t EmitHelperCall(EmitterState& state, uint32_t result_type, uint32_t func
 
 void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
+	const auto components_of = [&](const IR::Inst& inst) {
+		if (inst.GetOpcode() == IR::ValueOpcode::ReadConstBuffer) return 0u;
+		const auto components = IR::BufferComponentCount(inst.GetOpcode());
+		return components != 0u && ctx.Memory(inst).kind == IR::ResourceKind::IndirectBuffer &&
+		               ctx.Memory(inst).SupportsIndirectBufferLoad(inst.GetOpcode())
+		           ? components : 0u;
+	};
+	// One polling caller keeps the loads of the function it shares Volatile.
+	std::set<std::array<uint32_t, 5>> polled;
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
-			const auto components = IR::BufferComponentCount(inst.GetOpcode());
-			if (components == 0u || inst.GetOpcode() == IR::ValueOpcode::ReadConstBuffer) continue;
+			if (components_of(inst) == 1u && ctx.Memory(inst).coherent && LoopsWithoutSync(state, block)) {
+				polled.insert(IndirectBufferLoadKey(ctx.Memory(inst), 1u));
+			}
+		}
+	}
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			const auto components = components_of(inst);
+			if (components == 0u) continue;
 			const auto& memory = ctx.Memory(inst);
-			if (memory.kind != IR::ResourceKind::IndirectBuffer ||
-			    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) continue;
 			auto [entry, inserted] = state.indirect_buffer_load_functions.try_emplace(
 			    IndirectBufferLoadKey(memory, components), 0u);
 			if (!inserted) continue;
@@ -1755,6 +1841,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 				state.builder.AddFunction(spv::OpFunctionParameter, type, arg);
 			}
 			EmitLabel(state, state.builder.AllocateId());
+			state.helper_polls = polled.contains(entry->first);
 			const auto buffer = PrepareIndirectBuffer(state, args);
 			const auto result = memory.typed ? LoadIndirectTyped(ctx, buffer, memory, components)
 			    : memory.formatted
@@ -2201,7 +2288,7 @@ uint32_t EmitLoadDeviceAddressU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitGetBufferResourceIndex(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& buffer = ctx.state.program.info.buffers.at(inst.Flags<uint32_t>());
 	if (buffer.indirect_resources.empty()) return ConstantU32(ctx.state, 0u);
-	return EmitIndirectResourceIndex(ctx.state, ctx.Arg(inst, 0), buffer.indirect_mapping_offset,
+	return EmitIndirectResourceIndex(ctx.state, ctx.Arg(inst, 0), EmitTableOffset(ctx.state, &buffer),
 	                                 buffer.indirect_search_iterations, UINT32_MAX);
 }
 
@@ -2227,7 +2314,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	else if (address_info.access == IR::AddressAccess::Read &&
 	         mem.kind != IR::ResourceKind::Scratch)
 		value = LoadBda(ctx, inst, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
-		                address_info.data_bits, mem.coherent);
+		                address_info.data_bits);
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
 	else if (inst.GetType() == IR::Type::U16)

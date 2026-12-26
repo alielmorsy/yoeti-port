@@ -775,15 +775,10 @@ void RenderContext::RunGarbageCollector() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
 	m_render_executor.EndFrame();
 	m_command_scheduler.EndTrialFrame();
-	// A dispatch on the compute queue could report a page while the reports are read and cleared, so that
-	// waits for a frame without one, but not for long.
-	constexpr uint32_t MaxFaultDelays = 8;
-	if (m_fault_process_pending && m_command_scheduler.ComputeRuns() && m_fault_delays < MaxFaultDelays)
-	    [[unlikely]] {
-		m_fault_delays++;
-	} else if (m_fault_process_pending) {
+	// In every frame, also beside the compute queue: until a page is reported, all shaders that read it by
+	// address get zeros.
+	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
-		m_fault_delays          = 0;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
 	m_image_heap.RunGarbageCollector();

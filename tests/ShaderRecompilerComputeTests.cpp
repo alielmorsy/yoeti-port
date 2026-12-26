@@ -500,7 +500,11 @@ struct TextureCacheTestAccess {
     cache.m_gc_tick = tick;
     std::vector<ImageId> live;
     cache.m_lru_cache = {};
+    cache.m_kept_textures = {};
+    cache.m_kept_bytes = 0;
     cache.m_slot_images.ForEach([&](ImageId id, Image &image) {
+      image.kept = false;
+      image.parked = false;
       if (image.registered) {
         image.tick_accessed_last = tick;
         live.push_back(id);
@@ -527,6 +531,20 @@ struct TextureCacheTestAccess {
     cache.m_card_full = full;
     cache.m_frames_of_3s = frames_of_3s;
     cache.m_3s_start = std::chrono::steady_clock::now();
+  }
+
+  static void SetMaxKeptBytes(TextureCache &cache, uint64_t bytes) {
+    cache.m_max_kept_bytes = bytes;
+  }
+
+  static uint64_t KeptBytes(const TextureCache &cache) { return cache.m_kept_bytes; }
+
+  static bool IsBufferModified(TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].IsBufferModified();
+  }
+
+  static std::atomic<uint32_t> &HeapRefs(TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].heap_refs; // Unlike GetImage, no use.
   }
 
   static bool Contains(const TextureCache &cache, ImageId id) {
@@ -3953,6 +3971,17 @@ public:
         using Used = std::pair<bool, bool>;
         look();
         Require(name, "unknown buffer", bind() == Used{true, false}, "a buffer was found before it was made");
+        // The CPU wrote the range, so it is bound as a copy, which notes no lookup. Finding the buffer does.
+        const auto copied = [&] {
+          return buffers.ObtainBuffer(buffer, 0x100, false).first == &buffers.GetUtilityBuffer(MemoryUsage::Stream);
+        };
+        *reinterpret_cast<u32 *>(buffer) = 1;
+        const bool copied_before = copied();
+        look();
+        (void)bind();
+        look();
+        Require(name, "ahead of a copy", copied_before && bind() == Used{true, true} && copied(),
+                "no draw thread finds the buffer of a small range that the CPU writes");
         // Read, not written: this context has no guest GPU to read written bytes back when they are unmapped. Less
         // than a page would get a copy instead of a buffer.
         constexpr uint64_t whole_buffer = 2 * BufferCache::CACHING_PAGESIZE;
@@ -9096,6 +9125,8 @@ public:
 
   void CheckBdaSyncUploads() {
     constexpr const char *name = "BdaSyncUploads";
+    // Looks at uploads recorded in place.
+    const auto saved_front_copies = std::exchange(g_front_copies, 0);
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
     EnsureRuntimeContext();
     // Direct memory, so readbacks can publish GPU-dirty bytes.
@@ -9279,6 +9310,7 @@ public:
             LibKernel::Memory::KernelMunmap(base, 3 * page) == 0 &&
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0,
             "guest allocation release failed");
+    g_front_copies = saved_front_copies;
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -10941,6 +10973,7 @@ public:
   // them, and anything recorded between them ends the group. Each adds one to the words it reads.
   void CheckComputeOverlap() {
     constexpr const char *name = "ComputeOverlap";
+    const auto saved_front_copies = std::exchange(g_front_copies, 0); // See CheckFrontCopies.
     constexpr uint64_t base = 0x0000000207b00000ull;
     constexpr uint64_t size = 0x100000, block = 0x8000;
     // buffer_load_dword v1, s[8:11]; v1 += 1; buffer_store_dword v1, s[12:15]
@@ -11293,6 +11326,231 @@ public:
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     context.GetCommandScheduler().GetGpuTimer().Print(stdout, 1.0, 1);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    g_front_copies = saved_front_copies;
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Uploads and copies of shader words go ahead of the command buffer and leave its dispatches
+  // together, unless the guest could tell the difference.
+  void CheckFrontCopies() {
+    constexpr const char *name = "FrontCopies";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000, block = 0x8000;
+    EnsureRuntimeContext();
+    if (m_transfer_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped: no transfer queue\n", name);
+      return;
+    }
+    const auto saved = std::exchange(g_front_copies, 1);
+    // v1 = the lane's word of s[8:11] + 1, to s[12:15].
+    std::vector<u32> code{EncodeVop2(0x1a, 20, InlineU32(2), 0),
+                          EncodeMubuf0(0x0c), EncodeMubuf1(1, 2, 20),
+                          EncodeVop2(0x25, 1, InlineU32(1), 1),
+                          EncodeMubuf0(0x1c), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &stats = PerfDiag::GetStats();
+      auto &shaders = processor.GetShCtx();
+      for (u32 sgpr = 0; sgpr < 16; ++sgpr) shaders.SetCsUserSgpr(sgpr, 0);
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 32, .user_sgpr = 16});
+      const auto packets = [&](std::span<const u32> list) {
+        Pm4Execution execution;
+        Require(name, "packets", processor.Process(execution, list) == Pm4ProcessResult::Complete,
+                "a command list was not finished");
+      };
+      const auto dispatch = [&](u32 from, u32 to) {
+        for (const auto [sgpr, slot] : {std::pair{8u, from}, std::pair{12u, to}}) {
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(base + slot * block);
+          buffer.fields[2] = 256u * 32u * 4u;
+          buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+          for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(sgpr + i, buffer.fields[i]);
+        }
+        packets(std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 256, 1, 1,
+                                   0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT});
+      };
+      const auto flush = [&] {
+        packets(std::array<u32, 2>{KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u});
+      };
+      const auto input = [&](u32 slot) -> volatile u32 & {
+        return *reinterpret_cast<volatile u32 *>(base + slot * block);
+      };
+      const auto output = [&](u32 slot) {
+        u32 value = 0;
+        cache.ReadMemory(base + slot * block, sizeof(value));
+        LibKernel::Memory::TryReadBacking(base + slot * block, &value, sizeof(value));
+        return value;
+      };
+      const auto gained = [](std::atomic<uint64_t> &counter, auto &&work) {
+        const auto before = counter.load();
+        work();
+        return counter.load() - before;
+      };
+      for (u32 slot = 8; slot < 14; ++slot) dispatch(slot - 7, slot); // Creates the buffers.
+      dispatch(1, 14);
+      dispatch(1, 15);
+      scheduler.Finish();
+
+      // The guest orders the dispatches, but each only reads bytes the CPU stored for it.
+      uint64_t together = 0;
+      const auto ahead = gained(stats.uploads_first, [&] {
+        together = gained(stats.compute_overlaps, [&] {
+          for (u32 i = 0; i < 4; ++i) {
+            input(1 + i) = 10 * (i + 1);
+            dispatch(1 + i, 8 + i);
+            flush();
+          }
+        });
+      });
+      Require(name, "ahead", ahead == 4 && together == 3,
+              "uploads parted the dispatches: " + std::to_string(ahead) + " ahead, " +
+                  std::to_string(together) + " overlapped");
+      for (u32 i = 0; i < 4; ++i) {
+        Require(name, "uploaded", output(8 + i) == 10 * (i + 1) + 1, "a dispatch missed its upload");
+      }
+      // The same page twice: the later bytes have to last.
+      scheduler.Finish();
+      input(2) = 60;
+      dispatch(2, 9);
+      input(2) = 70;
+      dispatch(2, 10);
+      Require(name, "uploaded twice", output(10) == 71, "an older upload came last");
+
+      // After a label the guest may reuse what the first dispatch reads.
+      scheduler.Finish();
+      input(1) = 40;
+      // Unread slots so StampGpuWrites does not submit the first dispatch before the label.
+      dispatch(1, 14);
+      flush();
+      const auto label = base + 30 * block;
+      packets(std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, static_cast<u32>(label),
+                                 static_cast<u32>(label >> 32u), 1u});
+      const auto after = gained(stats.uploads_after_signal, [&] {
+        input(1) = 50;
+        dispatch(1, 15);
+      });
+      const auto older = output(14), newer = output(15);
+      Require(name, "after a label", after != 0 && older == 41 && newer == 51,
+              "a dispatch before a label saw bytes stored after it: " + std::to_string(older) + ", " +
+                  std::to_string(newer));
+      // The next command buffer begins anew.
+      scheduler.Finish();
+      Require(name, "next buffer", gained(stats.uploads_first, [&] {
+                input(3) = 90;
+                dispatch(3, 11);
+              }) == 1 && output(11) == 91, "a label outlasted its command buffer");
+      // A fill the CPU makes in the place of a dispatch keeps its place too.
+      scheduler.Finish();
+      input(4) = 5;
+      dispatch(4, 8);
+      flush();
+      cache.FillBuffer(base + 4 * block, sizeof(u32), 6, false);
+      dispatch(4, 9);
+      const auto before_fill = output(8), after_fill = output(9);
+      Require(name, "fill", before_fill == 6 && after_fill == 7, "a fill overtook an earlier dispatch");
+
+      // Nor do the keys that a color clear leaves in its metadata, once it is applied to the image.
+      scheduler.Finish();
+      const auto clear_tick = scheduler.CurrentTick();
+      dispatch(21, 23); // The metadata of a cleared image, all zero. Nobody has read the output before,
+                        // which would submit the dispatch at once.
+      flush();
+      auto cleared = MakeLinearDesc(base + 22 * block, 0x4000, vk::Format::eR8G8B8A8Unorm,
+                                    Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                                    {64, 64, 1}, 1, 4, 1);
+      cleared.info.metadata.kind = ImageMetadataKind::Dcc;
+      cleared.info.metadata.range = {base + 21 * block, 0x1000};
+      (void)context.GetTextureCache().FindImage(cleared);
+      const u32 key = input(21);
+      dispatch(21, 24);
+      const bool one_buffer = scheduler.CurrentTick() == clear_tick;
+      const auto before_clear = output(23), after_clear = output(24);
+      Require(name, "applied clear", key == 0xffffffffu && one_buffer, "the lookup did not apply the clear, so nothing was tested");
+      Require(name, "color clear", before_clear == 1 && after_clear == 0,
+              "a dispatch before a color clear saw the keys written after it: " + std::to_string(before_clear) +
+                  ", " + std::to_string(after_clear));
+
+      // Words written before the command buffer are copied ahead of it, one written in it is not.
+      scheduler.Finish();
+      dispatch(1, 12);
+      auto &stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+      const auto [words, stream_offset] = stream.Map(256, 256);
+      stream.Commit();
+      const auto copy = [&](u32 index, u32 slot) {
+        const std::pair<u32, uint64_t> word{index, base + slot * block};
+        return gained(stats.words_first, [&] { cache.CopyWordsToStream({&word, 1}, stream_offset); });
+      };
+      Require(name, "words", copy(0, 9) == 1 && scheduler.Current().ComputePending(),
+              "a copy of an older word ended the group of dispatches");
+      input(6) = 33;
+      dispatch(6, 13); // Uploads it ahead.
+      Require(name, "uploaded word", copy(1, 6) == 1 && scheduler.Current().ComputePending(),
+              "a copy of a word uploaded ahead ended the group of dispatches");
+      Require(name, "written word", copy(2, 12) == 0 && !scheduler.Current().ComputePending(),
+              "a word was copied before the dispatch that writes it");
+      scheduler.Finish();
+      std::array<u32, 3> copied{};
+      std::memcpy(copied.data(), words, sizeof(copied));
+      Require(name, "copied words", copied == std::array{7u, 33u, 51u},
+              "wrong words: " + std::to_string(copied[0]) + ", " + std::to_string(copied[1]) + ", " +
+                  std::to_string(copied[2]));
+
+      // A buffer that takes over another's bytes gets them in the command buffer, over any upload ahead.
+      for (const u32 slot : {14u, 15u}) (void)cache.FindBuffer(base + slot * block, block);
+      input(14) = 1;
+      dispatch(14, 8);
+      scheduler.Finish();
+      const auto single = cache.FindBuffer(base + 14 * block, block);
+      const auto merged = cache.FindBuffer(base + 14 * block, 2 * block);
+      Require(name, "merge", merged != single, "the buffers were one already");
+      input(14) = 2;
+      Require(name, "upload after a merge", gained(stats.uploads_over_writes, [&] { dispatch(14, 9); }) == 1 &&
+                                                output(9) == 3,
+              "a merge overwrote an upload");
+
+      // The check mode notices bytes that change after a command bound them.
+      scheduler.Finish();
+      g_front_copies = 2;
+      dispatch(5, 8);
+      (void)cache.ObtainBuffer(base + 5 * block, 256, false);
+      Require(name, "check", gained(stats.front_wrong, [&] {
+                input(5) = 77;
+                dispatch(5, 9);
+              }) == 1, "a change under an earlier binding was not noticed");
+      g_front_copies = 1;
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    g_front_copies = saved;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
     Require(name, "release",
             LibKernel::Memory::KernelMunmap(base, size) == 0 &&
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
@@ -16903,11 +17161,40 @@ public:
     scheduler.Finish();
   }
 
+  // Scratch that one large image needed goes, although small images use some in every frame.
+  void CheckScratchShrink(RenderContext &context) {
+    constexpr const char *name = "ScratchShrink";
+    constexpr uint64_t large = 32ull << 20u, little = 1ull << 20u;
+    TileManager tiler(m_runtime_context, context.GetCommandScheduler(),
+                      context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+    const auto window = [&](uint64_t size) {
+      uint64_t bytes = 0;
+      for (uint32_t frame = 0; frame < 300; ++frame) {
+        (void)tiler.GetScratchBuffer(size);
+        bytes = tiler.EndFrame();
+      }
+      return bytes;
+    };
+    (void)tiler.GetScratchBuffer(large);
+    Require(name, "large image", window(little) == large, "scratch left in the frames that used it");
+    Require(name, "small images", window(little) == 0, "scratch of an old image stayed");
+    Require(name, "needed size", window(little) == little, "small scratch was not made at its own size");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   // On a full card, block textures no frame used for 3 s go before the 80 frames others get.
   void CheckFullCardTextures(RenderContext &context, uint8_t *memory, uint64_t base) {
     constexpr const char *name = "FullCardTextures";
     auto &cache = context.GetTextureCache();
     std::memset(memory, 0, 0x8000);
+    // Idle textures of the checks before would count too.
+    TextureCacheTestAccess::SetMaxKeptBytes(cache, 0);
+    TextureCacheTestAccess::ConfigureGarbageCollection(cache, {}, 1000, 0);
+    TextureCacheTestAccess::SkipFrames(cache, 81);
+    for (uint32_t pass = 0; pass < 20; ++pass) { // Each frees a few.
+      TextureCacheTestAccess::SetCardFull(cache, false, 80);
+      cache.RunGarbageCollector();
+    }
     const auto create = [&](uint64_t offset, vk::Format format, Prospero::BufferFormat guest,
                             uint32_t bytes) {
       auto desc = MakeLinearDesc(base + offset, 0x1000, format, guest,
@@ -16921,6 +17208,50 @@ public:
     const auto table = create(0x1000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
     const auto other = create(0x2000, vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm, 4);
     cache.GetImage(table).heap_refs++;
+
+    // Idle block textures stay, in a list of their own, until they take too much.
+    const auto second = create(0x3000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    const auto size = cache.GetImage(block).AccountedSize();
+    const auto age_out = [&](bool full) {
+      TextureCacheTestAccess::SkipFrames(cache, 81);
+      (void)cache.GetImage(other);
+      TextureCacheTestAccess::SetCardFull(cache, full, 80);
+      cache.RunGarbageCollector();
+      return std::tuple{TextureCacheTestAccess::Contains(cache, block),
+                        TextureCacheTestAccess::Contains(cache, second),
+                        TextureCacheTestAccess::KeptBytes(cache)};
+    };
+    TextureCacheTestAccess::SetMaxKeptBytes(cache, 2 * size);
+    // One the GPU wrote to before it is idle, from below, which marks no such image.
+    const auto written = create(0x5000, vk::Format::eBc7UnormBlock, Prospero::BufferFormat::kBc7UNorm, 16);
+    cache.InvalidateMemoryFromGPU(base + 0x4800, 0x1000);
+    TextureCacheTestAccess::ConfigureGarbageCollection(cache, std::array{block, second, written}, 1000, 0);
+    const auto [has_block, has_second, kept_bytes] = age_out(false);
+    Require(name, "idle textures kept", has_block && has_second && kept_bytes == 2 * size,
+            "idle block textures left below the limit: " + std::to_string(has_block) +
+                std::to_string(has_second) + ", " + std::to_string(kept_bytes) + " bytes of " +
+                std::to_string(2 * size));
+    Require(name, "written texture kept", !TextureCacheTestAccess::Contains(cache, written),
+            "an idle texture stayed though the GPU wrote to its memory unnoticed");
+    // A write of the GPU from below across an idle texture.
+    cache.InvalidateMemoryFromGPU(base + 0x2800, 0x1000);
+    Require(name, "write across a kept texture",
+            TextureCacheTestAccess::IsBufferModified(cache, second) &&
+                !TextureCacheTestAccess::IsBufferModified(cache, block),
+            "an idle texture kept its old contents, or one beside the write lost them");
+    (void)cache.GetImage(block);
+    Require(name, "kept texture used", TextureCacheTestAccess::KeptBytes(cache) == size,
+            "a use did not take the texture out of the idle ones");
+    // The older one goes, which is not the one used last.
+    Require(name, "half on a full card", age_out(true) == std::tuple{true, false, size},
+            "a full card did not halve the limit, or the texture used last left first");
+    TextureCacheTestAccess::HeapRefs(cache, block)++;
+    TextureCacheTestAccess::SetMaxKeptBytes(cache, 1);
+    Require(name, "kept texture of a table", age_out(false) == std::tuple{true, false, uint64_t{0}},
+            "a table's texture left the cache or stayed among the idle ones");
+    TextureCacheTestAccess::HeapRefs(cache, block)--;
+    TextureCacheTestAccess::SetMaxKeptBytes(cache, 0);
+
     const auto collect = [&](bool full, uint64_t age) {
       TextureCacheTestAccess::ConfigureGarbageCollection(cache, {}, 1000, 0);
       TextureCacheTestAccess::SkipFrames(cache, age);
@@ -16977,6 +17308,7 @@ public:
     Require(name, "table texture", TextureCacheTestAccess::Contains(cache, table),
             "a texture of a table left");
     cache.GetImage(table).heap_refs--;
+    TextureCacheTestAccess::SetMaxKeptBytes(cache, 512ull << 20u);
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -17208,6 +17540,7 @@ public:
     CheckFlipsInRenderPass(context, memory + 0x380000, base + 0x380000);
     CheckStencilPlaneMoves(context, memory + 0x200000, base + 0x200000);
     CheckFullCardTextures(context, memory + 0x380000, base + 0x380000);
+    CheckScratchShrink(context);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);
@@ -20142,6 +20475,7 @@ public:
     *reinterpret_cast<uint32_t *>(addr_a) = 0x11111111u;
     *reinterpret_cast<uint32_t *>(addr_b) = 0x22222222u;
     const auto saved = g_skip_word_sync;
+    const auto saved_front_copies = std::exchange(g_front_copies, 0);
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
@@ -20195,6 +20529,7 @@ public:
       scheduler.Finish();
     });
     g_skip_word_sync = saved;
+    g_front_copies = saved_front_copies;
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, size) == 0, "unmap failed");
@@ -27287,6 +27622,16 @@ public:
               "runtime thread extents are required by the compiled shader");
       std::copy_n(test.compute_info.dispatch_threads_num, 3,
                   shader_data.begin() + layout.dispatch_thread_dword);
+    }
+    if (layout.table_offset_dword != ShaderRecompiler::IR::PushData::NoStart) {
+      // Programs made by hand have no materialized offsets, only those of their resources.
+      const auto &offsets = compiled.resources.table_offsets;
+      u32 table = 0;
+      ShaderRecompiler::IR::ForEachTable(compiled.program.info, [&](const auto &root) {
+        shader_data[layout.table_offset_dword + table] =
+            table < offsets.size() ? offsets[table] : root.indirect_mapping_offset;
+        ++table;
+      });
     }
     auto Count = [&](Kind kind) {
       return layout.descriptor_counts[static_cast<size_t>(kind)];
@@ -44204,7 +44549,8 @@ TestCase BufferLoadD16Captured(ShaderOpcode opcode, u32 wave_size = 32) {
         test.compute_info.threads_num[2] = 1;
     test.compute_info.wave_size = static_cast<uint8_t>(wave_size);
     test.has_compute_info = true;
-    test.required_spirv = {"Volatile"};
+    test.required_spirv = {"OpDecorate %buffers Coherent"};
+    test.forbidden_spirv = {"Volatile"};
   }
   test.user_data[50] = static_cast<u32>(test.initial.size() * sizeof(u32));
   test.user_data[51] = 3u << 28u;
@@ -44858,7 +45204,7 @@ TestCase BufferLoadsGpuSelectedDescriptors(u32 width, u32 wave = 32u, bool forma
   }
   test.opcodes.insert(test.opcodes.end(), {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORDX4});
   test.required_spirv = {"OpConvertUToPtr", "PhysicalStorageBuffer"};
-  if (!formatted) test.required_spirv.push_back("Volatile");
+  if (!formatted) test.required_spirv.push_back(" 0 Coherent");
   return test;
 }
 
@@ -45148,7 +45494,7 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
   test.compute_info.wave_size = wave;
   test.has_compute_info = true;
   test.required_spirv = {"PhysicalStorageBuffer", "OpLoopMerge"};
-  if (!typed) test.required_spirv.push_back(formatted ? "OpSwitch" : "Volatile");
+  if (!typed) test.required_spirv.push_back(formatted ? "OpSwitch" : " 0 Coherent");
   if (!formatted || typed) test.forbidden_spirv = {"convert_indirect_buffer_format",
                                                   "indirect_buffer_format_geometry"};
   test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_LSHLREV_B32,
@@ -45672,7 +46018,8 @@ TestCase WorkgroupVisibilityCase(bool dlc, u32 threads, u32 wave, u32 groups) {
   test.name = dlc ? "DeviceVisibility" : "WorkgroupVisibility";
   test.profile = &MemoryModelProfile;
   (dlc ? test.forbidden_spirv : test.required_spirv) = {"VulkanMemoryModel", "MakePointerVisible"};
-  (dlc ? test.required_spirv : test.forbidden_spirv) = {"Volatile"};
+  (dlc ? test.required_spirv : test.forbidden_spirv) = {"OpDecorate %buffers Coherent"};
+  test.forbidden_spirv.push_back("Volatile");
   auto &code = test.code;
   // s20 = group * two words per lane, v1 and v5 = the own word and the distant one, v2 = the value.
   code.insert(code.end(), {EncodeSop2(0x1e, 20, 16, InlineU32(std::countr_zero(threads * 8u))),
@@ -45975,8 +46322,8 @@ TestCase BufferStoreD16Hi(bool halfword, bool masked, u32 wave_size) {
   test.has_compute_info = true;
   test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32,
                  halfword ? O::BUFFER_STORE_SHORT_D16_HI : O::BUFFER_STORE_BYTE_D16_HI, O::S_ENDPGM};
-  test.required_spirv = {"Volatile"};
-  test.forbidden_spirv = {"OpAtomicLoad", "OpAtomicCompareExchange"};
+  test.required_spirv = {"OpDecorate %buffers_u"};
+  test.forbidden_spirv = {"OpAtomicLoad", "OpAtomicCompareExchange", "Volatile"};
   return test;
 }
 
@@ -46665,7 +47012,8 @@ std::vector<TestCase> BufferStoreFormatD16Cases() {
       test.compute_info.threads_num[0] = wave;
       test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
       test.compute_info.thread_ids_num = 1u;
-      test.required_spirv = {"Volatile"};
+      test.required_spirv = {"OpDecorate %buffers Coherent"};
+      test.forbidden_spirv = {"Volatile"};
     } else {
       test.initial = {0xdeadbeefu, 0xffffffffu, 0xcafef00du};
       test.expected = {0xdeadbeefu, input.expected[0], 0xcafef00du};
@@ -47675,7 +48023,8 @@ TestCase FlatLoadDlcCaptured(u32 wave_size) {
   test.bda_mappings = {{0x1f00000000ull, 32}};
   test.opcodes = {O::S_MOV_B64, O::V_MOV_B32, O::FLAT_LOAD_DWORDX2,
                   O::BUFFER_STORE_DWORD, O::S_WAITCNT_VSCNT, O::S_ENDPGM};
-  test.required_spirv = {"OpDecorate %buffers Coherent", " 0 Coherent", "Volatile|Aligned 4"};
+  test.required_spirv = {"OpDecorate %buffers Coherent", " 0 Coherent", " Aligned 4"};
+  test.forbidden_spirv = {"Volatile"};
   test.decoded_counts = {{"dlc=1", 2}};
   test.compute_info.threads_num[0] = wave_size;
   test.compute_info.threads_num[1] = 1;
@@ -50363,7 +50712,9 @@ TestCase BufferWorkgroupPublication(u32 wave_size, bool dlc_only = false,
                   O::S_CMP_LT_U32, O::S_CBRANCH_SCC1, O::S_ADD_U32,
                   O::S_WAITCNT, O::BUFFER_LOAD_DWORD, O::V_ADD_NC_U32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.required_spirv = {"Coherent", "Volatile", "OpAtomicIAdd", "OpLoopMerge"};
+  test.required_spirv = {"Coherent", "OpAtomicIAdd", "OpLoopMerge"};
+  // The atomic in the store completion loop keeps the load in the loop, the other loop has nothing.
+  (store_completion ? test.forbidden_spirv : test.required_spirv).push_back("Volatile");
   if (store_completion) {
     test.opcodes.push_back(O::S_WAITCNT_VSCNT);
     test.opcodes.push_back(O::S_LSHL_B64);
@@ -53393,7 +53744,7 @@ void CheckGuardedWaterfallBufferRecords(VulkanHarness &vulkan) {
     test.decoded_counts = {{direct_gt ? "V_CMPX_GT_U32" : "V_CMP_LE_U32", 1u}};
     if (outer_loop) test.decoded_counts.insert(test.decoded_counts.end(),
         {{"V_CMPX_EQ_U32", 2u}, {"S_CBRANCH_SCC1", 2u}});
-    test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "Volatile"};
+    test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "OpDecorate %buffers Coherent"};
     test.forbidden_spirv = {"load_indirect_buffer_", "indirect_buffer_format_geometry"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     for (const auto &descriptor : compiled.resources.buffers) {
@@ -67951,6 +68302,11 @@ int main(int argc, char **argv) {
     for (const auto *mode : {"1", "2"}) for (const bool threads : {false, true}) vulkan.CheckTableReadAhead(mode, threads);
     vulkan.CheckComputeOverlap();
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--front-copies-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFrontCopies();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {

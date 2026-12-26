@@ -49,7 +49,8 @@ bool SeesOnlyOwnWorkgroup(const IR::Program& program, const Profile& profile,
 }
 
 // Coherent and Volatile make NVIDIA load past L1. Under the Vulkan memory model each access names who
-// takes part instead: volatile loads and all stores everyone, other loads the own workgroup. No shader
+// takes part instead: loads marked Volatile or NonPrivatePointer and all stores everyone, other loads
+// the own workgroup. Accesses that name someone already stay as they are. No shader
 // stores to `page_table`, so its loads name nobody and can be merged.
 std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vector<uint32_t>& module,
                                     uint32_t workgroup, uint32_t everyone, uint32_t page_table) {
@@ -78,19 +79,21 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 		const bool load          = op == spv::OpLoad;
 		const auto mask_word     = load ? 4u : 3u;
 		const auto mask          = count > mask_word ? words[mask_word] : 0u;
-		const bool is_volatile   = (mask & spv::MemoryAccessVolatileMask) != 0u;
+		if ((mask & spv::MemoryAccessMakePointerVisibleMask) != 0u) continue;
+		const bool for_everyone  = (mask & (spv::MemoryAccessVolatileMask |
+		                                    spv::MemoryAccessNonPrivatePointerMask)) != 0u;
 		const auto type          = pointer_types.find(words[load ? 3 : 1]);
 		if (type == pointer_types.end()) Fail(program, "access through an unknown pointer");
 		const auto storage_class = storage_classes.at(type->second);
 		if (storage_class != spv::StorageClassStorageBuffer &&
-		    storage_class != spv::StorageClassWorkgroup && !is_volatile) {
+		    storage_class != spv::StorageClassWorkgroup && !for_everyone) {
 			continue;
 		}
 		if (count == mask_word) result.push_back(0u);
 		result[start + mask_word] = mask | spv::MemoryAccessNonPrivatePointerMask |
 		                            (load ? spv::MemoryAccessMakePointerVisibleMask
 		                                  : spv::MemoryAccessMakePointerAvailableMask);
-		const bool own = storage_class == spv::StorageClassWorkgroup || (load && !is_volatile);
+		const bool own = storage_class == spv::StorageClassWorkgroup || (load && !for_everyone);
 		result.push_back(own ? workgroup : everyone);
 		result[start] = static_cast<uint32_t>(result.size() - start) << spv::WordCountShift | op;
 	}

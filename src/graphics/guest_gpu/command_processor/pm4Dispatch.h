@@ -25,6 +25,8 @@ extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>  g_cp_op_custom_func;
 // Draw, dispatch, state and command-buffer control packets keep the draw window; every other packet
 // may write guest memory, tell the guest CPU that earlier work ran or make later work wait for it.
 extern const std::array<bool, 256>                        g_cp_op_keeps_draw_window;
+// Packets that neither store to guest memory nor signal the guest, see StoresOrSignals.
+extern const std::array<bool, 256>                        g_cp_op_keeps_front;
 // Of those, the packets that always do nothing but set registers and state of later draws, and the
 // draws that can wait with them.
 extern const std::array<bool, 256>                        g_cp_op_keeps_draw_run;

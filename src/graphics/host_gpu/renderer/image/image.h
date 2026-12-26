@@ -135,6 +135,7 @@ public:
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
 		m_filled          = true;
+		missed_write      = false;
 	}
 	// Whether it held contents before, for the diagnostics.
 	[[nodiscard]] bool WasFilled() const noexcept { return m_filled; }
@@ -226,6 +227,11 @@ public:
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
+	bool             kept               = false; // lru_id is of the cache's idle textures.
+	bool             parked             = false; // In no list of the collector, as image heaps select it.
+	// The GPU wrote to its memory, but not from its start on, and only some images take note of that. Kept
+	// when idle, it would show the old bytes long after.
+	bool             missed_write       = false;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 	// A BC image and raw images of its blocks are cached over the same guest memory. A write to one

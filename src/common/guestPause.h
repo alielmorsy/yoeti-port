@@ -285,6 +285,9 @@ struct Lifecycle {
 [[nodiscard]] bool Automatic();
 [[nodiscard]] bool LeavesOutDraws();
 [[nodiscard]] uint64_t LeftOutDrawWords(); // AutoStall::Limits::draw_words
+// Up to here waiting for a draw pipeline would not pause the game, so more of its draws are left out
+// instead, see LeaveOut::WhyWait. 0 with KYTY_ASYNC_SKIP_NONPAUSING=0.
+[[nodiscard]] uint64_t SkippedDrawWords();
 
 // A compile that starts, whose number the other calls take. words: SPIR-V words, 0 for one without a
 // size. Only AutoStall looks at the arguments. name ends with a space.

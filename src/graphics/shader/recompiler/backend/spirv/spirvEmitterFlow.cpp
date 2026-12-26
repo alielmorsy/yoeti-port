@@ -446,35 +446,25 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 	}
 }
 
-uint32_t ConvertClipCoordinate(EmitterState& state, uint32_t coordinate, float scale,
-                               float offset, float half_extent) {
-	const auto window  = state.builder.AllocateId();
-	const auto biased  = state.builder.AllocateId();
-	const auto divided = state.builder.AllocateId();
-	const auto ndc     = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpFMul, TypeF32(state), window, coordinate,
-	                          ConstantF32Value(state, scale));
-	state.builder.AddFunction(spv::OpFAdd, TypeF32(state), biased, window,
-	                          ConstantF32Value(state, offset));
-	state.builder.AddFunction(spv::OpFDiv, TypeF32(state), divided, biased,
-	                          ConstantF32Value(state, half_extent));
-	state.builder.AddFunction(spv::OpFSub, TypeF32(state), ndc, divided,
-	                          ConstantF32Value(state, 1.0f));
-	return ndc;
+// The viewport's scale and bias for the coordinate are at the dword of the shader data.
+uint32_t ConvertClipCoordinate(EmitterState& state, uint32_t coordinate, uint32_t dword) {
+	const auto type  = TypeF32(state);
+	const auto scale = Unary(state, spv::OpBitcast, type, EmitShaderDataDwordLoad(state, dword));
+	const auto bias  = Unary(state, spv::OpBitcast, type, EmitShaderDataDwordLoad(state, dword + 1u));
+	return Binary(state, spv::OpFAdd, type, Binary(state, spv::OpFMul, type, coordinate, scale), bias);
 }
 
 uint32_t ConvertPositionToClipSpace(EmitterState& state, uint32_t position) {
-	const auto& transform = state.input_info.vertex->clip_space;
-	uint32_t    components[4] {};
+	const auto dword = state.program.bindings.clip_space_dword;
+	EXIT_IF(dword == IR::PushData::NoStart);
+	uint32_t components[4] {};
 	for (uint32_t i = 0; i < 4; i++) {
 		components[i] = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), components[i], position,
 		                          i);
 	}
-	components[0] = ConvertClipCoordinate(state, components[0], transform.scale[0],
-	                                      transform.offset[0], transform.half_extent[0]);
-	components[1] = ConvertClipCoordinate(state, components[1], transform.scale[1],
-	                                      transform.offset[1], transform.half_extent[1]);
+	components[0] = ConvertClipCoordinate(state, components[0], dword);
+	components[1] = ConvertClipCoordinate(state, components[1], dword + 2u);
 	const auto converted = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), converted,
 	                          components[0], components[1], components[2], components[3]);

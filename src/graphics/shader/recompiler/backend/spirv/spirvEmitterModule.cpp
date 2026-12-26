@@ -269,11 +269,6 @@ bool LoadsPrecedeSynchronization(const IR::Program& program) {
 	return true;
 }
 
-bool EnvEnabledByDefault(const char* name) {
-	const auto* value = std::getenv(name);
-	return value == nullptr || std::strcmp(value, "0") != 0;
-}
-
 bool HasBufferOrGlobalWrites(const IR::Program& program) {
 	if (program.has_address_writes) {
 		return true;
@@ -361,6 +356,18 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	const bool vertex_stage = state.program.stage != ShaderType::Pixel &&
+	                          state.program.stage != ShaderType::Compute;
+	if (vertex_stage && state.input_info.vertex != nullptr && state.input_info.vertex->clip_space.enabled) {
+		bindings.clip_space_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 4u;
+	}
+	uint32_t tables = 0;
+	IR::ForEachTable(info, [&](const auto&) { tables++; });
+	if (tables != 0) {
+		bindings.table_offset_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += tables;
+	}
 	for (const auto& buffer: info.buffers) {
 		bindings.runtime_strides += buffer.descriptor_index != UINT32_MAX &&
 		                            buffer.packed_stride == IR::BufferResource::RuntimeStride;
@@ -443,6 +450,8 @@ void DefineDescriptors(EmitterState& state) {
 				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
 					state.builder.AddAnnotation(spv::OpDecorate, state.bda_pagetable_variable,
 					                            spv::DecorationNonWritable);
+					state.builder.AddAnnotation(spv::OpDecorate, state.bda_pagetable_variable,
+					                            spv::DecorationRestrict);
 				}
 				break;
 			case IR::DescriptorBindingKind::FaultBuffer:
@@ -455,6 +464,8 @@ void DefineDescriptors(EmitterState& state) {
 				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
 					state.builder.AddAnnotation(spv::OpDecorate, state.shader_data_storage_variable,
 					                            spv::DecorationNonWritable);
+					state.builder.AddAnnotation(spv::OpDecorate, state.shader_data_storage_variable,
+					                            spv::DecorationRestrict);
 				}
 				break;
 			case IR::DescriptorBindingKind::FlattenedSrt:
@@ -463,6 +474,8 @@ void DefineDescriptors(EmitterState& state) {
 				if (EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
 					state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
 					                            spv::DecorationNonWritable);
+					state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
+					                            spv::DecorationRestrict);
 				}
 				break;
 			case IR::DescriptorBindingKind::FlattenedSrtUniform: {

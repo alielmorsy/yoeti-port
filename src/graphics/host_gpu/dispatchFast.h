@@ -76,6 +76,18 @@ inline int g_look_ahead = [] {
 	return value == nullptr ? 1 : std::atoi(value);
 }();
 
+// Uploads go into a small command buffer ahead of the one being recorded, where they part no dispatches and
+// end no render pass, as long as the guest got no signal since that one began: it could not know that
+// anything in it is done, so it stored nothing that must stay unseen there. Bytes that a command in it
+// writes are uploaded in place as before. KYTY_FRONT_COPIES=0 uploads everything in place, 2 also counts
+// ranges of up to 16 KB that a draw or dispatch in it had bound and whose bytes changed. That none did proves
+// little: it leaves out larger ranges, reads by address and pages with GPU-written bytes, and it does not
+// look at the shader words. Not constant for the tests.
+inline int g_front_copies = [] {
+	const char* value = std::getenv("KYTY_FRONT_COPIES");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
 // Uploads and copies of shader words put one full barrier before themselves that also orders the pending
 // dispatches. KYTY_ONE_BARRIER=0 records the dispatches' own barrier first, and another before the next
 // dispatch that writes. There is nothing to compare: the one barrier waits for all that the others do.

@@ -219,6 +219,10 @@ struct Stats {
 	std::atomic<uint64_t>                           compute_guest_overlaps {0}; // Only thanks to it.
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	std::atomic<uint64_t>                           compute_image_barriers {0};
+	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
+	std::atomic<uint64_t> uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0};
+	std::atomic<uint64_t> words_first {0}; // Calls that copied shader words ahead.
+	std::atomic<uint64_t> front_wrong {0}; // Since the start.
 	std::atomic<uint64_t>                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
 	std::atomic<uint64_t>                           compute_write_barriers {0}; // Before a writer.
 	std::atomic<uint64_t>                           compute_bda_reused {0}; // Of the same window.
@@ -252,6 +256,10 @@ struct Stats {
 	std::atomic<uint64_t>                           draws_noted {0}; // See KYTY_WORKER_READS.
 	std::atomic<uint64_t>                           draws_prepared {0};
 	std::atomic<uint64_t>                           draws_wrong {0};
+	// Draws whose own buffers replaced some of those bound already, and those whose targets did, which goes
+	// unmended, see ExecutePreparedDraw.
+	std::atomic<uint64_t>                           draws_rebound {0};
+	std::atomic<uint64_t>                           draws_outdated {0};
 	std::atomic<uint64_t>                           plain_reads {0}; // KYTY_PLAIN_TABLE_READS=2.
 	std::atomic<uint64_t>                           plain_reads_wrong {0};
 	std::atomic<uint64_t>                           gpu_closes {0}; // See RecordGpuClose.
@@ -970,6 +978,14 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.compute_joint_barriers.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
+	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in place after a signal=%.1f, over GPU "
+	             "writes=%.1f, word copies ahead=%.1f | changed under a binding %llu",
+	             s.uploads_first.exchange(0, std::memory_order_relaxed) / frames,
+	             s.uploads_after_signal.exchange(0, std::memory_order_relaxed) / frames,
+	             s.uploads_over_writes.exchange(0, std::memory_order_relaxed) / frames,
+	             s.words_first.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.front_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out,
 	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f (after another "
 	             "command %.1f, pages waited then %.1f), and the barriers after them:",
 	             s.compute_bda_reused.exchange(0, std::memory_order_relaxed) / frames,
@@ -1054,6 +1070,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.run_waits.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
 	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6);
+	std::fprintf(out, "  DRAW_BUFFERS: draws bound again after a new buffer %llu, with one made for a target %llu\n",
+	             static_cast<unsigned long long>(s.draws_rebound.exchange(0, std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(s.draws_outdated.exchange(0, std::memory_order_relaxed)));
 	std::fprintf(out,
 	             "  GPU_CLOSES per frame: %.1f ranges closed for GPU writes, %.1f if each submission "
 	             "closed its own at once | PLAIN_READS: %.1f, wrong %llu\n",

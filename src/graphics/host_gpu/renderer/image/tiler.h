@@ -135,6 +135,8 @@ private:
 	StreamBuffer&                           m_stream_buffer;
 	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
 	uint32_t                                 m_scratch_idle = 0; // Frames since its last use.
+	std::array<uint64_t, 2>                  m_scratch_used {};  // Largest use in the frames below.
+	uint32_t                                 m_scratch_frames = 0;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};

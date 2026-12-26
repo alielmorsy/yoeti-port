@@ -18,6 +18,7 @@
 #include <optional>
 #include <ranges>
 #include <spirv/unified1/spirv.hpp>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <xxhash.h>
@@ -47,7 +48,7 @@ struct Frame {
 // Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
 // Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
 // same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 18;
+constexpr uint64_t kShaderStoreVersion = 20;
 
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
@@ -78,6 +79,40 @@ template <class S, class Inputs> void IoInputs(S& io, Inputs& inputs) {
 		case ShaderType::Pixel: IoAll(io, inputs.pixel); break;
 		case ShaderType::Compute: IoAll(io, inputs.compute); break;
 		default: IoAll(io, inputs.vertex); break;
+	}
+}
+
+// Equal for listed inputs that give interchangeable modules, whatever build listed them under which
+// id. Nothing for a record that no build wrote.
+template <class Inputs> std::optional<uint64_t> InputsIdentity(const Inputs& inputs) {
+	std::vector<uint32_t> static_state;
+	switch (inputs.stage) {
+		case ShaderType::Pixel:
+			if (inputs.pixel.input_num > std::size(inputs.pixel.interpolator_settings)) return {};
+			BuildStageStaticKey(inputs.pixel, static_state);
+			break;
+		case ShaderType::Compute: BuildStageStaticKey(inputs.compute, static_state); break;
+		default:
+			if (inputs.vertex.resources_num < 0 ||
+			    inputs.vertex.resources_num > ShaderVertexInputInfo::RES_MAX) return {};
+			BuildStageStaticKey(inputs.vertex, static_state);
+			break;
+	}
+	Writer bytes;
+	IoAll(bytes, inputs.stage, inputs.hash, inputs.user_data_count, static_state, inputs.push_data,
+	      ShaderRecompiler::IR::HashSpecialization(inputs.specialization));
+	return XXH3_64bits(bytes.bytes.data(), bytes.bytes.size());
+}
+
+// Drops what older builds made variants of and this one does not.
+void UpdateSpecialization(ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	const auto& native = ShaderRecompiler::IR::g_native_srgb_views;
+	for (auto& image: specialization.images) {
+		image.skip_degamma = false;
+		if ((image.srgb_decode == Prospero::BufferFormat::k8Srgb && native.r8) ||
+		    (image.srgb_decode == Prospero::BufferFormat::k8_8Srgb && native.r8g8)) {
+			image.srgb_decode = Prospero::BufferFormat::kInvalid;
+		}
 	}
 }
 
@@ -339,7 +374,11 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
 	const auto                              loaded = MapModules();
 	std::vector<ModuleInputs>               missing;
+	std::vector<GraphicsPipelineKey>        listed_keys;
 	std::vector<const GraphicsPipelineKey*> pipelines;
+	// Another build may give a listed module another id. The pipelines find it by what it was made of:
+	// the identity of each listed id, and the module that there is for each identity.
+	std::unordered_map<uint64_t, uint64_t>  identities, current;
 	std::unordered_set<ProgramKey, ProgramKeyHash> sources;
 	uint32_t                                found = 0, cached = 0, skipped = 0;
 	auto                                    records = std::span<const uint8_t>(bytes);
@@ -359,6 +398,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			case Record::ModuleInputs: {
 				ModuleInputs inputs;
 				IoInputs(reader, inputs);
+				UpdateSpecialization(inputs.specialization);
 				if (complete() && inputs.stage == ShaderType::Compute) {
 					ProgramKey key {.stage           = inputs.stage,
 					                .hash            = inputs.hash,
@@ -366,9 +406,15 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 					BuildStageStaticKey(inputs.compute, key.static_state);
 					if (sources.insert(key).second) m_listed_sources.push_back({std::move(key), inputs});
 				}
-				if (!complete()) {
+				const auto identity = complete() ? InputsIdentity(inputs) : std::nullopt;
+				if (identity) identities.emplace(inputs.id, *identity);
+				if (!identity) {
 					skipped++;
-				} else if (!m_listed.insert(inputs.id).second || loaded.contains(inputs.id)) {
+				} else if (loaded.contains(inputs.id)) {
+					m_listed.insert(inputs.id);
+					current.insert_or_assign(*identity, inputs.id);
+					cached++;
+				} else if (!m_listed.insert(inputs.id).second) {
 					cached++;
 				} else {
 					missing.push_back(std::move(inputs));
@@ -385,13 +431,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 					break;
 				}
 				m_listed.insert(GraphicsPipelineKeyHash {}(key));
-				if (m_names_motion_target) key.NameMotionTarget();
-				const auto [entry, inserted] = m_graphics_pipelines.try_emplace(key);
-				if (inserted) {
-					pipelines.push_back(&entry->first);
-				} else {
-					cached++;
-				}
+				listed_keys.push_back(key);
 				break;
 			}
 			case Record::TessellationLayout: {
@@ -427,6 +467,13 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		ListLayout(key, layout);
 	}
 
+	// Of records with the same identity one is enough.
+	std::unordered_set<uint64_t> building;
+	cached += static_cast<uint32_t>(std::erase_if(missing, [&](const ModuleInputs& inputs) {
+		const auto identity = identities.at(inputs.id);
+		return current.contains(identity) || !building.insert(identity).second;
+	}));
+
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
 	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(missing.size()));
 	std::vector<std::optional<RebuiltModule>> results(missing.size());
@@ -434,17 +481,34 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		if (stop.stop_requested()) {
 			return;
 		}
-		results[i] = RebuildModule(std::move(missing[i]));
+		auto inputs = missing[i];
+		inputs.id   = 0; // The id may be another one now.
+		results[i]  = RebuildModule(std::move(inputs));
 		IncrementShaderWarmUpPipelinesDone();
 	});
-	uint32_t rebuilt = 0;
-	for (auto& result: results) {
+	uint32_t                     rebuilt = 0, renamed = 0;
+	std::unordered_set<uint64_t> added;
+	for (size_t i = 0; i < results.size(); ++i) {
+		auto& result = results[i];
 		if (!result) {
 			skipped++;
 			continue;
 		}
 		rebuilt++;
 		auto& [key, resource_plan, compiled] = *result;
+		const auto id                        = compiled.module.id;
+		current.insert_or_assign(identities.at(missing[i].id), id);
+		if (id != missing[i].id) {
+			// Listed under its new id as well, so that the next start finds it in the store.
+			renamed++;
+			missing[i].id = id;
+			m_listed.erase(id); // Two records may become one module; each needs its entry.
+			ListInputs(missing[i]);
+		}
+		if (loaded.contains(id) || !added.insert(id).second) {
+			m_graphics.device.destroyShaderModule(compiled.module.module, nullptr);
+			continue;
+		}
 		const auto [entry, inserted]         = m_program_cache.try_emplace(std::move(key));
 		auto& program                        = entry->second;
 		if (inserted) {
@@ -453,10 +517,24 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		StoreModule(entry->first, program, compiled.module, compiled.spirv);
 		program.modules.push_back(std::move(compiled.module));
 	}
+	for (auto& key: listed_keys) {
+		for (auto& id: key.stage_ids) {
+			const auto identity = loaded.contains(id) ? identities.end() : identities.find(id);
+			if (identity == identities.end()) continue;
+			if (const auto module = current.find(identity->second); module != current.end()) id = module->second;
+		}
+		if (m_names_motion_target) key.NameMotionTarget();
+		const auto [entry, inserted] = m_graphics_pipelines.try_emplace(key);
+		if (inserted) {
+			pipelines.push_back(&entry->first);
+		} else {
+			cached++;
+		}
+	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader list: {} records in {}, {} already cached, {} shaders rebuilt, {} skipped, {} "
-	    "pipelines to build, {} ms{}\n",
-	    found, name, cached, rebuilt, skipped, pipelines.size(),
+	    "Shader list: {} records in {}, {} already cached, {} shaders rebuilt ({} under a new id), {} "
+	    "skipped, {} pipelines to build, {} ms{}\n",
+	    found, name, cached, rebuilt, renamed, skipped, pipelines.size(),
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
 	        .count(),

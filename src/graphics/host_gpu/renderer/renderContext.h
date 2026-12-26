@@ -147,7 +147,6 @@ private:
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
-	uint32_t                  m_fault_delays          = 0; // Frames it has waited.
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
 

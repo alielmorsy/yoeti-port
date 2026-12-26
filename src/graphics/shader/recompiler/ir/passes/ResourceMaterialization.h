@@ -37,6 +37,7 @@ struct ResourceSpecialization {
 		uint32_t                      indirect_mapping_offset    = 0;
 		uint32_t                      indirect_search_iterations = 0;
 		bool                          cube                       = false;
+		// Always false: the sampler decides when the image is bound. Records of shader lists hold it.
 		bool                          skip_degamma               = false;
 		bool                          fmask                      = false;
 		bool                          heap                       = false;
@@ -60,6 +61,13 @@ struct ResourceSpecialization {
 
 	bool operator==(const ResourceSpecialization&) const = default;
 };
+
+// Formats the device filters through views of its own, so that shaders need no variant that decodes
+// them. Set once, before any resource is materialized: variants made before and after differ.
+struct NativeSrgbViews {
+	bool r8 = false, r8g8 = false;
+};
+inline NativeSrgbViews g_native_srgb_views;
 
 // Tables whose entries are all offered instead of reading which of them the GPU selected, see
 // KYTY_FULL_SELECTOR. Counts since the last print, except wrong.
@@ -92,7 +100,8 @@ FullRowStats* FullRows(uint64_t shader);
 void NoteFullRowFault(uint64_t page, uint64_t size);
 void                     PrintFullSelectors(std::FILE* out, uint64_t frames);
 
-// Equal for equal specializations, and for no others that ever meet.
+// Equal for equal specializations, and for no others that ever meet except those that differ only in
+// where the keys of their tables start, which the module reads at run time.
 uint64_t HashSpecialization(const ResourceSpecialization& specialization);
 
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor);
@@ -124,8 +133,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 
 // Whether a module compiled for one specialization gives what another asks for. It may differ in
 // the shape of a buffer whose descriptor is empty, since any shape reads and writes such a buffer
-// alike, in strides it takes at runtime, and may have room for more entries and keys in indirect
-// tables, whose entries of different kinds may come in another order. Without a snapshot, only shapes that are always empty count as such.
+// alike, in strides it takes at runtime, in where the keys of indirect tables start, and may have room
+// for more entries in those tables, whose entries of different kinds may come in another order. Without a snapshot, only shapes that are always empty count as such.
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
                           const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot);
 

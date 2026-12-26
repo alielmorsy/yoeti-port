@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
+#include <format>
 #include <functional>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -388,7 +390,15 @@ GpuTimer::~GpuTimer() {
 }
 
 bool GpuTimer::ProfileEnabled() {
-	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_PROFILE");
+	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_PROFILE") && !GroupsEnabled();
+	return enabled;
+}
+
+bool GpuTimer::GroupsEnabled() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_GPU_PROFILE");
+		return value != nullptr && value[0] == '2';
+	}();
 	return enabled;
 }
 
@@ -399,7 +409,7 @@ void GpuTimer::BeginBuffer() {
 		if (families[graphics.queue_family].timestampValidBits < 64) {
 			return; // Shorter counters wrap.
 		}
-		m_spans = ProfileEnabled() ? SpansPerRun : 1;
+		m_spans = ProfileEnabled() || GroupsEnabled() ? SpansPerRun : 1;
 		const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
 		                                    .queryCount = Blocks * m_spans * 2};
 		RequireVulkanSuccess(graphics.device.createQueryPool(&info, nullptr, &m_pool),
@@ -419,6 +429,7 @@ void GpuTimer::BeginBuffer() {
 	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, first);
 	block.spans.assign(1, {});
 	s_between = 0;
+	s_groups  = GroupsEnabled() ? this : nullptr;
 	m_open    = true;
 	m_recording_since = std::chrono::steady_clock::now();
 	m_spent_before    = SpentNs();
@@ -436,7 +447,8 @@ void GpuTimer::EndBuffer(bool waits) {
 	if (!m_open) {
 		return;
 	}
-	m_open = false;
+	m_open   = false;
+	s_groups = nullptr;
 	m_scheduler.EndRendering();
 	auto& block = m_blocks[m_next];
 	m_scheduler.Buffer()
@@ -461,13 +473,90 @@ static bool LabelsEnabled() {
 	return enabled;
 }
 
-uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute) {
+void GpuTimer::NoteGroup() {
+	if (s_between == 0) {
+		BeginGroup(0, 0); // Ends the group before the copies.
+	} else {
+		m_blocks[m_next].spans.back().detail += std::exchange(s_detail, {});
+	}
+}
+
+// The barrier before it is recorded, so its timestamp comes when the work before is done.
+void GpuTimer::BeginGroup(uint64_t shader, uint64_t number) {
+	auto& spans = m_blocks[m_next].spans;
+	if (spans.size() >= m_spans) {
+		s_detail.clear();
+		return;
+	}
+	const auto span = static_cast<uint32_t>(spans.size());
+	auto&      group = spans.emplace_back();
+	group.shader     = shader;
+	group.between    = std::exchange(s_between, 0u);
+	group.cause      = std::exchange(s_cause, PerfDiag::ComputeBarrier::Count);
+	group.queue      = m_scheduler.GuestQueue();
+	group.detail     = std::exchange(s_detail, {});
+	s_parted         = false;
+	if (shader != 0) {
+		group.uses.push_back({shader, 1, number});
+	}
+	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
+	                                              (m_next * m_spans + span) * 2);
+}
+
+// First the buffer: tick, microseconds without work before it, own microseconds. Then its groups:
+// microseconds until the next, kind (C copies, D dispatches, R draws), guest queue, cause of the
+// barrier and work before it, and shader*times/number of each use.
+void GpuTimer::ListGroups(const Block& block, const std::vector<uint64_t>& times) const {
+	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
+	const auto us     = [&](uint64_t from, uint64_t to) {
+		return to > from ? static_cast<double>(to - from) * period / 1e3 : 0.0;
+	};
+	std::string text = std::format("GROUPS {} {:.1f} {:.1f}\n", block.tick,
+	                               us(m_last_end, times[0]), us(times[0], times[1]));
+	for (size_t i = 1; i < block.spans.size(); ++i) {
+		const auto& span  = block.spans[i];
+		const auto  end   = i + 1 < block.spans.size() ? times[(i + 1) * 2] : times[1];
+		const auto  cause = static_cast<size_t>(span.cause);
+		text += std::format(" {:.1f} {} q{} {} {:x}", us(times[i * 2], end),
+		                    span.uses.empty() ? 'C' : (span.compute ? 'D' : 'R'), span.queue,
+		                    cause < PerfDiag::kComputeBarrierNames.size()
+		                        ? PerfDiag::kComputeBarrierNames[cause] : "-", span.between);
+		for (const auto& use: span.uses) {
+			text += std::format(" {:x}*{}/{}", use.shader, use.count, use.number);
+		}
+		text += span.detail;
+		text += '\n';
+	}
+	std::fwrite(text.data(), 1, text.size(), stderr);
+}
+
+uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute, uint64_t number, bool joins) {
 	if (LabelsEnabled()) {
 		char name[24];
 		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
 		vk::DebugUtilsLabelEXT label {};
 		label.pLabelName = name;
 		m_scheduler.Buffer().Native().beginDebugUtilsLabelEXT(&label);
+	}
+	if (this == s_groups) [[unlikely]] {
+		const auto& last = m_blocks[m_next].spans.back();
+		if (last.uses.empty() || last.compute != compute || s_between != 0 ||
+		    (compute ? !joins || s_parted : last.uses.back().number != number)) {
+			if (m_blocks[m_next].spans.size() >= m_spans) {
+				m_untimed++;
+				return 0;
+			}
+			BeginGroup(shader, number);
+			m_blocks[m_next].spans.back().compute = compute;
+			return 0;
+		}
+		auto& uses = m_blocks[m_next].spans.back().uses;
+		if (uses.back().shader == shader && uses.back().number == number) {
+			uses.back().count++;
+		} else {
+			uses.push_back({shader, 1, number});
+		}
+		return 0;
 	}
 	if (!m_open || m_blocks[m_next].spans.size() >= m_spans) {
 		m_untimed += ProfileEnabled() ? 1u : 0u;
@@ -497,11 +586,25 @@ void GpuTimer::Collect() {
 	     m_oldest = (m_oldest + 1) % Blocks) {
 		auto& block = m_blocks[m_oldest];
 		times.resize(block.spans.size() * 2);
-		RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-		                         m_pool, m_oldest * m_spans * 2, static_cast<uint32_t>(times.size()),
-		                         times.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
-		                         vk::QueryResultFlagBits::e64),
-		                     "read GPU timestamps");
+		const auto read = [&](uint32_t query, uint32_t count) {
+			RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
+			                         m_pool, m_oldest * m_spans * 2 + query, count,
+			                         count * sizeof(uint64_t), &times[query], sizeof(uint64_t),
+			                         vk::QueryResultFlagBits::e64),
+			                     "read GPU timestamps");
+		};
+		if (GroupsEnabled()) [[unlikely]] {
+			// The end queries of groups are never written.
+			read(0, 2);
+			constexpr uint32_t BuffersPerList = 400; // About five frames, at every tenth statistics.
+			if (m_prints % 10 == 9 && m_listed < BuffersPerList) {
+				m_listed++;
+				for (uint32_t i = 2; i < times.size(); i += 2) read(i, 1);
+				ListGroups(block, times);
+			}
+		} else {
+			read(0, static_cast<uint32_t>(times.size()));
+		}
 		const auto idle_since = m_last_end;
 		// A submission can start before the last one ends, so count the overlap once.
 		const auto begin = std::max(times[0], m_last_end);
@@ -534,7 +637,7 @@ void GpuTimer::Collect() {
 		};
 		m_last_end = std::max(m_last_end, times[1]);
 		m_buffers++;
-		for (size_t index = 1; index < block.spans.size(); ++index) {
+		for (size_t index = 1; index < block.spans.size() && !GroupsEnabled(); ++index) {
 			const auto& span = block.spans[index];
 			m_between[span.between] += until(times[index * 2]);
 			const auto own = until(times[index * 2 + 1]);
@@ -667,6 +770,8 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 		return;
 	}
 	Collect();
+	m_prints++;
+	m_listed          = 0;
 	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
 	const auto ms     = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6; };
 	const auto busy   = ms(m_busy);
@@ -1195,8 +1300,9 @@ bool CommandScheduler::ComputeBehind() {
 	return RecordsCompute() || HoldsSignals() || !IsFinished(m_async_last);
 }
 
-bool CommandScheduler::ComputeRuns() {
-	return m_graphics.async_compute && (RecordsCompute() || !IsFinished(m_async_last));
+bool CommandScheduler::TakesCompute() {
+	return UsesComputeQueue() && (m_guest_queue == m_async_queue ||
+	                              (!RecordsCompute() && !HoldsSignals() && IsFinished(m_async_last)));
 }
 
 void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& operation, bool all_work) {
@@ -1362,8 +1468,19 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	return tick;
 }
 
+void CommandScheduler::CopyFirst(vk::Buffer source, vk::Buffer destination,
+                                 std::span<const vk::BufferCopy> regions, bool ordered) {
+	if (regions.empty()) {
+		return;
+	}
+	m_first_copies.push_back({source, destination, static_cast<uint32_t>(m_first_regions.size()),
+	                          static_cast<uint32_t>(regions.size()), ordered});
+	m_first_regions.insert(m_first_regions.end(), regions.begin(), regions.end());
+	m_command.m_touched = true;
+}
+
 vk::CommandBuffer CommandScheduler::RecordFirst() {
-	if (m_first_barriers.empty()) {
+	if (m_first_barriers.empty() && m_first_copies.empty()) [[likely]] {
 		return nullptr;
 	}
 	const auto buffer = m_command_pool.Commit();
@@ -1373,12 +1490,36 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 	}
 	const vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
 	RequireVulkanSuccess(buffer.begin(&begin), "begin first commands");
-	vk::DependencyInfo dependency {};
-	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_first_barriers.size());
-	dependency.pImageMemoryBarriers    = m_first_barriers.data();
-	buffer.pipelineBarrier2(dependency);
+	if (!m_first_barriers.empty()) {
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_first_barriers.size());
+		dependency.pImageMemoryBarriers    = m_first_barriers.data();
+		buffer.pipelineBarrier2(dependency);
+	}
+	if (!m_first_copies.empty()) {
+		constexpr auto any  = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		constexpr auto copy = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+		const auto     order = [&](vk::PipelineStageFlags from, vk::AccessFlags written,
+		                           vk::PipelineStageFlags to, vk::AccessFlags used) {
+			const vk::MemoryBarrier barrier {.srcAccessMask = written, .dstAccessMask = used};
+			buffer.pipelineBarrier(from, to, {}, 1, &barrier, 0, nullptr, 0, nullptr);
+		};
+		order(vk::PipelineStageFlagBits::eAllCommands, any, vk::PipelineStageFlagBits::eTransfer, copy);
+		for (size_t i = 0; i < m_first_copies.size(); ++i) {
+			const auto& entry = m_first_copies[i];
+			if (entry.ordered && i != 0) [[unlikely]] {
+				order(vk::PipelineStageFlagBits::eTransfer, copy, vk::PipelineStageFlagBits::eTransfer, copy);
+			}
+			buffer.copyBuffer(entry.source, entry.destination, entry.count,
+			                  m_first_regions.data() + entry.first);
+		}
+		order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+		      vk::PipelineStageFlagBits::eAllCommands, any);
+	}
 	RequireVulkanSuccess(buffer.end(), "end first commands");
 	m_first_barriers.clear();
+	m_first_copies.clear();
+	m_first_regions.clear();
 	return buffer;
 }
 

@@ -1119,6 +1119,8 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_names_motion_target =
 	    graphics.unused_attachments_enabled && PipelineCacheTitleId() == "PPSA26344";
+	ShaderRecompiler::IR::g_native_srgb_views = {.r8   = m_profile.r8_srgb_views,
+	                                             .r8g8 = m_profile.r8g8_srgb_views};
 	InitializeDriverCache();
 	if (run_warmup) {
 		RunWarmUp();

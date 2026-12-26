@@ -4,6 +4,12 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x400000;
   constexpr uint64_t color_at = base + 0x100000, depth_at = base + 0x200000, htile_at = base + 0x300000;
   constexpr u32 width = 1024, height = 128, object = 9;
+  // This suite checks the strict (pre-KYTY_ASYNC_SKIP_NONPAUSING) wait reasons.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s("KYTY_ASYNC_SKIP_NONPAUSING", "0");
+#else
+  setenv("KYTY_ASYNC_SKIP_NONPAUSING", "0", 1);
+#endif
   Config::Load({.auto_pause_on_compile = true, .printf_direction = Config::LogDirection::Silent});
   Common::GuestPause::Initialize();
   Require(name, "option", Common::GuestPause::Automatic() && Common::GuestPause::LeavesOutDraws(),

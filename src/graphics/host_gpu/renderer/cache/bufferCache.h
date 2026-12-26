@@ -174,6 +174,9 @@ public:
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// An upload in place, or a store the emulator made itself in the order of the packets: what is
+	// recorded already must not see these bytes, so their uploads stay in place in this submission.
+	void NoteUploadInPlace(uint64_t vaddr, uint64_t size);
 	// Copies guest dwords, as {destination index, guest address}, into the stream ring at offset
 	// for the draw being prepared.
 	void CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words, uint64_t offset);
@@ -266,13 +269,14 @@ private:
 		uint64_t position = 0;
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
+	static constexpr uint64_t Untouched        = UINT64_MAX; // No tick of the collector.
 
 	// The buffer around a page, noted when a lookup accessed it, in a slot picked by the page.
 	// Unregister forgets it. PeekBuffer reads it on other threads, so NoteLookup and Unregister write it.
 	struct PageLookup {
 		uint64_t page = UINT64_MAX;
 		uint64_t end  = 0; // Of the buffer.
-		uint64_t tick = 0; // Of the collector at that access.
+		uint64_t tick = Untouched; // Of the collector at that access.
 		BufferId id;
 		uint32_t version = 0; // For PeekBuffer: odd while NoteLookup writes.
 	};
@@ -295,7 +299,8 @@ private:
 	void TouchBuffer(const Buffer& buffer);
 	// The noted lookup of a registered buffer that holds the range, or null.
 	[[nodiscard]] const PageLookup* FindPageLookup(uint64_t vaddr, uint64_t size) const;
-	void                            NoteLookup(uint64_t page, uint64_t end, BufferId id) noexcept;
+	// tick: of the collector, if the buffer was touched for it, else Untouched.
+	void NoteLookup(uint64_t page, uint64_t end, BufferId id, uint64_t tick) noexcept;
 	[[nodiscard]] uint64_t CurrentTick() const;
 	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
 	// that would have to wait for the GPU itself is not worth a place in the queue.
@@ -330,6 +335,17 @@ private:
 	// range on GPU-modified pages, so reading them needs no readback. False if it did neither.
 	[[nodiscard]] bool     WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size);
 	bool                   LogGpuWrites();
+	// Whether a command recorded since the last submission writes any of the bytes.
+	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size) const;
+	// Puts the copies ahead of what is recorded (KYTY_FRONT_COPIES), or returns false.
+	[[nodiscard]] bool     UploadFirst(const Buffer& source, std::span<const BufferUpload> uploads,
+	                                   std::span<const vk::BufferCopy> copies);
+	// Whether the shader words can be copied ahead of what is recorded, as nothing in it writes them.
+	// Sets ordered if the copy has to follow an upload there.
+	[[nodiscard]] bool     CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>> words, bool& ordered);
+	// For the check mode: the bytes a command of this buffer reads.
+	void                   NoteBoundBytes(uint64_t vaddr, uint64_t size);
+	void                   CheckBoundBytes(uint64_t vaddr, uint64_t size);
 	// The latest unfinished tick that writes the range, the current one if it is not yet known,
 	// or 0.
 	[[nodiscard]] uint64_t PendingWriteTick(uint64_t vaddr, uint64_t size);
@@ -414,6 +430,16 @@ private:
 	RangeSet                                          m_expected_unwritten; // See ExpectUnwritten.
 	uint64_t                                          m_wrong_parts = 0;
 	RangeSet                                          m_unstamped_writes;
+	// Of tick m_front_tick: what was uploaded in place, and what the copies ahead of it write and read.
+	uint64_t                                          m_front_tick = 0;
+	RangeSet                                          m_in_place, m_front_writes, m_front_reads;
+	struct BoundBytes {
+		uint64_t             address = 0;
+		std::vector<uint8_t> bytes;
+	};
+	std::vector<BoundBytes>                           m_bound_bytes; // Check mode.
+	uint64_t                                          m_front_wrong = 0;
+	void                                              EnterFrontTick();
 	HostStores                                        m_host_stores;
 	void (*m_before_host_store_hook)(uint64_t) = nullptr; // For tests.
 	GpuWriteTicks                                     m_write_ticks;

@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <format>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
@@ -115,6 +116,7 @@ vk::CommandBuffer CommandBuffer::SyncAll(PerfDiag::ComputeBarrier cause) const {
 }
 
 void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
+	GpuTimer::NoteBarrier(cause);
 	for (const auto* readers: {&m_compute_group.Earlier().address_readers,
 	                           &m_compute_group.Current().address_readers}) {
 		for (const auto shader: *readers) {
@@ -139,6 +141,35 @@ CommandBuffer::ComputeBarrierCause(const ComputeAccess* access, bool storage_wri
 		return PerfDiag::ComputeBarrier::Writer;
 	}
 	return m_compute_group.Conflict(*access, m_context.GetBufferCache().DrawWindow());
+}
+
+// For the list of groups: what an earlier dispatch wrote or read of the bytes and images of this one.
+static void DescribeConflict(const ComputeAccesses<RangeSet>& earlier, const ComputeAccess& access) {
+	const auto ranges = [](const char* name, const RangeSet& before, const RangeList& now) {
+		now.ForEach([&](uint64_t begin, uint64_t end) {
+			before.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
+				GpuTimer::Describe(std::format(" {}:{:x}+{:x}", name, first, last - first));
+			});
+		});
+	};
+	ranges("ww", earlier.writes, access.writes);
+	ranges("wr", earlier.writes, access.reads);
+	ranges("rw", earlier.reads, access.writes);
+	const auto images = [](const char* name, const std::vector<ImageId>& before,
+	                       const std::vector<ImageId>& now) {
+		for (const auto id: now) {
+			if (std::ranges::find(before, id) != before.end()) {
+				GpuTimer::Describe(std::format(" {}:i{}", name, id.index));
+			}
+		}
+	};
+	images("ww", earlier.images_written, access.images_written);
+	images("wr", earlier.images_written, access.images_read);
+	images("rw", earlier.images_read, access.images_written);
+	if ((earlier.any_image && !access.images_written.empty()) ||
+	    (access.any_image && !earlier.images_written.empty())) {
+		GpuTimer::Describe(" heap");
+	}
 }
 
 void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_writes,
@@ -170,6 +201,9 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		return;
 	}
 	if (m_compute_pending) {
+		if (GpuTimer::TimesGroups() && access != nullptr) [[unlikely]] {
+			DescribeConflict(m_compute_group.Earlier(), *access);
+		}
 		FlushCompute(*ComputeBarrierCause(access, storage_writes));
 	}
 	if (storage_writes && !m_synced) {

@@ -38,6 +38,9 @@ struct ResourceSnapshot {
 	// Flattened words only the shader reads, as {index, guest address}, whose guest bytes the GPU
 	// wrote: the host copies them on the GPU before the draw instead of waiting for them.
 	std::vector<std::pair<uint32_t, uint64_t>> gpu_srt_words;
+	// Where the keys of each indirect table start in the flattened words, see ForEachTable. The shader
+	// reads this at run time, so tables that grow or move need no other module.
+	std::vector<uint32_t>        table_offsets;
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;

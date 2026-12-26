@@ -47,6 +47,8 @@ public:
 		}
 	}
 
+	[[nodiscard]] const Object& Get(size_t id) const { return m_items[id].object; }
+
 	[[nodiscard]] Tick LastTick(size_t id) const { return m_items[id].tick; }
 
 	void Free(size_t id) {

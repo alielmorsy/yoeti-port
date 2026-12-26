@@ -1408,22 +1408,32 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 		    return hw.GetBlendControl(color.target_slot).enable &&
 		           !hw.GetRenderTarget(color.target_slot).info.blend_bypass;
 	    }),
+	    .adds            = std::ranges::all_of(colors, [&](const RenderColorInfo& color) {
+		    const auto& blend = hw.GetBlendControl(color.target_slot);
+		    return blend.enable && !hw.GetRenderTarget(color.target_slot).info.blend_bypass &&
+		           blend.color_destblend != static_cast<uint8_t>(Prospero::BlendFactor::kZero);
+	    }),
 	    // The index count of an indirect draw is the size of its index buffer.
 	    .vertices        = emit.indirect.address != 0 || emit.instance_count_address != 0
 	                           ? 0
 	                           : draw.index_count,
+	    .max_vertices    = emit.indirect.address != 0 && !draw.indexed ? 0 : draw.index_count,
 	    .reads_target    = !m_pass.plain,
 	    .target          = {m_pass.rendering.width, m_pass.rendering.height},
 	    .drawable        = {std::min(scissor.width, static_cast<uint32_t>(std::abs(viewport.width))),
 	                        std::min(scissor.height, static_cast<uint32_t>(std::abs(viewport.height)))},
 	};
 	if (Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
-		info.vertices = 0;
+		info.vertices = info.max_vertices = 0;
 	}
+	info.redrawn = !depth.image_id; // Then only the color targets decide.
 	if (depth.image_id) {
 		const auto& image = cache.GetImage(depth.image_id);
 		info.redrawn      = image.cleared.In(m_frame) && image.cleared.Usual(m_frame);
 		info.after_depth_pass = image.depth_only.In(m_frame);
+		if (colors.empty()) {
+			info.layers = image.info.TransferLayers();
+		}
 	}
 	for (const auto& color: colors) {
 		const auto& image = cache.GetImage(color.image_id);
@@ -1431,7 +1441,8 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 		info.read_back |= !image.info.IsTiled();
 		info.layers = std::max(info.layers, image.info.TransferLayers());
 	}
-	auto wait = LeaveOut::WhyWait(info, Common::GuestPause::LeftOutDrawWords());
+	auto wait = LeaveOut::WhyWait(info, Common::GuestPause::LeftOutDrawWords(),
+	                              Common::GuestPause::SkippedDrawWords());
 	if (wait == LeaveOut::Wait::None && pipeline.left_out &&
 	    m_frame - pipeline.left_out_since >= LeaveOut::MaxFrames) {
 		wait = LeaveOut::Wait::TooLong;
@@ -1526,48 +1537,70 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
-	PreparedVertexBuffers vertex_bindings;
-	PreparedIndexBuffer   index_binding;
-	vk::DeviceAddress     mesh_indices = 0;
-	if (!mesh_active) {
-		AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
-		index_binding = PrepareIndexBuffer(buffer, index_source);
-	} else if (draw.indexed) {
-		const auto [indices, offset] =
-		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
-		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
-	}
+	PreparedVertexBuffers        vertex_bindings;
+	PreparedIndexBuffer          index_binding;
+	vk::DeviceAddress            mesh_indices = 0;
 	std::pair<Buffer*, uint64_t> args_buffer {};
-	if (emit.indirect.address != 0) {
-		const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
-		                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-		                                : sizeof(vk::DrawIndirectCommand));
-		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
-		EXIT_IF((args_buffer.second & 3u) != 0);
-	}
-	if (emit.instance_count_address != 0) {
-		// The GPU completes the arguments of an otherwise direct draw.
-		auto&                         cache  = m_context.GetBufferCache();
-		auto&                         stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
-		const vk::DrawIndirectCommand args {draw.index_count, 0,
-		                                    static_cast<uint32_t>(emit.vertex_offset),
-		                                    emit.first_instance};
-		args_buffer = {&stream, stream.Copy(&args, sizeof(args), sizeof(uint32_t))};
-		const std::pair<uint32_t, uint64_t> count {
-		    offsetof(vk::DrawIndirectCommand, instanceCount) / sizeof(uint32_t),
-		    emit.instance_count_address};
-		cache.CopyWordsToStream({&count, 1}, args_buffer.second);
-	}
 	std::pair<Buffer*, uint64_t> count_buffer {};
-	if (emit.indirect.count_address != 0) {
-		count_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.count_address,
-		                                                       sizeof(uint32_t), false);
+	const auto                   acquire_buffers = [&] {
+		if (!mesh_active) {
+			AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
+			index_binding = PrepareIndexBuffer(buffer, index_source);
+		} else if (draw.indexed) {
+			const auto [indices, offset] =
+			    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
+			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
+		}
+		if (emit.indirect.address != 0) {
+			const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
+			                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+			                                : sizeof(vk::DrawIndirectCommand));
+			args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
+			EXIT_IF((args_buffer.second & 3u) != 0);
+		}
+		if (emit.instance_count_address != 0) {
+			// The GPU completes the arguments of an otherwise direct draw.
+			auto&                         cache  = m_context.GetBufferCache();
+			auto&                         stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+			const vk::DrawIndirectCommand args {draw.index_count, 0,
+			                                    static_cast<uint32_t>(emit.vertex_offset),
+			                                    emit.first_instance};
+			args_buffer = {&stream, stream.Copy(&args, sizeof(args), sizeof(uint32_t))};
+			const std::pair<uint32_t, uint64_t> count {
+			    offsetof(vk::DrawIndirectCommand, instanceCount) / sizeof(uint32_t),
+			    emit.instance_count_address};
+			cache.CopyWordsToStream({&count, 1}, args_buffer.second);
+		}
+		if (emit.indirect.count_address != 0) {
+			count_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.count_address,
+			                                                       sizeof(uint32_t), false);
+		}
+	};
+	// A buffer made for one of these ranges takes the place of those it overlaps, which the stages or an
+	// earlier range may have bound: stores would be lost in the old one, and it may be gone before the draw
+	// runs. So all are bound again. What is made is then there, so that ends.
+	const auto& buffer_cache = m_context.GetBufferCache();
+	auto        table        = buffer_cache.PageTableChanges();
+	for (;;) {
+		acquire_buffers();
+		const auto now = buffer_cache.PageTableChanges();
+		if (now == table) [[likely]] break;
+		table = now;
+		PerfDiag::GetStats().draws_rebound.fetch_add(1, std::memory_order_relaxed);
+		for (auto* stage: stages) {
+			RebindBuffers(*stage);
+		}
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
 	vk::ImageAspectFlags feedback_aspects;
 	if (!ContinuesPass(buffer)) {
 		m_pass.rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 		                                        m_targets.depth, feedback_aspects, stages);
+		// shortcut: loading a target can make a buffer as well, and binding again here could change layouts
+		// that are chosen already. Only counted, until a game is seen to do it.
+		if (buffer_cache.PageTableChanges() != table) [[unlikely]] {
+			PerfDiag::GetStats().draws_outdated.fetch_add(1, std::memory_order_relaxed);
+		}
 		const auto& cache   = m_context.GetTextureCache();
 		const auto  sampled = [&](ImageId id) { return cache.m_slot_images[id].binding.is_bound; };
 		m_pass.plain = !(m_targets.depth.image_id && sampled(m_targets.depth.image_id)) &&
@@ -1686,7 +1719,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();
 	const auto    span              = gpu_timer.BeginSpan(
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
-	                                  : state.vertex_info[0].stage.module->info.shader_hash, false);
+	                                  : state.vertex_info[0].stage.module->info.shader_hash, false, buffer.OpenPass());
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {

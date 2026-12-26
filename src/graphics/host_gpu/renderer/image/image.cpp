@@ -11,6 +11,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <format>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -269,6 +270,12 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	command_buffer.pipelineBarrier2(dependency);
 	if (m_scheduler.Current().ComputePending()) {
 		PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (GpuTimer::TimesGroups()) [[unlikely]] {
+		GpuTimer::NoteImageBarrier();
+		GpuTimer::Describe(std::format(" transit:{:x}:{}>{}", info.data.address,
+		                               vk::to_string(barriers[0].oldLayout),
+		                               vk::to_string(barriers[0].newLayout)));
 	}
 }
 

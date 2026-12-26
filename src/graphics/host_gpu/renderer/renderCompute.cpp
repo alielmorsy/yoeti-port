@@ -544,7 +544,7 @@ static bool RunsOnComputeQueue(RenderContext& context, const ShaderComputeInputI
 	const auto& info    = program.info;
 	return std::ranges::find(g_async_compute_shaders, program.shader_hash) !=
 	           g_async_compute_shaders.end() &&
-	       context.GetCommandScheduler().UsesComputeQueue() && ComputeOverlapLevel() == 2 &&
+	       context.GetCommandScheduler().TakesCompute() && ComputeOverlapLevel() == 2 &&
 	       !GpuTimer::ProfileEnabled() && info.images.empty() && !info.uses_image_heap &&
 	       !info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) == 0 &&
 	       !program.has_address_writes &&
@@ -750,7 +750,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	CommitBindings(target, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	target.BeginCompute(access, storage_writes, joins);
-	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(program.shader_hash, true);
+	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(
+	    program.shader_hash, true, uint64_t {thread_group_x} * thread_group_y * thread_group_z, joins);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -1032,7 +1033,8 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Native();
 	buffer.BeginCompute(access, storage_writes, joins);
-	const auto span = m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true);
+	const auto span =
+	    m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true, 0, joins);
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	vk_buffer.dispatchIndirect(counts_threads ? m_thread_counts->Handle() : args_buffer->Handle(),
 	                           counts_threads ? m_thread_counts_offset : args_offset);

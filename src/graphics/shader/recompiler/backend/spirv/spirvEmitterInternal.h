@@ -96,6 +96,12 @@ struct PageBase {
 	std::array<uint32_t, 2> offset {};      // In the page.
 };
 
+// Off only where the variable is "0".
+inline bool EnvEnabledByDefault(const char* name) {
+	const auto* value = std::getenv(name);
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -114,6 +120,11 @@ struct EmitterState {
 	ShaderStageInputInfo                             input_info;
 	const Profile&                                      profile;
 	bool                                            workgroup_visibility = false; // See SeesOnlyOwnWorkgroup.
+	const bool drop_volatile   = EnvEnabledByDefault("KYTY_COHERENT_NO_VOLATILE");
+	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
+	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
+	bool       helper_polls    = false; // LoadPolls for the helper function being emitted.
+	std::unordered_map<const IR::Block*, bool> unsynced_loops; // LoopsWithoutSync by block.
 	IR::PushData::Window                            push_data;
 	uint32_t                                        debug_source = 0;
 	uint32_t                                        void_type = 0;
@@ -484,6 +495,9 @@ struct MemoryResourceAccess {
 	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
 };
 
+// Loads where the keys of an indirect table start in the flattened words. root is an element of the
+// program's buffers, images or samplers.
+uint32_t EmitTableOffset(EmitterState& state, const void* root);
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource);
 // Slot word of an image heap byte offset; offsets past the heap select the null element.
@@ -491,6 +505,14 @@ uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
                                                  uint32_t array_index = 0u, bool load = false);
+
+// Whether the block can run again with no barrier, cache invalidation or buffer atomic in between.
+bool LoopsWithoutSync(EmitterState& state, const IR::Block* block);
+// Whether a coherent load emitted now may wait for a store of another invocation. It stays Volatile:
+// Coherent alone lets the driver take it out of the loop.
+bool LoadPolls(EmitterState& state);
+// Whether a coherent access needs to see the stores of its own workgroup only.
+bool SeesWorkgroupStoresOnly(const EmitterState& state, const IR::MemoryInfo& mem);
 
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState&         state,
                                                         const IR::MemoryInfo& mem,

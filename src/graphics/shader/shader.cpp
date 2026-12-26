@@ -468,18 +468,8 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	key.push_back(info.user_clip_planes);
 	key.push_back(info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
 	              (uint32_t {info.indirect_draw} << 16u));
+	// The viewport itself is in the shader data.
 	key.push_back(static_cast<uint32_t>(info.clip_space.enabled));
-	if (info.clip_space.enabled) {
-		for (const float value: info.clip_space.scale) {
-			key.push_back(std::bit_cast<uint32_t>(value));
-		}
-		for (const float value: info.clip_space.offset) {
-			key.push_back(std::bit_cast<uint32_t>(value));
-		}
-		for (const float value: info.clip_space.half_extent) {
-			key.push_back(std::bit_cast<uint32_t>(value));
-		}
-	}
 
 	key.push_back(info.mesh.threads_num[0]);
 	if (info.mesh.threads_num[0] != 0) {

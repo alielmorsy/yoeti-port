@@ -141,4 +141,134 @@
     Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
             "buffer lookup release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+    CheckFrontCopyStores();
+  }
+
+  // Stores the emulator makes itself keep only their own bytes from being uploaded ahead of the
+  // command buffer, and a signal counts only if something is recorded that it could be about.
+  void CheckFrontCopyStores() {
+    constexpr const char *name = "FrontCopyStores";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000, block = 0x8000;
+    if (m_transfer_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped: no transfer queue\n", name);
+      return;
+    }
+    const auto saved = std::exchange(g_front_copies, 1);
+    int64_t physical = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &physical) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, physical, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &stats = PerfDiag::GetStats();
+      const auto slot = [&](u32 index) { return base + index * block; };
+      const auto write = [&](u32 index, u32 value) {
+        Require(name, "guest write", context.InvalidateMemory(slot(index), sizeof(value)),
+                "the written page is not mapped");
+        std::memcpy(reinterpret_cast<void *>(slot(index)), &value, sizeof(value));
+      };
+      const auto bind = [&](u32 index) { return cache.ObtainBuffer(slot(index), block, false); };
+      const auto gained = [](std::atomic<uint64_t> &counter, auto &&work) {
+        const auto before = counter.load();
+        work();
+        return counter.load() - before;
+      };
+      // Records a read of the slot's first word, as a draw or dispatch would.
+      auto results = CreateHostBuffer(name, 8 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<u32>(8, 0xdeadbeefu));
+      const auto read = [&](u32 index, u32 result) {
+        const auto [buffer, offset] = bind(index);
+        scheduler.EndRendering();
+        const auto command = scheduler.Current().Handle();
+        const vk::BufferCopy copy{offset, result * sizeof(u32), sizeof(u32)};
+        command.copyBuffer(buffer->Handle(), results.buffer, 1, &copy);
+        const vk::MemoryBarrier after{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+                                {}, 1, &after, 0, nullptr, 0, nullptr);
+      };
+      for (u32 index = 0; index < 5; ++index) (void)bind(index); // Creates the buffers.
+
+      // With nothing recorded, a signal is about older submissions only.
+      scheduler.Finish();
+      scheduler.NoteGuestSignal();
+      write(0, 1);
+      Require(name, "signal first", !scheduler.GuestSignalled() &&
+                                        gained(stats.uploads_first, [&] { read(0, 0); }) == 1,
+              "a signal before the first command kept an upload in place");
+      scheduler.NoteGuestSignal();
+      write(0, 2);
+      Require(name, "signal after a read", scheduler.GuestSignalled() &&
+                                               gained(stats.uploads_after_signal, [&] { read(0, 1); }) == 1,
+              "an upload overtook work the guest may know to be done");
+
+      // A fill in the place of a dispatch.
+      scheduler.Finish();
+      write(1, 3);
+      read(1, 2);
+      cache.FillBuffer(slot(1), sizeof(u32), 4, false);
+      write(2, 5);
+      Require(name, "beside a fill", gained(stats.uploads_first, [&] { (void)bind(2); }) == 1,
+              "a fill kept the upload of other bytes in place");
+      Require(name, "fill", gained(stats.uploads_over_writes, [&] { read(1, 3); }) == 1,
+              "filled bytes were uploaded ahead of the commands before the fill");
+
+      // The keys that a color clear leaves in its metadata once it is applied to the image.
+      scheduler.Finish();
+      read(3, 4); // The metadata of a cleared image, all zero.
+      auto cleared = MakeLinearDesc(slot(4), 0x4000, vk::Format::eR8G8B8A8Unorm,
+                                    Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                                    {64, 64, 1}, 1, 4, 1);
+      cleared.info.metadata.kind = ImageMetadataKind::Dcc;
+      cleared.info.metadata.range = {slot(3), 0x1000};
+      (void)context.GetTextureCache().FindImage(cleared);
+      u32 key = 0;
+      Require(name, "applied clear",
+              LibKernel::Memory::TryReadBacking(slot(3), &key, sizeof(key)) && key == 0xffffffffu,
+              "the lookup did not apply the clear, so nothing was tested");
+      write(2, 6);
+      Require(name, "beside a color clear", gained(stats.uploads_first, [&] { (void)bind(2); }) == 1,
+              "a color clear kept the upload of other bytes in place");
+      Require(name, "color clear", gained(stats.uploads_over_writes, [&] { read(3, 5); }) == 1,
+              "the new keys were uploaded ahead of the commands before the clear");
+
+      // The full barrier before a fill or copy also serves the next writer.
+      (void)scheduler.Current().Handle();
+      cache.FillBuffer(0, sizeof(u32), 0, true);
+      Require(name, "one barrier", scheduler.Current().IsSynced() == g_one_barrier,
+              "a fill left the command buffer in the wrong state");
+
+      scheduler.Finish();
+      const auto words = ReadBuffer(name, results, 6);
+      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu};
+      for (u32 i = 0; i < expected.size(); ++i) {
+        Require(name, "contents", words[i] == expected[i],
+                "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +
+                    std::to_string(expected[i]));
+      }
+      DestroyBuffer(&results);
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    g_front_copies = saved;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(physical, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }

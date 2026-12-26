@@ -395,6 +395,47 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
                                       Prospero::IndexType::kIndex16, 21);
       pages.HoldLateCloses(false);
 
+      // A draw whose pixels store a word to the page on which its indices end. The buffer around both takes
+      // the place of the one bound for the store, which must not go to the old one.
+      {
+        // s_load_dwordx4 s[4:7], s[0:1]; stores the literal through them and exports it.
+        static const auto storing = [] {
+          std::vector<u32> code{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeVop1(0x01, 0, InlineU32(0))};
+          AppendVMovLiteral(&code, 1, 0x3f800000u);
+          code.insert(code.end(), {EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0),
+                                   EncodeExp0(0x00, 0xf), EncodeExp1(1, 1, 1, 1), EncodeSopp(0x01)});
+          return code;
+        }();
+        constexpr uint64_t page = base + 0x64000, word = page + 0x800, indices = page - 2, table = tables + 0x8000;
+        const auto address = store(storing, 0x2000);
+        ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kPs,
+                                    .code_size_bytes = static_cast<u32>(storing.size() * sizeof(u32))});
+        const std::array<uint16_t, 3> triangle{0, 1, 2};
+        std::memcpy(reinterpret_cast<void *>(indices), triangle.data(), sizeof(triangle));
+        const std::array<u32, 4> descriptor{
+            static_cast<u32>(word), static_cast<u32>(word >> 32u), 4,
+            DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)};
+        std::memcpy(reinterpret_cast<void *>(table), descriptor.data(), sizeof(descriptor));
+        processor.GetShCtx().SetPsShaderBase(address);
+        processor.GetShCtx().SetPsUserSgpr(0, static_cast<u32>(table));
+        processor.GetShCtx().SetPsUserSgpr(1, static_cast<u32>(table >> 32u));
+        processor.GetUcfg().SetPrimitiveResetControl(0);
+        processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+        const auto tables_before = cache.PageTableChanges();
+        (void)RenderExecutorTestAccess::DrawIndex(
+            context.GetRenderExecutor(), context.GetCommandScheduler().Current(),
+            {.index_count = 3, .index_addr = reinterpret_cast<const void *>(indices), .instance_count = 1,
+             .index_type_and_size = static_cast<u32>(Prospero::IndexType::kIndex16)});
+        // One buffer made for the store, which goes away for another one.
+        Require(name, "replaced buffer", cache.PageTableChanges() >= tables_before + 6u,
+                "the indices did not replace the buffer of the store, so nothing was tested");
+        u32 stored = 0;
+        cache.ReadMemory(word, sizeof(stored));
+        Require(name, "store to a replaced buffer",
+                LibKernel::Memory::TryReadBacking(word, &stored, sizeof(stored)) && stored == 0x3f800000u,
+                "a store went to a buffer that the indices of the same draw had replaced, got " + Hex(stored));
+      }
+
       // The check of buffers that a shader writes in part: a download finds bytes that changed though they
       // should not have.
       {

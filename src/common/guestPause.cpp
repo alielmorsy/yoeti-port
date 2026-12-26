@@ -56,6 +56,7 @@ std::atomic<bool> g_enabled {false};
 std::atomic<bool> g_automatic {false};
 std::atomic<bool> g_leaves_out {false};
 uint64_t          g_draw_words = 0; // Before g_leaves_out.
+uint64_t          g_skip_words = 0; // Before g_leaves_out.
 // Host time the current pause started; 0 while the guest runs. Guest threads wait on this value and
 // take no lock: a guest signal handler can interrupt them anywhere, and the GPU thread needs the
 // mutex.
@@ -158,6 +159,8 @@ void Initialize() {
 		const bool  leaves_out = skip == nullptr || *skip != '0';
 		GetState().automatic   = AutoStall(limits);
 		g_draw_words           = limits.draw_words;
+		const char* nonpausing = std::getenv("KYTY_ASYNC_SKIP_NONPAUSING");
+		g_skip_words = nonpausing == nullptr || *nonpausing != '0' ? limits.wait_words : 0;
 		g_leaves_out.store(leaves_out, std::memory_order_release);
 		g_automatic.store(true, std::memory_order_release);
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -200,6 +203,10 @@ bool LeavesOutDraws() {
 
 uint64_t LeftOutDrawWords() {
 	return g_draw_words;
+}
+
+uint64_t SkippedDrawWords() {
+	return g_skip_words;
 }
 
 uint64_t BeginCompile(uint64_t words, bool draw, std::string name) {

@@ -2104,6 +2104,137 @@ void TestNativeDataCacheInvalidation() {
         "an atomic after the last load must not make the loads coherent");
 }
 
+void SetTestEnv(const char *name, const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s(name, value);
+#else
+  setenv(name, value, 1);
+#endif
+}
+
+size_t CountText(const std::string &text, const std::string &part) {
+  size_t count = 0;
+  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;
+  return count;
+}
+
+void TestCoherentAccessMasks() {
+  using namespace ShaderRecompiler;
+  constexpr uint32_t DlcBit = 1u << 15u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  options.input_info.compute = &compute;
+  const auto compile = [&](std::span<const uint32_t> code) {
+    const auto result = RecompileForTest(code, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    return DisassembleSpirvBinary(result.spirv);
+  };
+  const std::array straight = {
+      EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x1c, 4, false, true), EncodeMubuf1(1, 0, 0), EncodeSopp(0x01),
+  };
+  const auto once = compile(straight);
+  Check(once.find("OpDecorate %buffers Coherent") != std::string::npos &&
+            once.find("Volatile") == std::string::npos,
+        "coherent accesses outside a polling loop need Coherent only");
+  SetTestEnv("KYTY_COHERENT_NO_VOLATILE", "0");
+  Check(CountText(compile(straight), "Volatile") == 2,
+        "KYTY_COHERENT_NO_VOLATILE=0 must keep coherent accesses Volatile");
+  SetTestEnv("KYTY_COHERENT_NO_VOLATILE", "1");
+
+  // Loads until the word is not zero. The driver could take a load that is not Volatile out of it.
+  std::vector<uint32_t> poll = {
+      EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(1, 0, 0),
+      EncodeVop1(0x02, 16, 257),   // v_readfirstlane_b32 s16, v1
+      EncodeSopc(0x06, 16, 128),   // s_cmp_eq_u32 s16, 0
+      EncodeSopp(0x05, 0xfffbu),   // s_cbranch_scc1 to the load
+      EncodeMubuf0(0x1c, 4, false, true), EncodeMubuf1(1, 0, 0), EncodeSopp(0x01),
+  };
+  const auto polled = compile(poll);
+  Check(polled.find("OpLoopMerge") != std::string::npos && CountText(polled, "Volatile") == 1,
+        "only the load of a polling loop must stay Volatile");
+  poll.insert(poll.begin() + 2, {0xe1c40000u, 0u}); // buffer_gl0_inv
+  poll[6] = EncodeSopp(0x05, 0xfff9u);
+  Check(compile(poll).find("Volatile") == std::string::npos,
+        "a cache invalidation in the loop already keeps the load there");
+
+  // Loads with DLC and all stores name everyone under the Vulkan memory model, GLC alone the group.
+  const Spirv::Profile memory_model{.vulkan_memory_model = true};
+  options.profile = &memory_model;
+  const std::array visibility = {
+      EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x0c, 4, false, true) | DlcBit, EncodeMubuf1(2, 0, 0),
+      EncodeMubuf0(0x1c, 8, false, true), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x1c, 12, false, true) | DlcBit, EncodeMubuf1(2, 0, 0), EncodeSopp(0x01),
+  };
+  const auto named = compile(visibility);
+  Check(named.find("OpMemoryModel Logical Vulkan") != std::string::npos &&
+            named.find("Volatile") == std::string::npos &&
+            CountText(named, "MakePointerVisible|NonPrivatePointer %uint_5") == 1 &&
+            CountText(named, "MakePointerVisible|NonPrivatePointer %uint_2") >= 1 &&
+            CountText(named, "MakePointerAvailable|NonPrivatePointer %uint_5") == 2,
+        "dropping Volatile changed who takes part in an access");
+  // The same by address: global_load_dword v1, v0, s[0:1] dlc. The decoder refuses GLC there.
+  const std::array global = {
+      EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(3, 0, 0),
+      EncodeFlat0(0x0c, 2, 4) | (1u << 12u), EncodeFlat1(1, 0, 0, 0),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0),
+      EncodeMubuf0(0x1c, 8, false), EncodeMubuf1(3, 0, 0), EncodeSopp(0x01),
+  };
+  const auto by_address = compile(global);
+  // The load has a second dword for an address that is not aligned.
+  Check(by_address.find("Volatile") == std::string::npos &&
+            CountText(by_address, "Aligned|MakePointerVisible|NonPrivatePointer 4 %uint_5") == 2,
+        "a load by address lost the scope that DLC asks for");
+}
+
+void TestAlignedGlobalLoad() {
+  using namespace ShaderRecompiler;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  compute.thread_ids_num = 1; // v0 is not a constant.
+  options.input_info.compute = &compute;
+  const auto compile = [&](std::span<const uint32_t> code) {
+    // Past the push constants, so shader data is a buffer.
+    const auto result = RecompileForTest(code, options, {.begin = IR::PushData::DwordCount});
+    CheckSpirvBinaryValidates(result.spirv);
+    return DisassembleSpirvBinary(result.spirv);
+  };
+  const auto loads = [](const std::string &text) { return CountText(text, " Aligned 4"); };
+  const auto shader = [](uint32_t mask, uint32_t shift, uint32_t offset) {
+    return std::array{
+        EncodeSop2(0x0e, 0, 0, 255), mask,  // s_and_b32 s0, s0, mask
+        EncodeVop2(0x1a, 2, shift, 0),      // v_lshlrev_b32 v2, shift, v0
+        EncodeFlat0(0x0c, 2, offset), EncodeFlat1(1, 0, 0, 2), // global_load_dword v1, v2, s[0:1]
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 12, 0), EncodeSopp(0x01),
+    };
+  };
+  constexpr uint32_t Two = 130, One = 129;
+  const auto aligned = compile(shader(~3u, Two, 8));
+  Check(loads(aligned) == 1 && CountText(aligned, "OpFunctionCall %ulong %get_bda_pointer") == 1,
+        "an aligned global load must be one lookup and one load");
+  for (const auto &other : {shader(~1u, Two, 8), shader(~3u, One, 8), shader(~3u, Two, 2)}) {
+    const auto text = compile(other);
+    Check(loads(text) == 2 && CountText(text, "OpFunctionCall %ulong %get_bda_pointer") == 2,
+          "a global load that may cross a dword lost its second half");
+  }
+  SetTestEnv("KYTY_ALIGNED_BDA", "0");
+  Check(loads(compile(shader(~3u, Two, 8))) == 2, "KYTY_ALIGNED_BDA=0 must keep both halves");
+  SetTestEnv("KYTY_ALIGNED_BDA", "1");
+
+  for (const auto *table : {"bda_pagetable", "shader_data"}) {
+    Check(aligned.find(std::string("OpDecorate %") + table + " Restrict") != std::string::npos,
+          "a table of the emulator is not Restrict");
+  }
+  Check(aligned.find("OpDecorate %buffers Restrict") == std::string::npos &&
+            aligned.find("OpDecorate %buffers_plain Restrict") == std::string::npos,
+        "guest buffers can alias loads by address and must not be Restrict");
+}
+
 void TestNativeStoreCompletion() {
   using namespace ShaderRecompiler;
   const std::array register_wait = {EncodeSopk(0x17, 4, static_cast<int16_t>(0x9234)), EncodeSopp(0x01)};
@@ -6349,8 +6480,24 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(!materialize(), "material selection accepted a non-buffer descriptor type");
   batch_root[11] &= ~(1u << 30u);
   Check(materialize(), "restored material batch failed to materialize");
+  // Keys that start elsewhere, as behind a table that grew, need no other shader.
+  Check(snapshot.table_offsets == std::vector{specialization.buffers[root_index].indirect_mapping_offset},
+        "a table has no offset for the shader to read");
+  auto moved = specialization;
+  moved.buffers[root_index].indirect_mapping_offset += 64u;
+  const auto moved_result = ShaderRecompiler::CompileProgram(
+      ShaderRecompiler::TranslateProgram(code, options), options, moved);
   auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
+  Check(moved_result.spirv == result.spirv &&
+            ShaderRecompiler::IR::HashSpecialization(moved) ==
+                ShaderRecompiler::IR::HashSpecialization(specialization) &&
+            ShaderRecompiler::IR::ServesSpecialization(plan, specialization, moved, nullptr) &&
+            result.program.bindings.table_offset_dword + 1u == result.program.bindings.memory_offset_dword,
+        "the place of a table's keys is part of the shader");
   CheckSpirvBinaryValidates(result.spirv);
+  Check(DisassembleSpirvBinary(result.spirv).find("OpDecorate %flattened_srt Restrict") !=
+            std::string::npos,
+        "the flattened SRT is not Restrict");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
@@ -6419,6 +6566,24 @@ void TestNativeDescriptorProvenanceKeepsGpuSelection() {
     Check(indirect_reads == 1u, "GPU-selected scalar read was flattened or removed");
     CheckSpirvBinaryValidates(result.spirv);
   }
+
+  // Loads through the selected V# until the word is not zero. The load is in a function, outside any loop.
+  std::vector<uint32_t> poll(selected.begin(), selected.begin() + 7);
+  poll.insert(poll.end(), {
+      EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(2, 2, 0),
+      EncodeVop1(0x02, 16, 258), EncodeSopc(0x06, 16, 128), EncodeSopp(0x05, 0xfffbu),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 0, 0), EncodeSopp(0x01),
+  });
+  const auto polled = RecompileForTest(poll, options);
+  CheckSpirvBinaryValidates(polled.spirv);
+  poll[11] = EncodeSopp(0x00); // Without the loop.
+  const auto once = RecompileForTest(poll, options);
+  CheckSpirvBinaryValidates(once.spirv);
+  const auto once_text = DisassembleSpirvBinary(once.spirv);
+  Check(DisassembleSpirvBinary(polled.spirv).find("Volatile") != std::string::npos &&
+            once_text.find("load_indirect_buffer_32x1_coherent") != std::string::npos &&
+            once_text.find("Volatile") == std::string::npos,
+        "a load function must stay Volatile only where a caller polls");
 }
 
 void TestCfgSiblingSharedExit() {
@@ -8775,9 +8940,7 @@ void TestNewShaderRecompilerClipDisabledPosition() {
   CheckSpirvBinaryValidates(clipped_result.spirv);
   Check(SpirvInstructionOpcodeCount(regular_result.spirv, 136u) == 0u &&
             SpirvInstructionOpcodeCount(clipped_result.spirv, 133u) == 2u &&
-            SpirvInstructionOpcodeCount(clipped_result.spirv, 129u) == 2u &&
-            SpirvInstructionOpcodeCount(clipped_result.spirv, 136u) == 2u &&
-            SpirvInstructionOpcodeCount(clipped_result.spirv, 131u) == 2u,
+            SpirvInstructionOpcodeCount(clipped_result.spirv, 129u) == 2u,
         "clip-disabled position export did not convert both screen coordinates to NDC");
   Check(MakeStageStaticKey(regular) != MakeStageStaticKey(clipped),
         "clip-disabled vertex shader shared the regular shader cache key");
@@ -8787,8 +8950,57 @@ void TestNewShaderRecompilerClipDisabledPosition() {
         "disabled clip-space payload affected the shader cache key");
   auto shifted = clipped;
   shifted.clip_space.offset[0] += 1.0f;
-  Check(MakeStageStaticKey(clipped) != MakeStageStaticKey(shifted),
-        "clip-disabled viewport transform is absent from the shader cache key");
+  Check(MakeStageStaticKey(clipped) == MakeStageStaticKey(shifted) &&
+            compile(shifted).spirv == clipped_result.spirv,
+        "each viewport of clip-disabled draws got its own shader");
+  // The scale and bias of both axes are in the shader data, right before the memory offsets.
+  const auto &program = clipped_result.program;
+  const auto dword = program.bindings.clip_space_dword;
+  Check(dword == program.info.user_data_registers.size() &&
+            program.bindings.memory_offset_dword == dword + 4u &&
+            program.bindings.ShaderDataDwords() >= dword + 4u &&
+            regular_result.program.bindings.clip_space_dword == ShaderRecompiler::IR::PushData::NoStart,
+        "the viewport transform has no place in the shader data");
+}
+
+// How a sampler reads sRGB texels is up to the view that the host binds, and so is the decoding of 8
+// and 8_8 sRGB where the device has views for them: neither makes a variant.
+void TestSrgbViewsShareVariant() {
+  using namespace ShaderRecompiler::IR;
+  const uint32_t shader[] = {
+      EncodeMimg0(0x20, 0x1), EncodeMimg1(0, 0, 2, 2), // image_sample with T# s[0:7], S# s[8:11]
+      EncodeExp0(0x00, 0x1), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 12> user_data{};
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.user_data = user_data;
+  const auto specialize = [&](Prospero::BufferFormat format, bool skip_degamma) {
+    user_data = {0x1000u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 0u,
+                 DstSel(4, 5, 6, 7) | (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u)};
+    user_data[8] = skip_degamma ? 1u << 31u : 0u;
+    const auto plan = ExtractResourcePlan(ShaderRecompiler::TranslateProgram(shader, options).program);
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              specialization.images.size() == 1u && snapshot.samplers.size() == 1u,
+          "a sampled sRGB texture did not materialize");
+    return specialization;
+  };
+  using Format = Prospero::BufferFormat;
+  const auto rgba = specialize(Format::k8_8_8_8Srgb, false), skipped = specialize(Format::k8_8_8_8Srgb, true);
+  Check(rgba == skipped && HashSpecialization(rgba) == HashSpecialization(skipped),
+        "a sampler that skips degamma made a shader variant");
+  Check(g_native_srgb_views.r8 == false && g_native_srgb_views.r8g8 == false,
+        "the device has native sRGB views before anything said so");
+  Check(specialize(Format::k8Srgb, false).images[0].srgb_decode == Format::k8Srgb &&
+            specialize(Format::k8_8Srgb, false).images[0].srgb_decode == Format::k8_8Srgb &&
+            specialize(Format::k8Srgb, true).images[0].srgb_decode == Format::kInvalid,
+        "a device without sRGB views of a format has to decode it in the shader");
+  g_native_srgb_views = {.r8 = true};
+  Check(specialize(Format::k8Srgb, false) == specialize(Format::k8UNorm, false) &&
+            specialize(Format::k8_8Srgb, false).images[0].srgb_decode == Format::k8_8Srgb,
+        "a format with a native sRGB view made a shader variant, or one without it did not");
+  g_native_srgb_views = {};
 }
 
 void TestNewShaderRecompilerAuxPositionExports() {
@@ -13942,6 +14154,7 @@ int main() {
   TestShaderProgramHash();
   TestNggVertexEntryState();
   TestNewShaderRecompilerClipDisabledPosition();
+  TestSrgbViewsShareVariant();
   TestNewShaderRecompilerAuxPositionExports();
   TestNewShaderRecompilerNativeWideScalarMemoryIr();
   TestNewShaderRecompilerNativeWideBufferIr();
@@ -13971,6 +14184,8 @@ int main() {
   TestImageAddressOperands();
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
+  TestCoherentAccessMasks();
+  TestAlignedGlobalLoad();
   TestPixelLaneLds();
   TestNativeStoreCompletion();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();

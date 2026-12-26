@@ -1770,17 +1770,17 @@ void TestSpecializationHash() {
         using B = ResourceSpecialization::Buffer;
         each(&B::packed_stride), each(&B::descriptor_format), each(&B::descriptor_swizzle);
         each(&B::zero_stride_oob), each(&B::scalar_empty), each(&B::indirect_root);
-        each(&B::indirect_mapping_offset), each(&B::indirect_search_iterations);
+        each(&B::indirect_search_iterations);
       } else if constexpr (std::is_same_v<decltype(list), decltype(&ResourceSpecialization::images)>) {
         using I = ResourceSpecialization::Image;
         each(&I::numeric_class), each(&I::dimension), each(&I::mip_count);
         each(&I::conversion_format), each(&I::shader_swizzle), each(&I::srgb_decode);
-        each(&I::indirect_root), each(&I::indirect_mapping_offset);
+        each(&I::indirect_root);
         each(&I::indirect_search_iterations), each(&I::cube), each(&I::skip_degamma);
         each(&I::fmask), each(&I::heap);
       } else {
         using S = ResourceSpecialization::Sampler;
-        each(&S::indirect_root), each(&S::indirect_mapping_offset);
+        each(&S::indirect_root);
         each(&S::indirect_search_iterations), each(&S::force_unnormalized);
       }
     }
@@ -1793,6 +1793,14 @@ void TestSpecializationHash() {
   differs("sampler count", [](auto &other) { other.samplers.clear(); });
   std::ranges::sort(hashes);
   Check(std::ranges::adjacent_find(hashes) == hashes.end(), "two variants have the same hash");
+
+  // The shader reads at run time where the keys of its tables start.
+  auto moved = base;
+  for (auto &buffer : moved.buffers) buffer.indirect_mapping_offset += 7u;
+  for (auto &image : moved.images) image.indirect_mapping_offset += 8u;
+  for (auto &sampler : moved.samplers) sampler.indirect_mapping_offset += 9u;
+  Check(moved != base && HashSpecialization(moved) == HashSpecialization(base),
+        "the place of a table's keys made another variant");
 
   // Padding is not part of a variant.
   auto copy = base;
@@ -1881,8 +1889,8 @@ void TestEmptyBufferSharesModule() {
   Check(live_inputs == inputs(BufferDescriptor(16u, 9u), BufferDescriptor(32u, 1u), 2u) &&
             live_inputs != inputs(null, BufferDescriptor(32u, 4u), 2u) &&
             live_inputs != inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 0u), 2u) &&
-            live_inputs != inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 4u), 3u),
-        "the inputs of a search missed an empty buffer or the table size");
+            live_inputs == inputs(BufferDescriptor(8u, 4u), BufferDescriptor(32u, 4u), 3u),
+        "the inputs of a search missed an empty buffer or depend on the table size");
   FitSnapshot(two, merged, seen, zero_stride);
   Check(zero_stride.buffers == snapshot.buffers, "a zero-stride buffer stayed bound");
   // Writes would reach a bound buffer, and scalar reads ignore the stride.
@@ -1980,9 +1988,10 @@ void TestTableCapacitySharesModule() {
   auto buffers = small_snapshot.buffers;
   buffers.resize(large.buffers.size(), {.dword_count = 4u});
   Check(snapshot.buffers == buffers, "unused table entries are not null descriptors");
-  // Every table keeps its live count and keys at the place the module reads them from.
-  Check(snapshot.flattened_srt == std::vector<uint32_t>{77u, 2u, 1u, 2u, 0u, 0u, 0u, 1u, 501u, 1u, 601u},
-        "tables moved to the wrong place");
+  // The keys stay where they are, and the shader is told where that is.
+  Check(snapshot.flattened_srt == small_snapshot.flattened_srt &&
+            snapshot.table_offsets == std::vector<uint32_t>{1u, 4u, 6u},
+        "the shader looks for tables in the wrong place");
 
   auto other = large;
   other.buffers.back().packed_stride = 8u;
@@ -1999,7 +2008,7 @@ void TestTableCapacitySharesModule() {
   Check(!ServesSpecialization(plan, other, small, &small_snapshot), "the key search changed");
   other = large;
   other.images[0].indirect_mapping_offset = 3u;
-  Check(!ServesSpecialization(plan, other, small, &small_snapshot), "tables overlapped");
+  Check(ServesSpecialization(plan, other, small, &small_snapshot), "the place of the keys mattered");
 
   // Merging leaves room for the variants it was made from and the next larger ones.
   auto merged = small;
@@ -2013,9 +2022,9 @@ void TestTableCapacitySharesModule() {
         "a merged table does not serve its growth");
   FitSnapshot(plan, merged, next, next_snapshot);
   const auto &flat = next_snapshot.flattened_srt;
-  const auto image = merged.images[0].indirect_mapping_offset;
-  const auto sampler = merged.samplers[0].indirect_mapping_offset;
-  Check(next_snapshot.buffers.size() == 17u && flat[1] == 9u && flat[10] == 9u && flat[11] == 0u &&
+  Check(next_snapshot.table_offsets.size() == 3u, "a table has no place");
+  const auto image = next_snapshot.table_offsets[1], sampler = next_snapshot.table_offsets[2];
+  Check(next_snapshot.buffers.size() == 17u && next_snapshot.table_offsets[0] == 1u && flat[1] == 9u && flat[10] == 9u &&
             flat[image] == 1u && flat[image + 1u] == 501u && flat[sampler] == 1u && flat[sampler + 1u] == 601u,
         "a grown table lost its keys");
 }
@@ -2063,7 +2072,7 @@ void TestSearchedImageTablesShareModule() {
     // Search as the shader does, with the merged module's steps.
     for (uint32_t root = 0; root < 2u; ++root) {
       const auto &flat = snapshot->flattened_srt;
-      const auto base = merged.images[root].indirect_mapping_offset;
+      const auto base = snapshot->table_offsets.at(root);
       const auto old = wanted->images[root].indirect_root == root
                            ? before.flattened_srt[wanted->images[root].indirect_mapping_offset] : 0u;
       Check(flat[base] == old, "a table lost its count");
@@ -2134,7 +2143,8 @@ void TestMixedTablesShareModule() {
         std::vector<uint32_t> table{root};
         for (uint32_t i = 2; i < module.images.size(); ++i)
           if (module.images[i].indirect_root == root) table.push_back(i);
-        const auto offset = module.images[root].indirect_mapping_offset;
+        const auto offset = snapshot.table_offsets.empty() ? module.images[root].indirect_mapping_offset
+                                                           : snapshot.table_offsets.at(root);
         for (uint32_t key = 0; key < snapshot.flattened_srt[offset]; ++key) {
           const auto image = table.at(snapshot.flattened_srt[offset + (key + 1u) * (steps == 0u ? 1u : 2u)]);
           result.push_back({static_cast<uint32_t>(module.images[image].numeric_class),
@@ -2251,13 +2261,14 @@ void TestMaterialTablesShareModule() {
   // What each key selects, searched as the shader does.
   const auto read = [](const ResourceSpecialization &module, const ResourceSnapshot &snapshot, uint32_t keys) {
     std::vector<uint32_t> result;
-    const auto select = [&](const auto &resources, const auto &descriptors, uint32_t root) {
+    const auto select = [&](const auto &resources, const auto &descriptors, uint32_t root, uint32_t place) {
       Check(resources.size() == descriptors.size(), "a descriptor is missing");
       std::vector<uint32_t> table{root};
       for (uint32_t i = 0; i < resources.size(); ++i)
         if (i != root && resources[i].indirect_root == root) table.push_back(i);
       const auto &flat = snapshot.flattened_srt;
-      const auto base = resources[root].indirect_mapping_offset;
+      const auto base = snapshot.table_offsets.empty() ? resources[root].indirect_mapping_offset
+                                                       : snapshot.table_offsets.at(place);
       for (uint32_t key = 0; key < keys; ++key) {
         uint32_t ordinal = 0u, low = 0u, high = resources[root].indirect_root == root ? flat.at(base) : 0u;
         for (uint32_t step = 0; step < resources[root].indirect_search_iterations && low < high; ++step) {
@@ -2270,9 +2281,9 @@ void TestMaterialTablesShareModule() {
         result.push_back(descriptors.at(table.at(ordinal)).dwords[0]);
       }
     };
-    select(module.images, snapshot.images, 0u);
-    select(module.images, snapshot.images, 1u);
-    select(module.samplers, snapshot.samplers, 0u);
+    select(module.images, snapshot.images, 0u, 0u);
+    select(module.images, snapshot.images, 1u, 1u);
+    select(module.samplers, snapshot.samplers, 0u, 2u);
     return result;
   };
   constexpr std::array<uint32_t, 5> keys{3u, 20u, 90u, 60u, 5u};
@@ -2358,7 +2369,8 @@ void TestEitherDimensionSharesModule() {
     const auto &wanted = is_volume ? volume : flat;
     Check(ServesSpecialization(plan, merged, wanted, &snapshot), "a dimension needed its own module");
     FitSnapshot(plan, merged, wanted, snapshot);
-    const auto offset = merged.images[0].indirect_mapping_offset;
+    Check(snapshot.table_offsets.size() == 1u, "the word that says which dimension to read has no place");
+    const auto offset = snapshot.table_offsets[0];
     const DescriptorValue null{.dword_count = 8u};
     Check(offset == 1u && snapshot.flattened_srt[0] == 77u && snapshot.flattened_srt[offset] == (is_volume ? 1u : 0u) &&
               snapshot.images.size() == 3u && snapshot.images[1].dwords[0] == 9u &&
@@ -2420,7 +2432,7 @@ void TestHeapBesideMixedTable() {
   Check(ServesSpecialization(plan, merged, second, &snapshots[1]), "a table beside a heap needed its own module");
   FitSnapshot(plan, merged, second, snapshots[1]);
   const auto &flat = snapshots[1].flattened_srt;
-  const auto heap = merged.images[0].indirect_mapping_offset, table = merged.images[1].indirect_mapping_offset;
+  const auto heap = snapshots[1].table_offsets.at(0), table = snapshots[1].table_offsets.at(1);
   Check(flat[heap] == 40000u && flat[heap + 1u] == 0x20000000u && flat[heap + 2u] == 0x7fu, "a heap's slot words changed");
   std::vector<uint32_t> children;
   for (uint32_t i = 2; i < merged.images.size(); ++i)

@@ -327,6 +327,13 @@ private:
 	void                      DeleteImage(ImageId id, bool retire = false);
 	void FreeImage(ImageId id, std::source_location from = std::source_location::current());
 	void                      TouchImage(Image& image);
+	// Textures of the guest's memory that no frame used for a while stay in a list of their own until
+	// they take too much together.
+	[[nodiscard]] static uint64_t KeptSize(const Image& image) noexcept;
+	void                      KeepTexture(ImageId id, Image& image);
+	void                      ParkImage(Image& image);
+	void                      UnparkImage(ImageId id, Image& image);
+	void                      TrimKeptTextures();
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
 	void                      UntrackImageHead(ImageId id);
@@ -419,6 +426,8 @@ private:
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
+	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_kept_textures; // Not in m_lru_cache.
+	uint64_t m_kept_bytes = 0, m_max_kept_bytes = 512ull << 20u;
 	uint64_t m_lru_uses = 0, m_lru_moves = 0; // Since the last statistics.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.

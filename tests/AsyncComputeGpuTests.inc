@@ -49,7 +49,18 @@
       return code;
     };
 
+    // As in the game: other threads prepare runs of dispatches.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+    setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
     RenderContext context(m_runtime_context);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s("KYTY_READ_AHEAD", "");
+#else
+    unsetenv("KYTY_READ_AHEAD");
+#endif
     context.InitializeGpu(nullptr);
     auto &gpu = context.GetGpu();
     auto &scheduler = context.GetCommandScheduler();
@@ -333,6 +344,107 @@
               "going on with a stopped list was counted as a held signal");
       check(15, 100, "dispatch before a store");
     }
+    {
+      // Pages that shaders missed are reported in every frame, also while the compute queue is busy.
+      const auto missed = slot(40);
+      volatile u32 done = 0;
+      store(1, 30);
+      List list;
+      dispatch(list, cloth, 1, 2);
+      release(list, &done, 1);
+      gpu.SendCommandSync([&] {
+        scheduler.EndRendering();
+        scheduler.Current().Handle().fillBuffer(cache.GetFaultBuffer()->Handle(),
+                                                BufferCache::PageIndex(missed) / 32 * 4, 4,
+                                                1u << (BufferCache::PageIndex(missed) % 32));
+        scheduler.Flush();
+      });
+      const auto recorded = stats.async_dispatches.load();
+      close();
+      gpu.SubmitCompute(queue, list);
+      while (async && stats.async_dispatches.load() == recorded) std::this_thread::yield();
+      bool before = true;
+      gpu.SendCommandSync([&] {
+        before = cache.IsRegionRegistered(missed, 4);
+        context.PrepareBda();
+        context.RunGarbageCollector();
+        scheduler.Flush();
+      });
+      open();
+      Require(name, "missed page label", reaches(done, 1, Long), "a label was lost");
+      finish();
+      bool after = false;
+      gpu.SendCommandSync([&] { after = cache.IsRegionRegistered(missed, 4); });
+      Require(name, "missed page", !before && after,
+              "a page that a shader missed was not reported beside the compute queue");
+    }
+    {
+      // Two guest queues with such dispatches: the labels of each keep their order.
+      volatile u32 label = 0, other = 0;
+      store(1, 60);
+      store(4, 80);
+      List first, second, third;
+      dispatch(first, cloth, 1, 2);
+      release(first, &label, 1);
+      dispatch(second, cloth, 4, 5);
+      release(second, &other, 1);
+      release(third, &label, 2);
+      close();
+      gpu.SubmitCompute(queue, first);
+      gpu.SendCommandSync([] {});
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      gpu.SubmitCompute(queue + 1, second);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      gpu.SubmitCompute(queue, third);
+      if (async) {
+        Require(name, "label order", !reaches(label, 2, Short) && label == 0,
+                "a label overtook the dispatches before it");
+      }
+      open();
+      Require(name, "second queue label", reaches(other, 1, Long), "a label was lost");
+      finish();
+      Require(name, "last label", label == 2, "an older label was stored last");
+      check(2, 70, "first queue");
+      check(5, 90, "second queue");
+    }
+    bool cut = false;
+    for (u32 round = 0; round < 20 && !cut; ++round) {
+      // The submission that CountWork makes right after a run of noted dispatches does not take over
+      // what they write: a reader still waits for the compute queue.
+      volatile u32 returned = 0;
+      store(1, 110 + round);
+      finish();
+      const auto recorded = stats.async_dispatches.load();
+      const auto noted = stats.dispatches_noted.load();
+      const auto submits = stats.idle_submits.load();
+      List list;
+      // Opening the compute buffer submits behind the first. The card has done that once the pipeline of the
+      // second, a new shader, is built, so CountWork submits behind the 16 from there on. Only the last one
+      // writes what is read. A busy card may not be that far, then another round tries it.
+      constexpr u32 Dispatches = 17;
+      dispatch(list, cloth, 1, 2);
+      dispatch(list, place(adds(11 + round), true), 1, 3);
+      for (u32 i = 2; i < Dispatches; ++i) dispatch(list, cloth, 1, i + 1 == Dispatches ? 6 : 2);
+      dispatch(list, cloth, 1, 2, 0); // Without groups it is not noted, and ends the run.
+      close();
+      gpu.SubmitCompute(queue, list);
+      while (async && stats.async_dispatches.load() < recorded + Dispatches) std::this_thread::yield();
+      u32 value = 0;
+      std::jthread reader([&] {
+        gpu.WaitForIdle();
+        value = read(6);
+        returned = 1;
+      });
+      if (async) {
+        Require(name, "readback after a run", !reaches(returned, 1, Short),
+                "a readback did not wait for noted dispatches of the compute queue");
+      }
+      open();
+      reader.join();
+      cut = stats.dispatches_noted.load() != noted && stats.idle_submits.load() != submits;
+      Require(name, "readback of a run", value == 120 + round, "a readback missed the write: " + std::to_string(value));
+    }
+    Require(name, "noted run", !async || cut, "nothing was submitted right behind a run in 20 rounds");
     {
       // Both queues in turn, handed over at once, with the CPU's bytes changing in between.
       constexpr u32 Rounds = 200;

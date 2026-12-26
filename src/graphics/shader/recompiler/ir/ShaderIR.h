@@ -541,6 +541,10 @@ struct Bindings {
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
+	// Of a stage that converts window coordinates to clip space (CLIP_DISABLE): scale and bias of x,
+	// then of y.
+	uint32_t clip_space_dword      = PushData::NoStart;
+	uint32_t table_offset_dword    = PushData::NoStart; // ResourceSnapshot::table_offsets.
 	uint32_t memory_offset_dword = 0;
 	uint32_t runtime_strides     = 0; // Bound buffers with BufferResource::RuntimeStride.
 
@@ -716,6 +720,19 @@ struct ResourceBlock {
 	std::vector<uint32_t> images;
 	std::vector<uint32_t> srt_reads;
 };
+
+// Calls each with the root of every indirect table of a ShaderInfo or ResourceSpecialization, in the
+// order of ResourceSnapshot::table_offsets.
+template <typename Resources, typename Each> void ForEachTable(Resources& resources, Each&& each) {
+	const auto visit = [&](auto& list) {
+		for (uint32_t i = 0; i < list.size(); ++i) {
+			if (list[i].indirect_root == i) each(list[i]);
+		}
+	};
+	visit(resources.buffers);
+	visit(resources.images);
+	visit(resources.samplers);
+}
 
 // Stable shader metadata consumed by the renderer after native IR has been discarded.
 struct CompiledShaderInfo {

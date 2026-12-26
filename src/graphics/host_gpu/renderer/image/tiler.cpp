@@ -384,7 +384,9 @@ TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer inpu
 	EXIT_IF(size == 0);
 	m_scratch_idle = 0;
 	size = Common::AlignUp(size, 4);
-	auto& buffer = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0];
+	const auto index  = m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0;
+	auto&      buffer = m_scratch[index];
+	m_scratch_used[index] = std::max(m_scratch_used[index], size);
 	if (!buffer || buffer->Size() < size) {
 		if (buffer) {
 			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
@@ -400,11 +402,21 @@ uint64_t TileManager::EndFrame() {
 	constexpr uint32_t IdleFrames = 60;
 	uint64_t           bytes      = 0;
 	const bool         release    = ++m_scratch_idle >= IdleFrames && m_scheduler.Active();
-	for (auto& buffer: m_scratch) {
-		if (buffer && release) {
+	// Some scratch is used in every frame, so one large image would keep up to 373 MB for good.
+	constexpr uint32_t ShrinkFrames = 300;
+	constexpr uint64_t SmallScratch = 16ull << 20u;
+	const bool         shrink       = ++m_scratch_frames >= ShrinkFrames && m_scheduler.Active();
+	for (size_t i = 0; i < m_scratch.size(); i++) {
+		auto& buffer = m_scratch[i];
+		if (buffer && (release || (shrink && buffer->Size() > SmallScratch &&
+		                           m_scratch_used[i] < buffer->Size() / 2))) {
 			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
 		}
 		bytes += buffer ? buffer->Size() : 0;
+	}
+	if (shrink) {
+		m_scratch_frames = 0;
+		m_scratch_used   = {};
 	}
 	return bytes;
 }

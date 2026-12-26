@@ -712,7 +712,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		ctx.Fail(inst, "has no indirect image runtime mapping");
 	}
 	if (image.heap) {
-		const auto entry = EmitImageHeapEntry(state, key, image.indirect_mapping_offset);
+		const auto entry = EmitImageHeapEntry(state, key, EmitTableOffset(state, &image));
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
 		// One kind leaves every slot word a bare element.
 		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
@@ -727,8 +727,8 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		                       kinds, result_type, EmitKind);
 	}
 	const auto selected = either
-	    ? LoadFlattenedSrt(state, ConstantU32(state, image.indirect_mapping_offset))
-	    : EmitIndirectResourceIndex(state, key, image.indirect_mapping_offset,
+	    ? LoadFlattenedSrt(state, EmitTableOffset(state, &image))
+	    : EmitIndirectResourceIndex(state, key, EmitTableOffset(state, &image),
 	                                image.indirect_search_iterations, 0u);
 	const auto SameType = [&](uint32_t lhs, uint32_t rhs) {
 		const auto& first = state.program.info.images[lhs];
@@ -875,7 +875,7 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			auto selected = ctx.Def(handle->Arg(0));
 			if (samplers[index].indirect_root != IR::SamplerResource::NoIndirectSampler)
 				selected = EmitIndirectResourceIndex(state, selected,
-				    samplers[index].indirect_mapping_offset,
+				    EmitTableOffset(state, &samplers.at(samplers[index].indirect_root)),
 				    samplers[index].indirect_search_iterations, 0u);
 			array_index = SamplerArrayIndex(state, selected, candidates);
 		}
