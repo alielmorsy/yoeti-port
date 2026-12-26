@@ -498,8 +498,58 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	EXPECT_FALSE(bright(MIDDLE - 40)) << "where the square has left";
 	EXPECT_FALSE(bright(MIDDLE + SIDE + 40)) << "where the square has not arrived";
 
+	// A panned scene behind a sign that stands still, as a game's UI does. Tells how far the generated
+	// picture is from the right one in both, for motion vectors that are zero, right or not a number.
+	constexpr uint32_t PAN = 32, SIGN_LEFT = 1000, SIGN_TOP = 300, SIGN_SIDE = 256;
+	const auto         scene = [](uint32_t x, uint32_t y) {
+		const uint32_t cell = ((x / 24u) * 2654435761u) ^ ((y / 24u) * 2246822519u);
+		return 200u + ((cell >> 13u) & 0x1ffu);
+	};
+	const auto on_sign = [](uint32_t x, uint32_t y) {
+		return x - SIGN_LEFT < SIGN_SIDE && y - SIGN_TOP < SIGN_SIDE;
+	};
+	const auto look = [&](uint32_t x, uint32_t y, uint32_t shift) {
+		if (on_sign(x, y)) return ((x / 8u ^ y / 16u) & 1u) != 0 ? 1000u : 40u;
+		return scene(x + shift, y);
+	};
+	uint64_t next_id = 3;
+	for (const auto& [kind, vector]: {std::pair {"zero", 0u}, std::pair {"right", 0x2200u}, std::pair {"NaN", 0x7e007e00u}}) {
+		for (uint32_t i = 0; i < 4; ++i) {
+			const auto& color = colors[i % 2];
+			for (uint32_t y = 0; y < HEIGHT; ++y) {
+				for (uint32_t x = 0; x < WIDTH; ++x) {
+					pixels[y * WIDTH + x] = 0xc0000000u | look(x, y, i * PAN) * 0x100401u;
+				}
+			}
+			run([&](vk::CommandBuffer command) {
+				to_general(command, color);
+				const auto copy = region(color);
+				command.copyBufferToImage(staging, color.image, vk::ImageLayout::eGeneral, 1, &copy);
+			});
+			fill(depths[i % 2], 0, 0x3c23d70au, 0x3c23d70au);
+			fill(motions[i % 2], 0, vector, vector);
+			(void)picture(next_id++, i % 2, i == 0);
+		}
+		run([&](vk::CommandBuffer command) {
+			const auto copy = region(output);
+			command.copyImageToBuffer(output.image, vk::ImageLayout::eGeneral, staging, 1, &copy);
+		});
+		double   errors_in[2] {};
+		uint64_t count[2] {};
+		for (uint32_t y = 200; y < 700; ++y) {
+			for (uint32_t x = 700; x < 1600; ++x) {
+				const auto is   = static_cast<int>(pixels[y * WIDTH + x] & 0x3ffu);
+				const auto part = on_sign(x, y) ? 1 : 0;
+				errors_in[part] += std::abs(is - static_cast<int>(look(x, y, 3 * PAN - PAN / 2)));
+				count[part]++;
+			}
+		}
+		std::printf("motion %s: mean error of 1023 in the scene %.1f, on the sign %.1f\n", kind,
+		            errors_in[0] / static_cast<double>(count[0]), errors_in[1] / static_cast<double>(count[1]));
+	}
+
 	std::vector<double> costs;
-	for (uint64_t id = 3; id < 23; ++id) {
+	for (uint64_t id = next_id; id < next_id + 20; ++id) {
 		costs.push_back(picture(id, id % 2, false));
 	}
 	std::ranges::sort(costs);

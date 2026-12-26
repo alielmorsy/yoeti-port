@@ -109,11 +109,12 @@ inline const bool g_snorm_image_clears = [] {
 }();
 
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
-// of being detiled and loaded whole. KYTY_IMAGE_FILLS=0 loads it; 2 also compares the memory with the
-// fill and counts what differs. Not constant for the tests.
+// of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 and unset load it, 1 clears, 2 also compares
+// the memory with the fill and counts what differs. Off, as the UI of Ghost of Yotei flickers with it.
+// Not constant for the tests.
 inline int g_image_fills = [] {
 	const char* value = std::getenv("KYTY_IMAGE_FILLS");
-	return value == nullptr ? 1 : std::atoi(value);
+	return value == nullptr ? 0 : std::atoi(value);
 }();
 
 // Skip the pre-copy SyncAll barrier in CopyWordsToStream when the command buffer is already synced

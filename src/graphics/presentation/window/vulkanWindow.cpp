@@ -1197,6 +1197,8 @@ void WindowContext::CreateVulkan() {
 			render_context->WarmUpShaders(stop);
 			warmup_done.store(true, std::memory_order_release);
 		});
+		// SDL reports a controller that is already on once, during the warm-up: it is for Run().
+		std::vector<SDL_Event> controllers;
 		while (!warmup_done.load(std::memory_order_acquire)) {
 			SDL_Event event {};
 			while (SDL_PollEvent(&event)) {
@@ -1209,6 +1211,10 @@ void WindowContext::CreateVulkan() {
 				} else if (event.type >= SDL_EVENT_WINDOW_FIRST &&
 				           event.type <= SDL_EVENT_WINDOW_LAST) {
 					ProcessWindowEvent(event.window);
+				} else if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
+				           event.type == SDL_EVENT_GAMEPAD_REMOVED ||
+				           event.type == SDL_EVENT_GAMEPAD_REMAPPED) {
+					controllers.push_back(event);
 				}
 			}
 			presenter->PresentOverlayOnly();
@@ -1217,6 +1223,9 @@ void WindowContext::CreateVulkan() {
 			}
 		}
 		warmup_thread.join();
+		for (auto& event: controllers) {
+			SDL_PushEvent(&event);
+		}
 		SetShaderWarmUpActive(false, 0);
 	}
 	Vr::OpenXrStartSession(graphic_ctx);
