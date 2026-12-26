@@ -4,8 +4,8 @@ using System.Text.Json.Nodes;
 
 namespace Yotei;
 
-/// One file from game_patches. Fault: why it can never be used, or null.
-public sealed record GamePatch(string File, string Title, string Text, JsonObject? Body, string? Fault);
+/// One file from game_patches. Fault: why it can never be used, or null. Picture: it changes what the Picture page sets.
+public sealed record GamePatch(string File, string Title, string Text, JsonObject? Body, string? Fault, bool Picture = false);
 
 /// The player's extra game patches, and one file out of them and the launcher's own.
 public static class Patches
@@ -19,6 +19,10 @@ public static class Patches
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new(Path.GetFileName(f), Path.GetFileName(f), "", null, e.Message); }
         }).ToArray();
 
+    // Every place the Picture page can write to, with any choice. Size, frame limit and detail have one switch, not two.
+    static readonly List<Write> OfPicture = Writes(Logic.BuildPatch(new Settings { Output = "1920x1080", Fps = 60, Detail = "low" }))!;
+    static bool Meet(Write a, Write b) => a.From < b.To && b.From < a.To;
+
     public static GamePatch Read(string file, string text)
     {
         var body = Config.Parse(text);
@@ -31,7 +35,7 @@ public static class Patches
             : Of("id") != Logic.TitleId || !Of("process").Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ? "This patch is for another game."
             : Of("version") != Logic.GameVersion ? $"This patch is for version {Of("version")} of the game."
             : writes.Count == 0 ? "Nothing in this file is turned on." : null;
-        return new(file, title, named && mods.Length > 0 ? $"{file}: {string.Join(", ", mods)}" : file, body, fault);
+        return new(file, title, named && mods.Length > 0 ? $"{file}: {string.Join(", ", mods)}" : file, body, fault, fault == null && Writes(body!)!.Any(w => OfPicture.Any(o => Meet(w, o))));
     }
 
     static IEnumerable<JsonObject> Mods(JsonObject body) => (body["mods"] as JsonArray ?? []).OfType<JsonObject>().Where(m => m["enabled"]?.GetValueKind() != JsonValueKind.False);
@@ -66,8 +70,9 @@ public static class Patches
         foreach (var file in files.OrderBy(f => !s.Patches.Contains(f.File)))
         {
             if (file.Fault != null) { refused[file.File] = file.Fault; continue; }
+            if (file.Picture) { refused[file.File] = "Not used: the Picture page sets this."; continue; }
             var writes = Writes(file.Body!)!;
-            if (taken.FirstOrDefault(t => writes.Any(w => w.From < t.Write.To && t.Write.From < w.To)) is { Write: not null } hit)
+            if (taken.FirstOrDefault(t => writes.Any(w => Meet(w, t.Write))) is { Write: not null } hit)
             {
                 refused[file.File] = $"Not used: it changes the same place in the game as “{hit.Write.Mod}”, set by {hit.By}.";
                 continue;

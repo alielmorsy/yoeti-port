@@ -40,7 +40,7 @@ public partial class SystemPage : Page
             known = M.Info;
             Versions.ItemsSource = known.Exes.Select(x => new Choice(x.Name, x.Label)).Prepend(new("", "Always the newest")).ToArray();
             Cards.ItemsSource = known.Gpus.Select((name, i) => new Choice(i, $"{i}: {name}")).Prepend(new(-1, "Automatic")).ToArray();
-            MakePatches(known.Patches);
+            MakePatches(known.Patches.Where(p => !p.Picture).ToArray());
         }
         var refused = M.Refused;
         foreach (var (file, (row, box)) in patches)
@@ -149,7 +149,7 @@ public sealed partial class Model
         get
         {
             var refused = Refused;
-            var lost = Info.Patches.Where(p => S.Patches.Contains(p.File) && refused.ContainsKey(p.File)).Select(p => $"“{p.Title}”").ToArray();
+            var lost = Info.Patches.Where(p => !p.Picture && S.Patches.Contains(p.File) && refused.ContainsKey(p.File)).Select(p => $"“{p.Title}”").ToArray();
             return lost.Length == 0 ? null : $"Without your game patch {string.Join(" and ", lost)}: it does not fit the present settings. System says why.";
         }
     }

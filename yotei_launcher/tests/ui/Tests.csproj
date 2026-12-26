@@ -11,5 +11,6 @@
   <ItemGroup>
     <PackageReference Include="Avalonia.Headless" Version="11.3.23" />
     <ProjectReference Include="../../src/YoteiLauncher.csproj" />
+    <None Include="../../../game_patches/*.json" LinkBase="game_patches" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

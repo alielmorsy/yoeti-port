@@ -82,6 +82,42 @@ static class ClickTests
         w.Close();
     }
 
+    // Every long page can be scrolled to its end, with the wheel anywhere on it and with the bar.
+    static void Scrolling()
+    {
+        var patches = Directory.CreateDirectory(Path.Combine(Emulator.Root, "game_patches")).FullName;
+        foreach (var f in Directory.GetFiles(patches)) File.Delete(f);
+        File.WriteAllText(Path.Combine(patches, "size.json"), LogicTests.PatchFile("Render at 1280x720", "D5E33C", "0011"));
+        for (var i = 0; i < 11; i++) File.WriteAllText(Path.Combine(patches, $"p{i}.json"), LogicTests.PatchFile("Patch " + i, "10" + i.ToString("X") + "0", "0011"));
+        foreach (var (width, height) in new[] { (1280, 800), (1040, 680) })
+            foreach (var page in new[] { "system", "picture" })
+            {
+                var w = Tests.Open(width, height);
+                w.Show(page, null);
+                Tests.Settle(w, 300);
+                if (page == "system") Yes(w.GetVisualDescendants().OfType<Row>().Count(r => r.Title.StartsWith("Patch ")) == 11 && !w.GetVisualDescendants().OfType<Row>().Any(r => r.Title == "Render at 1280x720"), "a patch for the render size is not listed");
+                var main = w.GetVisualDescendants().OfType<ScrollViewer>().First(v => v.Name == "Main");
+                double End() => main.Extent.Height - main.Viewport.Height;
+                foreach (var x in new[] { 60.0, main.Bounds.Width / 2, main.Bounds.Width - 80 })
+                {
+                    main.Offset = default;
+                    for (var i = 0; i < 25; i++) { w.MouseWheel(new(x, height / 2), new(0, -4)); Tests.Settle(w, 5); }
+                    Yes(main.Offset.Y > End() - 2, $"{page} {width}: the wheel at x {x:0} stops at {main.Offset.Y:0} of {End():0}");
+                }
+                main.Offset = default;
+                Tests.Settle(w, 100);
+                var thumb = main.GetVisualDescendants().OfType<Avalonia.Controls.Primitives.ScrollBar>().First(b => b.Orientation == Avalonia.Layout.Orientation.Vertical && b.IsEffectivelyVisible && b.TemplatedParent == main).GetVisualDescendants().OfType<Avalonia.Controls.Primitives.Thumb>().First();
+                var at = thumb.TranslatePoint(new(thumb.Bounds.Width / 2, thumb.Bounds.Height / 2), w)!.Value;
+                w.MouseMove(at); w.MouseDown(at, MouseButton.Left);
+                for (var y = at.Y; y < height + 100; y += 3) { w.MouseMove(new(at.X, y)); Tests.Settle(w, 1); }
+                w.MouseUp(new(at.X, height + 100), MouseButton.Left);
+                Tests.Settle(w, 100);
+                Yes(main.Offset.Y > End() - 2, $"{page} {width}: dragging the bar stops at {main.Offset.Y:0} of {End():0}, thumb {thumb.Bounds} at {at}");
+                w.Close();
+            }
+        foreach (var f in Directory.GetFiles(patches)) File.Delete(f);
+    }
+
     // A game that is put there or chosen while the launcher is open shows its picture at once.
     static void PictureAtOnce()
     {
@@ -159,6 +195,7 @@ static class ClickTests
         window.Close();
         Yes(Config.Read(Config.Parse(File.ReadAllText(Emulator.ConfigFile))!).Hdr == model.S.Hdr, "a change right before closing is saved");
         SystemPage();
+        Scrolling();
         PictureAtOnce();
         CopyAndBringBack();
         Console.WriteLine("clicks OK");

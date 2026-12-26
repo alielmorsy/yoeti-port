@@ -98,8 +98,8 @@
   </Style>
   <Style Selector="ScrollBar:vertical /template/ Thumb">
     <Setter Property="Background" Value="{DynamicResource Line}"/>
+    <!-- No Margin here: a thumb loses it from every move of the mouse, and slow dragging then does nothing. -->
     <Setter Property="CornerRadius" Value="4"/>
-    <Setter Property="Margin" Value="2,4"/>
   </Style>
   <Style Selector="ScrollBar:vertical /template/ Thumb:pointerover">
     <Setter Property="Background" Value="{DynamicResource Edge}"/>

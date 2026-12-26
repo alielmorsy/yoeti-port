@@ -151,10 +151,12 @@ static class LogicTests
         var some = With(x => x.Patches = ["c.json", "b.json", "a.json", "own.json", "gone.json"]);
         Same(string.Join(",", Names(some).Except(Names(none))), "Less fog,Next to it", "merged");
         var (_, refused) = Patches.Combine(some, files);
-        Yes(refused["b.json"].Contains("“Less fog”") && refused["own.json"].Contains("Lock render size"), "the reason is said");
-        // One that fits until a setting of the launcher needs the same place.
+        Yes(refused["b.json"].Contains("“Less fog”") && refused["own.json"].Contains("Picture page"), "the reason is said");
+        // The files of the package all set size or detail, for use without the launcher.
+        foreach (var p in Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches"))) Yes(p is { Fault: null, Picture: true }, p.File + ": " + p.Fault);
+        Yes(Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches")).Length > 0, "the package's patches");
         GamePatch[] lod = [Patches.Read("l.json", PatchFile("Lod", "1F9BFC4", "00000000"))];
-        Yes(Patches.Combine(none, lod).Refused.Count == 0 && Patches.Combine(With(x => x.Detail = "low"), lod).Refused.Count == 1, "depends on the settings");
+        Yes(lod[0].Picture && Patches.Combine(none, lod).Refused.Count == 1 && !files[0].Picture, "what the Picture page sets is never a patch too");
     }
 
     public static void Run()

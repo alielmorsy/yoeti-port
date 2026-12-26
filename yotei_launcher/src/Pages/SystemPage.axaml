@@ -90,7 +90,7 @@
     </Border>
 
     <TextBlock Classes="h2" Text="Game patches"/>
-    <TextBlock Classes="lead" Text="Extra changes to the game, from the folder game_patches. They count from the next start." Margin="0,0,0,4"/>
+    <TextBlock Classes="lead" Text="Extra changes to the game, from the folder game_patches. They count from the next start. Resolution, render size, frame limit and world detail are set under Picture, so files for those are not listed." Margin="0,0,0,4"/>
     <Border Classes="group"><StackPanel x:Name="PatchRows"/></Border>
 
     <TextBlock Classes="h2" Text="Technical"/>
