@@ -11,7 +11,7 @@
 
 namespace Libs::Graphics {
 
-static vk::Semaphore CreateTimeline(vk::Device device) {
+vk::Semaphore CreateTimeline(vk::Device device) {
 	vk::SemaphoreTypeCreateInfo type_info {};
 	type_info.semaphoreType = vk::SemaphoreType::eTimeline;
 	type_info.initialValue  = 0;

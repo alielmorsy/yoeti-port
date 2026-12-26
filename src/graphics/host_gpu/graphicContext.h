@@ -7,9 +7,12 @@
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <vk_mem_alloc.h>
@@ -84,6 +87,10 @@ struct GraphicContext {
 	bool                               sparse_buffers_enabled = false;
 	// Finest levels of large compressed textures that get no memory. 0 without sparse images.
 	uint32_t                           skipped_texture_levels = 0;
+	// Counts the binds of memory to such textures, and the semaphore signaled with the number of each.
+	// The first submission of a scheduler after a bind waits for it, see CommandScheduler::Submit.
+	std::atomic<uint64_t>              texture_binds {0};
+	vk::Semaphore                      texture_bind_semaphore = nullptr; // Set before the first is counted.
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -179,14 +186,48 @@ struct GraphicContext {
 	[[nodiscard]] bool     CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
 	                                            VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
+	// Destroys a buffer the GPU is done with, as DeleteImage does. The driver takes long to free memory,
+	// so another thread does it, and the caller waits only while too much is left to free.
+	// KYTY_FREE_THREAD=0: the caller waits for it every time.
+	void                   DeleteBuffer(vk::Buffer buffer, VmaAllocation allocation);
+	// Until all that was deleted is freed.
+	void                   WaitForFrees();
+	// Before `size` bytes of the card are allocated that must not end up in system memory: over its
+	// budget Windows moves memory there instead of failing, so what is being freed has to go first.
+	void                   WaitForRoom(uint64_t size);
+	// The result of `allocate`, which runs again after the frees if it fails.
+	template <typename Function>
+	[[nodiscard]] vk::Result Allocate(Function&& allocate) {
+		auto result = allocate();
+		if (result != VK_SUCCESS) [[unlikely]] {
+			WaitForFrees();
+			result = allocate();
+		}
+		return static_cast<vk::Result>(result);
+	}
+	// Of the shared blocks. What takes more than half of one gets memory of its own.
+	static constexpr uint64_t MemoryBlockSize = 64ull << 20u;
 
 	uint32_t screen_width  = 0;
 	uint32_t screen_height = 0;
 
 private:
+	// Whether the card would be over its budget with `more` bytes.
+	[[nodiscard]] bool                     IsOverBudget(int64_t more) const;
 	[[nodiscard]] VmaAllocationCreateFlags DedicatedFlag(uint64_t size) const;
 	void DescribeImage(const vk::ImageCreateInfo& info, const VmaAllocationInfo& allocated,
 	                   bool texture, VulkanImage& image);
+
+	struct Freed {
+		vk::Image     image      = nullptr; // Or a buffer.
+		vk::Buffer    buffer     = nullptr;
+		VmaAllocation allocation = nullptr;
+		uint64_t      bind       = 0; // See VulkanImage::bind.
+		uint64_t      size       = 0;
+		uint64_t      device     = 0; // Bytes of the card that it surely gives back.
+	};
+	void Free(Freed freed);
+	void FreeThread(const std::stop_token& stop);
 
 	uint64_t              m_texture_device_limit = UINT64_MAX;
 	std::atomic<uint64_t> m_texture_device_bytes {0};
@@ -199,6 +240,14 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
+
+	std::mutex                  m_free_mutex;
+	std::condition_variable_any m_free_added;
+	std::condition_variable     m_free_done;
+	std::queue<Freed>           m_to_free; // The one being freed stays in front.
+	uint64_t                    m_freeing_bytes = 0;
+	std::atomic<uint64_t>       m_freeing_device_bytes {0}; // Still in the driver's usage.
+	std::jthread                m_free_thread; // Last: it ends before what it uses.
 };
 
 struct VulkanImageState {
@@ -227,6 +276,7 @@ struct VulkanImage {
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
 	uint64_t                     texture_device_bytes = 0; // Counted against the textures' share.
+	uint64_t                     bind = 0; // Of its memory, in GraphicContext::texture_binds, or 0.
 };
 
 

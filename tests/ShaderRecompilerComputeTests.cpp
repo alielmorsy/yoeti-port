@@ -109,6 +109,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -456,6 +457,7 @@ struct ImageHeapTestAccess {
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
   static uint64_t WrongSlots(const ImageHeap &heap) { return heap.m_wrong; }
+  static uint64_t Probed(const ImageHeap &heap) { return heap.m_probed; }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
   }
@@ -2684,7 +2686,7 @@ public:
                      vk::ImageUsageFlagBits::eTransferDst;
     }
 
-    // A deleted large image gives its memory back at once. Small ones share a block.
+    // A deleted large image gives its memory back. Small ones share a block.
     create = {};
     create.imageType = vk::ImageType::e2D;
     create.format = vk::Format::eBc7UnormBlock;
@@ -2698,7 +2700,8 @@ public:
       }
       return bytes;
     };
-    std::array<VulkanImage, 4> images;
+    graphics.WaitForFrees();
+    std::array<VulkanImage, 5> images;
     const auto memory = [&](const VulkanImage &allocated) {
       VmaAllocationInfo info{};
       vmaGetAllocationInfo(graphics.allocator, allocated.allocation, &info);
@@ -2718,8 +2721,35 @@ public:
             "large images share memory, or small ones do not");
     graphics.DeleteImage(images[2]);
     graphics.DeleteImage(images[3]);
+    graphics.WaitForFrees();
     Require(name, "large image retirement", blocks() == before,
             "deleted large images kept their memory");
+    // Together three of 64 MiB are more than may wait to be freed. While the first cannot be freed, as
+    // its bind is not done, the thread that deletes them has to wait.
+    create.extent = {8192, 8192, 1};
+    created = graphics.CreateImage(create, images[2], true) &&
+              graphics.CreateImage(create, images[3], true) &&
+              graphics.CreateImage(create, images[4], true);
+    Require(name, "huge images", created, "could not create the images");
+    if (graphics.texture_bind_semaphore == nullptr) {
+      graphics.texture_bind_semaphore = CreateTimeline(m_device);
+    }
+    const vk::SemaphoreSignalInfo bind_done{.semaphore = graphics.texture_bind_semaphore,
+                                            .value = ++graphics.texture_binds};
+    images[2].bind = bind_done.value;
+    auto deleted = std::async(std::launch::async, [&] {
+      for (size_t i = 2; i < images.size(); ++i) graphics.DeleteImage(images[i]);
+    });
+    Require(name, "limit of pending frees",
+            deleted.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+            "more memory than allowed waits to be freed");
+    RequireVk(name, "limit of pending frees", m_device.signalSemaphore(&bind_done),
+              "vkSignalSemaphore");
+    deleted.get();
+    graphics.WaitForFrees();
+    Require(name, "huge image retirement", blocks() == before,
+            "deleted huge images kept their memory");
+    create.extent = {1024, 1024, 1};
     // Near the device's limit of memory objects, large images share blocks too.
     auto &limit = graphics.physical_device_properties.limits.maxMemoryAllocationCount;
     const auto allowed = std::exchange(limit, 0u);
@@ -3876,6 +3906,142 @@ public:
       (void)texture_returns();
       Require(name, "view from the table", bindings.images[0].image_view == view &&
           cache.AccessTextures(bindings.images), "a kept texture lost its view");
+
+      // What a draw thread looks up of the same: used while nothing changed, else looked at again.
+      {
+        auto &buffers = context.GetBufferCache();
+        auto &stats = PerfDiag::GetStats();
+        const auto image = bindings.images[0].image_id;
+        const auto window = buffers.DrawWindow();
+        const auto buffer = base + 0x60000;
+        // One buffer of 16 records of 16 bytes, and a null one.
+        for (u32 i = 0; i < 2; ++i) module.info.info.buffers.emplace_back().descriptor_index = i;
+        module.info.bindings.descriptor_counts[static_cast<size_t>(
+            ShaderRecompiler::IR::DescriptorBindingKind::Buffers)] = 2;
+        snapshot.buffers = {{.dwords = {static_cast<u32>(buffer), static_cast<u32>(buffer >> 32u) | 16u << 16u, 16u, 0},
+                             .dword_count = 4},
+                            {.dwords = {0, 16u << 16u, 16u, 0}, .dword_count = 4}};
+        std::vector<ShaderBufferRange> ranges;
+        const ShaderStageRuntime *const described = &runtime;
+        DescribeBuffers(context.GetGraphics(), {&described, 1u}, runtime, ranges);
+        Require(name, "ahead ranges", ranges == std::vector<ShaderBufferRange>{{buffer, 0x100}, {}},
+                "the buffers of the test are described wrong");
+        ShaderStageRuntime ahead_runtime{&module, &snapshot, &ranges};
+        PreparedBindings found, own;
+        std::array<PreparedBindings *, 1> stages{};
+        const auto prepare = [&]() -> PreparedBindings & {
+          RenderExecutorTestAccess::ResetBindings(executor);
+          stages[0] = &executor.BindingsOf(ahead_runtime, own);
+          executor.PrepareBindings(ahead_runtime, *stages[0]);
+          executor.FindBuffers(stages);
+          return *stages[0];
+        };
+        const auto look = [&] {
+          executor.LookUpAhead(ahead_runtime, window, found);
+          ahead_runtime.ahead = &found;
+        };
+        // Which of the images and the buffers were used as found.
+        const auto bind = [&] {
+          const auto images_before = stats.ahead_images.load(), buffers_before = stats.ahead_buffers.load();
+          const auto &used = prepare();
+          Require(name, "ahead result", used.images[0].image_id == image &&
+              cache.GetImage(image).binding.is_bound && used.buffer_sources.size() == 2 &&
+              used.buffer_sources[0].id == buffers.FindBuffer(buffer, 0x100) &&
+              used.buffer_sources[1].size == 0, "a stage looked up ahead binds something else");
+          return std::pair{stats.ahead_images != images_before, stats.ahead_buffers != buffers_before};
+        };
+        using Used = std::pair<bool, bool>;
+        look();
+        Require(name, "unknown buffer", bind() == Used{true, false}, "a buffer was found before it was made");
+        // Read, not written: this context has no guest GPU to read written bytes back when they are unmapped. Less
+        // than a page would get a copy instead of a buffer.
+        constexpr uint64_t whole_buffer = 2 * BufferCache::CACHING_PAGESIZE;
+        (void)buffers.ObtainBuffer(buffer, whole_buffer, false);
+        look();
+        Require(name, "ahead", bind() == Used{true, true} && found.images[0].image_view == view,
+                "what a draw thread looked up was not used");
+        look();
+        const auto later_image = unrelated();
+        Require(name, "ahead of an image", bind() == Used{false, true},
+                "a lookup ahead was used though an image was registered since");
+        TextureCacheTestAccess::DeleteImage(cache, later_image);
+        look();
+        (void)buffers.ObtainBuffer(base + 0xc0000, whole_buffer, false);
+        Require(name, "ahead of a buffer", !bind().second,
+                "a lookup ahead was used though a buffer was made since");
+        // Clear keys hold for one draw window.
+        auto usual = bindings.images[0];
+        // Its own stamp is from before the image above came and went, so no lookup would take it.
+        usual.desc.stamp = resolve_cache.Stamp(usual.desc.info, 1, image);
+        auto with_keys = usual;
+        with_keys.desc.stamp.clear_keys = true;
+        resolve_cache.SetTexture(resource, value, with_keys);
+        look();
+        Require(name, "ahead with clear keys", bind().first, "a lookup with clear keys was not used in its window");
+        look();
+        buffers.EndDrawWindow();
+        Require(name, "ahead of a window", !bind().first, "a lookup with clear keys was used in the next window");
+        resolve_cache.SetTexture(resource, value, usual);
+        // Another view of the same image, as a lookup could give by mistake.
+        auto other_view = usual.desc.view_info;
+        other_view.mapping.r = vk::ComponentSwizzle::eZero;
+        const auto wrong_view = cache.GetImage(image).FindView(other_view);
+        Require(name, "another view", wrong_view != nullptr && wrong_view != view, "both views are the same");
+        // The check mode counts a wrong view and a wrong buffer.
+        const auto mode = std::exchange(g_look_ahead, 2);
+        const auto counts = [&](auto &&plant) {
+          look();
+          plant();
+          const auto before = stats.ahead_wrong.load();
+          const auto images_before = stats.ahead_images.load(), buffers_before = stats.ahead_buffers.load();
+          (void)prepare();
+          Require(name, "ahead check use", stats.ahead_images != images_before && stats.ahead_buffers != buffers_before,
+                  "the lookup to check was not used");
+          return stats.ahead_wrong.exchange(before) - before;
+        };
+        Require(name, "ahead check of a right one", counts([] {}) == 0 && found.images[0].image_view == view,
+                "the check mode found a fault in a right lookup, or it had no view to check");
+        Require(name, "ahead check", counts([&] { found.images[0].desc.view_info.base_level++; }) == 1 &&
+                    counts([&] { found.images[0].image_view = wrong_view; }) == 1 &&
+                    counts([&] { found.images[0].image_id = {}; }) == 1 &&
+                    counts([&] { found.buffer_sources[0].id = NULL_BUFFER_ID; }) == 1 &&
+                    counts([&] { found.buffer_sources[0].size = 0x80; }) == 1,
+                "the check mode missed a wrong lookup");
+        // A range that the draw thread described wrong, and looked up as such.
+        ranges[0].size = 0x80;
+        Require(name, "ahead check of a range", counts([] {}) == 1, "the check mode missed a wrong buffer range");
+        ranges[0].size = 0x100;
+        g_look_ahead = mode;
+        // Another thread reads an entry while this one keeps changing it: it gets one state or none.
+        // The first one is there before it starts, as what the entry held until now would look torn.
+        auto changing = usual;
+        changing.desc.stamp = resolve_cache.Stamp(usual.desc.info, 1, image);
+        const auto change = [&](uint32_t i) {
+          changing.desc.stamp.window = changing.desc.stamp.tick = changing.desc.view_info.base_layer = i;
+          resolve_cache.SetTexture(resource, value, changing);
+        };
+        change(0);
+        std::atomic_bool stop{false};
+        std::atomic<uint32_t> reads{0}, torn{0};
+        std::jthread reader([&] {
+          TextureBinding seen;
+          bool whole = false;
+          while (!stop) {
+            if (!resolve_cache.PeekTexture(resource, value, seen, whole)) continue;
+            reads++;
+            if (seen.desc.stamp.window != seen.desc.stamp.tick ||
+                seen.desc.view_info.base_layer != static_cast<uint32_t>(seen.desc.stamp.tick)) torn++;
+          }
+        });
+        for (uint32_t i = 0; i < 200000 || (reads == 0 && i < 20000000); ++i) change(i);
+        stop = true;
+        reader.join();
+        Require(name, "ahead while it changes", torn == 0 && reads != 0,
+                "a draw thread read half of a changed entry, or none at all");
+        RenderExecutorTestAccess::ResetBindings(executor);
+        TextureCacheTestAccess::DeleteImage(cache, unrelated()); // Outdates the entry.
+        executor.PrepareBindings(runtime, bindings);
+      }
 
       // Color targets: the registers and exact_format.
       constexpr uint64_t color = base + 0x20000;
@@ -16963,6 +17129,36 @@ public:
               "a sample made the full texture again without level 0");
       (void)check("small texture", sampled_only, describe(0x400000, 1024, 0, 11), 0, 0);
       (void)check("one level", sampled_only, describe(0x500000, 2048, 0, 1), 0, 0);
+
+      // A bind that is not done yet holds back what is submitted after it.
+      const auto &bound = m_runtime_context.texture_bind_semaphore;
+      Require(name, "bind semaphore", bound != nullptr && m_runtime_context.texture_binds != 0,
+              "partial textures got their memory without a bind");
+      const vk::SemaphoreSignalInfo bind_done{.semaphore = bound,
+                                              .value = ++m_runtime_context.texture_binds};
+      // An image of that bind is deleted without a wait, and freed only once the bind is done.
+      vk::ImageCreateInfo create{};
+      create.imageType = vk::ImageType::e2D;
+      create.format = vk::Format::eBc7UnormBlock;
+      create.extent = {1024, 1024, 1};
+      create.mipLevels = create.arrayLayers = 1;
+      create.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+      VulkanImage deleted;
+      Require(name, "deleted image", m_runtime_context.CreateImage(create, deleted, true),
+              "could not create an image");
+      deleted.bind = bind_done.value;
+      m_runtime_context.DeleteImage(deleted);
+      auto freed = std::async(std::launch::async, [&] { m_runtime_context.WaitForFrees(); });
+      const auto held_tick = scheduler.CurrentTick();
+      scheduler.Flush();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      Require(name, "pending bind", !scheduler.IsFree(held_tick),
+              "a submission did not wait for the bind before it");
+      Require(name, "pending free", freed.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+              "an image was freed before its bind was done");
+      RequireVk(name, "pending bind", m_device.signalSemaphore(&bind_done), "vkSignalSemaphore");
+      scheduler.Wait(held_tick);
+      freed.get();
       DestroyBuffer(&output);
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
@@ -31729,8 +31925,7 @@ private:
       DestroyBuffer(&m_bda_pagetable_buffer);
       if (m_runtime_context.allocator != nullptr) {
         m_renderer.reset();
-        vmaDestroyAllocator(m_runtime_context.allocator);
-        m_runtime_context.allocator = nullptr;
+        m_runtime_context.DestroyAllocator();
       }
       CommandRecorder::Shutdown();
       if (m_command_pool != nullptr) {

@@ -252,6 +252,12 @@ void TestDisabledMappingTabs() {
 	Check(keyboard_disabled.Custom() && keyboard_disabled.FindKey(SDLK_J) == INVALID_CONTROL &&
 	          keyboard_disabled.PadControl(south) == ControlFromName("Cross"),
 	      "disabling keyboard mappings changed gamepad defaults or restored keyboard input");
+	options.keymap = {"MouseLook=On"};
+	Config::Load(options);
+	const InputMap mouse_look;
+	Check(!defaults.MouseLook() && mouse_look.MouseLook() && !mouse_look.Custom() &&
+	          mouse_look.PadControl(south) == ControlFromName("Cross"),
+	      "looking with the mouse from the start changed other mappings, or is on by default");
 	for (const auto& keymap: {Config::Keymap {"Pad=Disabled"},
 	                          Config::Keymap {"Keyboard=Disabled", "Pad=Disabled"}}) {
 		options.keymap = keymap;

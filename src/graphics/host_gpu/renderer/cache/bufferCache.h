@@ -114,7 +114,17 @@ public:
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	// How often buffers entered or left the page table of shaders that read by address.
-	[[nodiscard]] uint64_t PageTableChanges() const noexcept { return m_page_table_changes; }
+	[[nodiscard]] uint64_t PageTableChanges() const noexcept {
+		return m_page_table_changes.load(std::memory_order_acquire);
+	}
+	// Any thread: what FindBuffer would find without a search, or nothing. It holds while PageTableChanges
+	// stays the one read before the call.
+	[[nodiscard]] BufferId PeekBuffer(uint64_t vaddr, uint64_t size) noexcept;
+	// GPU thread, to check that: the buffer around the address by the table itself.
+	[[nodiscard]] BufferId OwnerOf(uint64_t vaddr) const {
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		return vaddr == 0 ? NULL_BUFFER_ID : owner != nullptr ? *owner : BufferId {};
+	}
 	// Whether pages wait for SynchronizeBda.
 	[[nodiscard]] bool     HasQueuedBdaSync();
 	[[nodiscard]] bool     IsQueuedForBdaSync(uint64_t vaddr, uint64_t size);
@@ -258,12 +268,13 @@ private:
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
 	// The buffer around a page, noted when a lookup accessed it, in a slot picked by the page.
-	// Unregister forgets it.
+	// Unregister forgets it. PeekBuffer reads it on other threads, so NoteLookup and Unregister write it.
 	struct PageLookup {
 		uint64_t page = UINT64_MAX;
 		uint64_t end  = 0; // Of the buffer.
 		uint64_t tick = 0; // Of the collector at that access.
 		BufferId id;
+		uint32_t version = 0; // For PeekBuffer: odd while NoteLookup writes.
 	};
 	static constexpr size_t PAGE_LOOKUPS = 4096;
 
@@ -284,6 +295,7 @@ private:
 	void TouchBuffer(const Buffer& buffer);
 	// The noted lookup of a registered buffer that holds the range, or null.
 	[[nodiscard]] const PageLookup* FindPageLookup(uint64_t vaddr, uint64_t size) const;
+	void                            NoteLookup(uint64_t page, uint64_t end, BufferId id) noexcept;
 	[[nodiscard]] uint64_t CurrentTick() const;
 	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
 	// that would have to wait for the GPU itself is not worth a place in the queue.
@@ -439,7 +451,7 @@ private:
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
 	uint64_t                                          m_draw_window = 0;
-	uint64_t                                          m_page_table_changes = 0;
+	std::atomic<uint64_t>                             m_page_table_changes {1};
 	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.
 	uint64_t                                          m_gpu_closes_tick = 0;
 	TextureCache&                                     m_texture_cache;

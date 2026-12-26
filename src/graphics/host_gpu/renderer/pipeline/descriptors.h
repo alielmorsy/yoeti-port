@@ -41,6 +41,10 @@ void DescribeBuffers(const GraphicContext&                      graphics,
 [[nodiscard]] uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
                                  const ShaderBufferResource& descriptor, uint64_t size);
 
+// Copies all of a binding but its mip_views. Where the levels lie in guest memory is left out as well, see
+// CopyKept.
+void CopyBinding(TextureBinding& to, const TextureBinding& from);
+
 struct PreparedBindings {
 	struct BufferSource {
 		uint64_t address = 0;
@@ -82,6 +86,8 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;
+	// BufferCache::PageTableChanges for which LookUpAhead found buffer_sources; 0: it did not.
+	uint64_t                              buffers_table = 0;
 };
 
 // The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the

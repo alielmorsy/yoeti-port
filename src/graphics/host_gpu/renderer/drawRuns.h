@@ -48,6 +48,9 @@ struct NotedDraw {
 	std::vector<ShaderBufferRange>            vertex_stage_buffers;
 	std::vector<ShaderBufferRange>            pixel_stage_buffers;
 	VertexRanges                              vertex_buffers;
+	// What RenderExecutor::LookUpAhead found; the stages point to them. That of a dispatch is the first.
+	PreparedBindings                          vertex_bindings;
+	PreparedBindings                          pixel_bindings;
 };
 
 // Draws that follow each other with nothing but register packets between them. The GPU thread notes
@@ -96,8 +99,9 @@ private:
 
 	void               Work(const std::stop_token& stop, PipelineCache::Finder& finder);
 	// Whether the draw reads by address.
-	[[nodiscard]] bool Prepare(Slot& slot, PipelineCache::Finder& finder) const;
+	[[nodiscard]] bool Prepare(uint64_t number, PipelineCache::Finder& finder) const;
 	void               Describe(NotedDraw& draw) const;
+	void               LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings) const;
 	// Closes the pages the guest wrote, for the first call of each draw window. It takes locks that the
 	// GPU thread and the guest's faults spin for, so the caller holds none.
 	void               CloseForReaders(uint64_t window);
@@ -121,6 +125,7 @@ private:
 	alignas(64) std::atomic<uint32_t> m_wake {0};
 	std::atomic<uint32_t>             m_sleeping {0};
 	std::atomic<uint64_t>             m_closed_before {0}; // Windows from here on have to be closed for.
+	alignas(64) std::atomic<uint64_t> m_at {0}; // The draw the GPU thread is at.
 	alignas(64) std::vector<std::jthread> m_threads;
 };
 

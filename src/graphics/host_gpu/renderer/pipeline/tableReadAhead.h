@@ -21,8 +21,10 @@
 
 namespace Libs::Graphics {
 
-// Materializes the resources of draws and dispatches on a helper thread, ahead of the GPU thread.
-// The helper goes through a list as soon as the guest submits it. What it finds is a guess: the
+// Materializes the resources of draws and dispatches on helper threads, ahead of the GPU thread.
+// A helper goes through a list as soon as the guest submits it. Queue 0 and the other queues have
+// one each, as the GPU thread puts compute lists between the parts of a long graphics list that its
+// helper is still reading. What a helper finds is a guess: the
 // GPU thread takes it only if the shader, its inputs and every word read are still the same, and
 // else does the work as without the helper. The helper never makes the GPU thread wait, reads
 // guest memory only through its backing, and gives a stage up when anything about it is unusual.
@@ -64,10 +66,16 @@ public:
 		uint64_t read = 0, passed = 0, no_program = 0, no_registers = 0, skipped = 0, gave_up = 0,
 		         failed_checks = 0, no_room = 0;
 		uint64_t lists = 0, cut_lists = 0, resumed = 0, busy_ns = 0;
+		// Of the above, those of lists of other queues than 0.
+		uint64_t compute_overtaken = 0, compute_unread = 0, compute_lists = 0, compute_cut_lists = 0,
+		         compute_busy_ns = 0;
 		std::array<uint64_t, 7> cuts {}; // By Cut.
 	};
 
 	static constexpr uint32_t QueueCount = 57;
+	static constexpr uint32_t MaxHelpers = 2;
+	// KYTY_READ_AHEAD_HELPERS=1: one helper reads the lists of all queues, as before.
+	static uint32_t           HelpersWanted();
 
 	class List;
 	struct Reader;
@@ -97,13 +105,14 @@ public:
 
 	// check: the GPU thread also does the work itself and compares. Other threads that take results
 	// hold readers shared meanwhile.
-	TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers = nullptr);
+	TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers = nullptr,
+	               uint32_t helpers = HelpersWanted());
 	~TableReadAhead();
 	KYTY_CLASS_NO_COPY(TableReadAhead);
 
-	// Any thread: hands a list to the helper, in the order of its queue.
+	// Any thread: hands a list to its queue's helper, in the order of the queue.
 	std::shared_ptr<List> Submit(uint32_t queue, std::span<const uint32_t> commands);
-	// Ends the helper, in the middle of a list if need be. Results so far stay usable.
+	// Ends the helpers, in the middle of a list if need be. Results so far stay usable.
 	void Stop();
 
 	// GPU thread. A list may begin several times before it is complete.
@@ -212,8 +221,11 @@ private:
 	struct Result;
 	struct Registers;
 	struct Log;
+	struct Helper;
+	// Lists, CutLists and BusyNs are those of queue 0 only.
 	enum HelperCount { Read, Passed, NoProgram, NoRegisters, Skipped, GaveUp, FailedChecks, NoRoom,
-	                   Lists, CutLists, Resumed, BusyNs, HelperCounts };
+	                   Lists, CutLists, Resumed, BusyNs, ComputeLists, ComputeCutLists, ComputeBusyNs,
+	                   HelperCounts };
 	// Why the helper left a list before its end.
 	enum class Cut { Done, Limit, Unmapped, Packet, RegisterList, Branch, Failed };
 
@@ -221,7 +233,8 @@ private:
 	// A frame has up to about 12,000 stages, and the helper may be most of one ahead.
 	static constexpr uint32_t ResultSlots = 1u << 15u, ResultProbes = 16;
 
-	void    Run(const std::stop_token& stop);
+	void    Run(Helper& helper, const std::stop_token& stop);
+	Helper& HelperOf(uint32_t queue) const;
 	bool    ReadList(List& list, Registers& registers, const std::stop_token& stop);
 	bool    ReadPackets(uint64_t address, void* data, uint64_t size) const;
 	// Counts the reason and returns false.
@@ -250,14 +263,14 @@ private:
 	const bool   m_check;
 
 	std::unique_ptr<Shader[]> m_shaders; // By base address; the GPU thread adds.
-	// Results by packet and stage; the helper fills them, the GPU thread takes them. A key of 0 marks
+	// Results by packet and stage; the helpers fill them, the GPU thread takes them. A key of 0 marks
 	// a free slot. The keys lie apart so that a search touches few cache lines.
 	std::unique_ptr<std::atomic<uint64_t>[]> m_keys;
 	std::unique_ptr<Result[]>                m_results;
 	// Where the helper put the result after this one; a hint for the prefetch only.
 	std::unique_ptr<std::atomic<uint32_t>[]> m_next;
 
-	// Written by the GPU thread, under the lock and only if it is free; read by the helper.
+	// Written by the GPU thread, under the lock and only if it is free; read by the helpers.
 	std::mutex            m_heap_mutex;
 	std::vector<HeapView> m_heaps; // The one learned last at the end.
 	Observer              m_observer {*this};
@@ -275,17 +288,13 @@ private:
 	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
 
 	std::array<std::atomic<uint64_t>, 7> m_cuts {};
-	uint32_t                     m_cuts_told = 0; // Helper only.
-	std::unique_ptr<Registers[]> m_registers; // Helper only, by queue, and one for resumed lists.
-	std::unique_ptr<Log>         m_log;       // Helper only.
-	uint32_t                     m_last_slot = 0; // Helper only.
+	std::atomic<uint32_t>        m_cuts_told {0};
+	std::unique_ptr<Registers[]> m_registers; // By queue, for the queue's helper only.
 
-	std::mutex                        m_mutex;
-	std::condition_variable_any       m_ready;
-	std::deque<std::shared_ptr<List>> m_lists;
-	uint64_t                          m_serial  = 0;
-	bool                              m_stopped = false;
-	std::jthread                      m_thread;
+	std::mutex m_mutex; // Also for the lists of each helper.
+	uint64_t   m_serial  = 0;
+	bool       m_stopped = false;
+	std::array<std::unique_ptr<Helper>, MaxHelpers> m_helpers; // The second is null if one reads all.
 };
 
 } // namespace Libs::Graphics

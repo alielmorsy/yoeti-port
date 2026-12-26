@@ -334,6 +334,13 @@ public:
 
 	// Fetches what recording a prepared draw or dispatch of a run will look up. Changes nothing.
 	void FetchAhead(const NotedDraw& draw) const;
+	// Any thread, while the GPU thread records: fills what PrepareBindings and FindBuffers would find for a
+	// stage of a draw or dispatch noted in the draw window, as far as it is known already. Both check that
+	// nothing changed since, and do the rest. Touches no image, buffer or guest memory.
+	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared) const;
+	// The bindings to prepare for a stage: those of LookUpAhead if their images still hold, else own, which
+	// keeps the images of a whole stage from one draw to the next.
+	[[nodiscard]] PreparedBindings& BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const;
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);
@@ -370,6 +377,8 @@ private:
 	};
 
 	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages, DrawTargets& targets);
+	// KYTY_LOOK_AHEAD=2: looks up again what LookUpAhead found and the draw or dispatch is about to use.
+	void CheckAhead(const ShaderStageRuntime& runtime, const PreparedBindings& prepared);
 	void ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,
 	                              uint32_t render_target_slot, bool ignore_target_mask = false,
 	                              bool exact_format = false);

@@ -158,12 +158,12 @@ struct TableReadAhead::Shader {
 	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
 	std::atomic<uint32_t>            misses {0}; // Of the helper's results, up to MaxMisses.
 	std::atomic<uint32_t>            own_misses {0}; // Of what other threads read themselves.
-	uint32_t                         skips = 0; // Helper only.
+	std::atomic<uint32_t>            skips {0}; // Of the helpers.
 	// Flattened words the last materialization of the GPU thread left to the GPU, sorted; see LearnGpuWords.
 	std::atomic<const std::vector<uint32_t>*> gpu_words {nullptr};
 	uint32_t                                  misfits = 0; // GPU thread: stages with other words, less results used.
 
-	// Either thread. A count lost between the two does no harm.
+	// Any thread. A count lost between two does no harm.
 	static void Missed(std::atomic<uint32_t>& misses) {
 		const auto now = misses.load(std::memory_order_relaxed);
 		misses.store(std::min(now + 1u, MaxMisses), std::memory_order_relaxed);
@@ -178,7 +178,8 @@ struct TableReadAhead::Shader {
 };
 
 struct TableReadAhead::Result {
-	std::shared_ptr<List> list; // Helper only: the slot is free again once it is done.
+	// Helpers only, while they own the slot, which is free again once the list is done.
+	std::shared_ptr<List> list;
 
 	const ResourcePlan*      plan   = nullptr;
 	Shader*                  shader = nullptr;
@@ -323,14 +324,35 @@ struct TableReadAhead::Reader {
 	Result result;
 };
 
-TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers)
+struct TableReadAhead::Helper {
+	explicit Helper(const Memory& memory): log(memory) {}
+
+	// Its thread only.
+	Log       log;
+	Registers resumed; // For resumed lists.
+	uint32_t  last_slot = 0;
+
+	std::deque<std::shared_ptr<List>> lists; // Under m_mutex, as is the wait.
+	std::condition_variable_any       ready;
+	std::jthread                      thread;
+};
+
+uint32_t TableReadAhead::HelpersWanted() {
+	const char* value = std::getenv("KYTY_READ_AHEAD_HELPERS");
+	return value != nullptr && std::atoi(value) == 1 ? 1u : MaxHelpers;
+}
+
+TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mutex* readers, uint32_t helpers)
     : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
       m_results(std::make_unique<Result[]>(ResultSlots)),
       m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)), m_readers(readers),
-      m_registers(std::make_unique<Registers[]>(QueueCount + 1u)),
-      m_log(std::make_unique<Log>(m_memory)) {
-	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
+      m_registers(std::make_unique<Registers[]>(QueueCount)) {
+	EXIT_IF(helpers == 0 || helpers > MaxHelpers);
+	for (uint32_t i = 0; i < helpers; ++i) {
+		auto& helper  = *(m_helpers[i] = std::make_unique<Helper>(m_memory));
+		helper.thread = std::jthread([this, &helper](const std::stop_token& stop) { Run(helper, stop); });
+	}
 }
 
 TableReadAhead::~TableReadAhead() {
@@ -341,9 +363,22 @@ void TableReadAhead::Stop() {
 	{
 		std::scoped_lock lock(m_mutex);
 		m_stopped = true;
-		m_lists.clear();
+		for (const auto& helper: m_helpers) {
+			if (helper != nullptr) helper->lists.clear();
+		}
 	}
-	m_thread = {};
+	// Told before either is waited for.
+	for (const auto& helper: m_helpers) {
+		if (helper != nullptr) helper->thread.request_stop();
+	}
+	for (const auto& helper: m_helpers) {
+		if (helper != nullptr) helper->thread = {};
+	}
+}
+
+// A queue's registers go on from list to list, so all its lists have the same helper.
+TableReadAhead::Helper& TableReadAhead::HelperOf(uint32_t queue) const {
+	return *m_helpers[queue != 0 && m_helpers[1] != nullptr ? 1u : 0u];
 }
 
 std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t                  queue,
@@ -357,9 +392,9 @@ std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t           
 			return nullptr;
 		}
 		list->serial = ++m_serial;
-		m_lists.push_back(list);
+		HelperOf(queue).lists.push_back(list);
 	}
-	m_ready.notify_one();
+	HelperOf(queue).ready.notify_one();
 	return list;
 }
 
@@ -466,9 +501,9 @@ void TableReadAhead::Resume(std::vector<std::span<const uint32_t>>     rest,
 			return;
 		}
 		// The GPU thread is on this list now, and on the others later.
-		m_lists.push_front(list.shared_from_this());
+		HelperOf(list.queue).lists.push_front(list.shared_from_this());
 	}
-	m_ready.notify_one();
+	HelperOf(list.queue).ready.notify_one();
 }
 
 TableReadAhead::Place TableReadAhead::Here() const {
@@ -718,6 +753,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 			const bool ahead = list->seen.load(std::memory_order_relaxed) >=
 			                   list->current.load(std::memory_order_relaxed);
 			(ahead ? counts.unread : counts.overtaken)++;
+			if (list->queue != 0) (ahead ? counts.compute_unread : counts.compute_overtaken)++;
 		}
 		return false;
 	}
@@ -903,6 +939,9 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 	const auto take   = [&](HelperCount what) {
 		return m_helper_counts[what].exchange(0, std::memory_order_relaxed);
 	};
+	// First, so that the stages of a list counted here are too: a helper counts the list last.
+	counts.compute_lists = take(ComputeLists);
+	counts.lists         = take(Lists) + counts.compute_lists;
 	counts.read          = take(Read);
 	counts.passed        = take(Passed);
 	counts.no_program    = take(NoProgram);
@@ -911,13 +950,14 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 	counts.gave_up       = take(GaveUp);
 	counts.failed_checks = take(FailedChecks);
 	counts.no_room       = take(NoRoom);
-	counts.lists         = take(Lists);
-	counts.cut_lists     = take(CutLists);
+	counts.compute_cut_lists = take(ComputeCutLists);
+	counts.compute_busy_ns   = take(ComputeBusyNs);
+	counts.cut_lists     = take(CutLists) + counts.compute_cut_lists;
 	counts.resumed       = take(Resumed);
 	for (size_t i = 0; i < counts.cuts.size(); ++i) {
 		counts.cuts[i] = m_cuts[i].exchange(0, std::memory_order_relaxed);
 	}
-	counts.busy_ns       = take(BusyNs);
+	counts.busy_ns       = take(BusyNs) + counts.compute_busy_ns;
 	return counts;
 }
 
@@ -950,6 +990,17 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             static_cast<double>(c.busy_ns) / 1e6 / seconds, n(c.lists), n(c.cut_lists),
 	             n(c.read), n(c.passed), n(c.no_program), n(c.no_registers), n(c.skipped),
 	             n(c.gave_up), n(c.failed_checks), n(c.no_room));
+	const auto kind = [&](const char* name, uint64_t lists, uint64_t cut, uint64_t busy_ns, uint64_t overtaken,
+	                      uint64_t unread) {
+		std::fprintf(out, "%s lists: %llu, %llu cut short, busy %.1f ms/s, overtaken %.1f%% not read %.1f%%", name,
+		             n(lists), n(cut), static_cast<double>(busy_ns) / 1e6 / seconds, share(overtaken), share(unread));
+	};
+	std::fprintf(out, "    %u helpers, shares of all stages | ", m_helpers[1] != nullptr ? 2u : 1u);
+	kind("graphics", c.lists - c.compute_lists, c.cut_lists - c.compute_cut_lists, c.busy_ns - c.compute_busy_ns,
+	     c.overtaken - c.compute_overtaken, c.unread - c.compute_unread);
+	std::fputs(" | ", out);
+	kind("compute", c.compute_lists, c.compute_cut_lists, c.compute_busy_ns, c.compute_overtaken, c.compute_unread);
+	std::fputs("\n", out);
 	std::fprintf(out,
 	             "    lists left early: GPU thread done %llu, limit %llu, unmapped buffer %llu, packet "
 	             "%llu, register list %llu, branch %llu, failed %llu | resumed %llu\n",
@@ -963,25 +1014,25 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	}
 }
 
-// ---- Helper thread
+// ---- Helper threads
 
-void TableReadAhead::Run(const std::stop_token& stop) {
+void TableReadAhead::Run(Helper& helper, const std::stop_token& stop) {
 	KYTY_PROFILER_THREAD("Thread_ReadAhead");
 	Common::Thread::SetCurrentPriorityBelowNormal();
 	// Nothing below may end the emulator.
 	Common::t_checks_throw      = true;
-	IR::t_scratch_plan          = &m_log->scratch;
-	IR::t_srt_readbacks.missing = &m_log->missing;
-	Log::t_current              = m_log.get();
+	IR::t_scratch_plan          = &helper.log.scratch;
+	IR::t_srt_readbacks.missing = &helper.log.missing;
+	Log::t_current              = &helper.log;
 	for (;;) {
 		std::shared_ptr<List> list;
 		{
 			std::unique_lock lock(m_mutex);
-			if (!m_ready.wait(lock, stop, [this] { return !m_lists.empty(); })) {
+			if (!helper.ready.wait(lock, stop, [&] { return !helper.lists.empty(); })) {
 				return;
 			}
-			list = std::move(m_lists.front());
-			m_lists.pop_front();
+			list = std::move(helper.lists.front());
+			helper.lists.pop_front();
 		}
 		const auto start     = Clock::now();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -995,8 +1046,9 @@ void TableReadAhead::Run(const std::stop_token& stop) {
 		m_memory.close_written();
 #endif
 		// The queue's own registers may be those of a later list by the time one is resumed.
-		auto& registers = m_registers[list->rest.empty() ? list->queue : QueueCount];
-		bool  complete  = false;
+		auto&      registers = list->rest.empty() ? m_registers[list->queue] : helper.resumed;
+		const bool compute   = list->queue != 0;
+		bool       complete  = false;
 		try {
 			complete = ReadList(*list, registers, stop);
 		} catch (const Common::CheckFailed&) {
@@ -1008,11 +1060,11 @@ void TableReadAhead::Run(const std::stop_token& stop) {
 		if (!complete) {
 			// The queue's next list may take registers over from the part not read.
 			registers.Forget();
-			Count(CutLists);
+			Count(compute ? ComputeCutLists : CutLists);
 		}
 		list->ended.store(true, std::memory_order_release);
-		Count(Lists);
-		Count(BusyNs, ElapsedNs(start));
+		Count(compute ? ComputeLists : Lists);
+		Count(compute ? ComputeBusyNs : BusyNs, ElapsedNs(start));
 	}
 }
 
@@ -1187,6 +1239,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					} else {
 						std::array<uint32_t, 3> groups {};
 						SrtRuntime              dispatch {.workgroup_counts = groups};
+						bool                    known = true;
 						if (opcode == Pm4::IT_DISPATCH_DIRECT && values >= 4u) {
 							const bool threads =
 							    (payload[3] & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
@@ -1201,14 +1254,20 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 							    : registers.dispatch_base + payload[0];
 							const auto mode = payload[length == 4u ? 2u : 1u];
 							if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+								// Take does not compare the sizes, so a guess would go unnoticed.
+								known = registers.Knows(Pm4::COMPUTE_NUM_THREAD_X, 3);
 								for (uint32_t axis = 0; axis < 3u; ++axis) {
 									dispatch.indirect_group_size[axis] =
 									    std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u);
 								}
 							}
 						}
-						ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
-						          Pm4::COMPUTE_USER_DATA_0, dispatch);
+						if (known) [[likely]] {
+							ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
+							          Pm4::COMPUTE_USER_DATA_0, dispatch);
+						} else {
+							Count(NoRegisters);
+						}
 					}
 					list.seen.store(seen, std::memory_order_relaxed);
 					break;
@@ -1223,15 +1282,19 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 
 uint32_t TableReadAhead::Claim(uint64_t key) {
 	for (uint32_t probe = 0; probe < ResultProbes; ++probe) {
-		const auto  slot  = static_cast<uint32_t>((key + probe) % ResultSlots);
-		const auto& list  = m_results[slot].list;
-		auto        owned = m_keys[slot].load(std::memory_order_relaxed);
-		// Untaken results of a finished list are free as well.
-		if (owned != Busy &&
-		    (owned == 0 || list == nullptr || list->done.load(std::memory_order_acquire)) &&
-		    m_keys[slot].compare_exchange_strong(owned, Busy, std::memory_order_acquire)) {
+		const auto slot  = static_cast<uint32_t>((key + probe) % ResultSlots);
+		auto       owned = m_keys[slot].load(std::memory_order_relaxed);
+		if (owned == Busy || !m_keys[slot].compare_exchange_strong(owned, Busy, std::memory_order_acquire)) {
+			continue;
+		}
+		// Only the slot's owner may look at the list, which the other helper could be replacing. Untaken
+		// results of a finished list are free as well.
+		if (owned == 0 || m_results[slot].list->done.load(std::memory_order_acquire)) [[likely]] {
 			return slot;
 		}
+		// Whoever looked for this result in between did not find it and does the work itself. That is
+		// rare: few slots are looked at here at all, each for the time of two loads.
+		m_keys[slot].store(owned, std::memory_order_release);
 	}
 	return ResultSlots;
 }
@@ -1277,7 +1340,8 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoRoom);
 		return;
 	}
-	m_next[std::exchange(m_last_slot, slot)].store(slot, std::memory_order_relaxed);
+	auto& helper = HelperOf(list.queue);
+	m_next[std::exchange(helper.last_slot, slot)].store(slot, std::memory_order_relaxed);
 	auto* const result      = &m_results[slot];
 	// Else every place would in time keep the memory of the largest stage that ever used it.
 	if (result->words.capacity() > MaxKeptWords || result->resources.flattened_srt.capacity() > MaxKeptWords ||
@@ -1304,8 +1368,8 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	std::ranges::copy(dispatch.workgroup_counts, result->workgroup_counts.begin());
 	result->indirect_args_address = dispatch.indirect_args_address;
 
-	m_log->gpu_words = shader->gpu_words.load(std::memory_order_acquire);
-	const bool good  = Materialize(*m_log, *result, dispatch);
+	helper.log.gpu_words = shader->gpu_words.load(std::memory_order_acquire);
+	const bool good      = Materialize(helper.log, *result, dispatch);
 	if (!good) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
 		shader->Missed();

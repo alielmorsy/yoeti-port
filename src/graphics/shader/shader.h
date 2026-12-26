@@ -41,6 +41,7 @@ enum class ShaderType {
 constexpr bool ShaderFlushF16Inputs(uint8_t float_mode) { return (float_mode & 0x40u) == 0; }
 
 struct ShaderModule;
+struct PreparedBindings;
 
 // Guest memory that a stage's buffer descriptor binds; nothing without a size.
 struct ShaderBufferRange {
@@ -58,6 +59,8 @@ struct ShaderStageRuntime {
 	const ShaderRecompiler::IR::ResourceSnapshot* resources = nullptr;
 	// What DescribeBuffers gives, if another thread has called it already.
 	const std::vector<ShaderBufferRange>*         buffer_ranges = nullptr;
+	// What RenderExecutor::LookUpAhead filled for the stage, to be bound instead of the executor's own.
+	PreparedBindings*                             ahead         = nullptr;
 	// Where the resources are from, for reports.
 	const ShaderRecompiler::IR::ResourcePlan*     plan        = nullptr;
 	uint64_t                                      shader_base = 0;

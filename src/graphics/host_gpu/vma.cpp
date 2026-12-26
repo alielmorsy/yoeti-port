@@ -19,21 +19,14 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
-#include <mutex>
 #include <utility>
 
 namespace Libs::Graphics {
-
-struct SparseBindFence {
-	std::mutex mutex;
-	vk::Device device = nullptr;
-	vk::Fence  fence  = nullptr;
-};
-static SparseBindFence g_sparse_bind_fence;
 
 // Every VkDeviceMemory in a device-local type gets the highest priority. At the default 0.5, one
 // allocated while the card is full stays in system memory, although textures of the host heap that
@@ -78,7 +71,7 @@ bool GraphicContext::CreateAllocator() {
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	// VMA's 256 MiB blocks keep what a loading screen freed: up to 0.8 GB on a card that is full.
-	info.preferredLargeHeapBlockSize = 64ull << 20u;
+	info.preferredLargeHeapBlockSize = MemoryBlockSize;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
@@ -128,17 +121,16 @@ bool GraphicContext::CreateAllocator() {
 }
 
 void GraphicContext::DestroyAllocator() {
-	{
-		std::lock_guard lock(g_sparse_bind_fence.mutex);
-		if (g_sparse_bind_fence.device == device && g_sparse_bind_fence.fence != nullptr) {
-			device.destroyFence(g_sparse_bind_fence.fence, nullptr);
-			g_sparse_bind_fence.fence  = nullptr;
-			g_sparse_bind_fence.device = nullptr;
-		}
-	}
 	if (allocator == nullptr) {
 		return;
 	}
+	if (m_free_thread.joinable()) {
+		m_free_thread.request_stop(); // It frees what is left first.
+		m_free_thread.join();
+	}
+	device.destroySemaphore(texture_bind_semaphore, nullptr);
+	texture_bind_semaphore = nullptr;
+	texture_binds          = 0;
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -182,7 +174,7 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 			usage += budgets[heap].usage;
 		}
 	}
-	return usage;
+	return usage - std::min<uint64_t>(usage, m_freeing_device_bytes);
 }
 
 // System-memory blocks the driver charges to the card instead: usage missing from the host heap that
@@ -232,25 +224,31 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 		host.usage += budgets[heap].usage;
 		host.budget += budgets[heap].budget;
 	}
-	return usage - MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
+	usage -= MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
+	return usage - std::min<uint64_t>(usage, m_freeing_device_bytes);
 }
 
 bool GraphicContext::IsCardFull() const {
+	return IsOverBudget(-static_cast<int64_t>(m_freeing_device_bytes));
+}
+
+bool GraphicContext::IsOverBudget(int64_t more) const {
 	if (!CanReportMemoryUsage() || allocator == nullptr) {
 		return false;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 	vmaGetHeapBudgets(allocator, budgets);
 	uint64_t size = 0;
-	bool     full = false;
+	bool     over = false;
 	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
 		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
 		if ((properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && properties.size > size) {
 			size = properties.size;
-			full = budgets[heap].usage > budgets[heap].budget;
+			over = static_cast<int64_t>(budgets[heap].usage) + more >
+			       static_cast<int64_t>(budgets[heap].budget);
 		}
 	}
-	return full;
+	return over;
 }
 
 uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
@@ -362,14 +360,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	alloc_info.flags =
-	    DedicatedFlag(device.getImageMemoryRequirements(query).memoryRequirements.size);
+	const auto size  = device.getImageMemoryRequirements(query).memoryRequirements.size;
+	alloc_info.flags = DedicatedFlag(size);
+	if (!texture && alloc_info.flags != 0) {
+		WaitForRoom(size);
+	}
 
 	VmaAllocationInfo allocated {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
-	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-	                   &alloc_info, &native_image, &image.allocation, &allocated));
+	const auto        result       = Allocate([&] {
+		return vmaCreateImage(allocator,
+		                      static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+		                      &alloc_info, &native_image, &image.allocation, &allocated);
+	});
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
@@ -430,8 +433,10 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	                                ? 0
 	                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	VmaAllocationInfo allocated {};
-	if (vmaAllocateMemory(allocator, &requirements, &alloc_info, &image.allocation, &allocated) !=
-	    VK_SUCCESS) {
+	if (Allocate([&] {
+		    return vmaAllocateMemory(allocator, &requirements, &alloc_info, &image.allocation,
+		                             &allocated);
+	    }) != vk::Result::eSuccess) {
 		image.allocation = nullptr;
 		return fail();
 	}
@@ -445,39 +450,34 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	    .image = native, .bindCount = tail - std::min(first_level, tail), .pBinds = &levels[first_level]};
 	const vk::SparseImageOpaqueMemoryBindInfo tail_binds {
 	    .image = native, .bindCount = 1, .pBinds = &tail_bind};
-	const vk::BindSparseInfo bind_info {.imageOpaqueBindCount = has_tail ? 1u : 0u,
-	                                    .pImageOpaqueBinds    = &tail_binds,
-	                                    .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
-	                                    .pImageBinds          = &level_binds};
+	vk::BindSparseInfo bind_info {.imageOpaqueBindCount = has_tail ? 1u : 0u,
+	                              .pImageOpaqueBinds    = &tail_binds,
+	                              .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
+	                              .pImageBinds          = &level_binds};
+	const bool ready = ready_transfer_queue != nullptr; // Its copies never wait for the GPU.
+	if (!ready) {
+		CommandRecorder::SyncQueue();
+	}
 	{
-		std::lock_guard fence_lock(g_sparse_bind_fence.mutex);
-		if (g_sparse_bind_fence.device != device || g_sparse_bind_fence.fence == nullptr) {
-			if (g_sparse_bind_fence.fence != nullptr && g_sparse_bind_fence.device != nullptr) {
-				g_sparse_bind_fence.device.destroyFence(g_sparse_bind_fence.fence, nullptr);
-				g_sparse_bind_fence.fence = nullptr;
-			}
-			const vk::FenceCreateInfo fence_info {};
-			RequireVulkanSuccess(
-			    device.createFence(&fence_info, nullptr, &g_sparse_bind_fence.fence),
-			    "create texture bind fence");
-			g_sparse_bind_fence.device = device;
-		} else {
-			RequireVulkanSuccess(device.resetFences(1, &g_sparse_bind_fence.fence),
-			                     "reset texture bind fence");
+		Common::LockGuard lock(ready ? ready_transfer_queue_mutex : queue_mutex);
+		if (texture_bind_semaphore == nullptr) [[unlikely]] {
+			texture_bind_semaphore = CreateTimeline(device);
 		}
-		const vk::Fence fence = g_sparse_bind_fence.fence;
-		if (ready_transfer_queue != nullptr) {
-			// Its copies never wait for the GPU, so neither does this.
-			Common::LockGuard lock(ready_transfer_queue_mutex);
-			RequireVulkanSuccess(ready_transfer_queue.bindSparse(1, &bind_info, fence),
-			                     "bind texture memory");
-		} else {
-			CommandRecorder::SyncQueue();
-			Common::LockGuard lock(queue_mutex);
-			RequireVulkanSuccess(queue.bindSparse(1, &bind_info, fence), "bind texture memory");
-		}
-		RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX),
-		                     "wait for texture memory");
+		// Binds of one queue may finish in any order, and the semaphore must only count up.
+		const uint64_t before = texture_binds.load(std::memory_order_relaxed);
+		image.bind            = before + 1u;
+		const vk::TimelineSemaphoreSubmitInfo timeline {.waitSemaphoreValueCount   = 1,
+		                                                .pWaitSemaphoreValues      = &before,
+		                                                .signalSemaphoreValueCount = 1,
+		                                                .pSignalSemaphoreValues    = &image.bind};
+		bind_info.pNext                = &timeline;
+		bind_info.waitSemaphoreCount   = 1;
+		bind_info.pWaitSemaphores      = &texture_bind_semaphore;
+		bind_info.signalSemaphoreCount = 1;
+		bind_info.pSignalSemaphores    = &texture_bind_semaphore;
+		RequireVulkanSuccess((ready ? ready_transfer_queue : queue).bindSparse(1, &bind_info, nullptr),
+		                     "bind texture memory");
+		texture_binds.store(image.bind, std::memory_order_release);
 	}
 
 	image.image = native;
@@ -510,11 +510,93 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
 	CommandRecorder::DrainBeforeDestroy();
-	vmaDestroyImage(allocator, image.image, image.allocation);
+	Free({.image = image.image, .allocation = image.allocation, .bind = std::exchange(image.bind, 0)});
 	m_texture_device_bytes -= std::exchange(image.texture_device_bytes, 0);
 	image.image       = nullptr;
 	image.allocation  = nullptr;
 	image.first_level = 0;
+}
+
+void GraphicContext::DeleteBuffer(vk::Buffer buffer, VmaAllocation allocation) {
+	EXIT_IF(allocator == nullptr || buffer == nullptr);
+
+	CommandRecorder::DrainBeforeDestroy();
+	Free({.buffer = buffer, .allocation = allocation});
+}
+
+void GraphicContext::Free(Freed freed) {
+	// What is left to free still takes room on the card, and one frame can delete a whole scene.
+	constexpr uint64_t MaxFreeingBytes = 128ull << 20u;
+	if (freed.allocation != nullptr) [[likely]] {
+		VmaAllocationInfo2 info {};
+		vmaGetAllocationInfo2(allocator, freed.allocation, &info);
+		freed.size = info.allocationInfo.size;
+		// Shared blocks may stay. Of system memory, GetCacheMemoryUsage already leaves out what the
+		// driver charges to the card.
+		freed.device =
+		    info.dedicatedMemory && IsDeviceLocal(info.allocationInfo.memoryType) ? freed.size : 0;
+	}
+	{
+		std::unique_lock lock(m_free_mutex);
+		if (!m_free_thread.joinable()) [[unlikely]] {
+			m_free_thread = std::jthread([this](const std::stop_token& stop) { FreeThread(stop); });
+		}
+		m_free_done.wait(lock, [&] {
+			return m_freeing_bytes == 0 || m_freeing_bytes + freed.size <= MaxFreeingBytes;
+		});
+		m_freeing_bytes += freed.size;
+		m_freeing_device_bytes += freed.device;
+		m_to_free.push(freed);
+	}
+	m_free_added.notify_one();
+	static const bool ahead = !DisabledByEnvironment("KYTY_FREE_THREAD");
+	if (!ahead) [[unlikely]] {
+		WaitForFrees();
+	}
+}
+
+void GraphicContext::WaitForFrees() {
+	std::unique_lock lock(m_free_mutex);
+	m_free_done.wait(lock, [this] { return m_to_free.empty(); });
+}
+
+void GraphicContext::WaitForRoom(uint64_t size) {
+	if (m_freeing_device_bytes == 0 || !IsOverBudget(static_cast<int64_t>(size))) [[likely]] {
+		return;
+	}
+	std::unique_lock lock(m_free_mutex);
+	m_free_done.wait(lock, [this] { return m_freeing_device_bytes == 0; });
+}
+
+void GraphicContext::FreeThread(const std::stop_token& stop) {
+	KYTY_PROFILER_THREAD("Thread_Free");
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// The GPU thread can wait for it, for a lock of the allocator or for room.
+	(void)Common::Thread::SetCurrentPriorityHighest();
+#endif
+	std::unique_lock lock(m_free_mutex);
+	// Once stopped, what is left is still freed.
+	while (m_free_added.wait(lock, stop, [this] { return !m_to_free.empty(); })) {
+		const auto freed = m_to_free.front();
+		lock.unlock();
+		if (freed.bind != 0) {
+			// No submission may have waited for it yet.
+			const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1,
+			                                  .pSemaphores    = &texture_bind_semaphore,
+			                                  .pValues        = &freed.bind};
+			RequireVulkanSuccess(device.waitSemaphores(&wait, UINT64_MAX), "wait for texture memory");
+		}
+		if (freed.image != nullptr) {
+			vmaDestroyImage(allocator, freed.image, freed.allocation);
+		} else {
+			vmaDestroyBuffer(allocator, freed.buffer, freed.allocation);
+		}
+		lock.lock();
+		m_to_free.pop();
+		m_freeing_bytes -= freed.size;
+		m_freeing_device_bytes -= freed.device;
+		m_free_done.notify_all();
+	}
 }
 
 } // namespace Libs::Graphics

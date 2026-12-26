@@ -92,6 +92,26 @@ struct DrawRunsTestAccess {
 
 namespace {
 
+// The draw threads' lookups of a whole test, of which the GPU thread must have used some.
+void StartLookedAhead() {
+  auto &stats = PerfDiag::GetStats();
+  stats.ahead_images = stats.ahead_images_checked = stats.ahead_buffers = stats.ahead_buffers_checked = 0;
+}
+void CheckLookedAhead(const char *name, bool prepared) {
+  auto &stats = PerfDiag::GetStats();
+  const auto images = stats.ahead_images.exchange(0), images_checked = stats.ahead_images_checked.exchange(0);
+  const auto buffers = stats.ahead_buffers.exchange(0), buffers_checked = stats.ahead_buffers_checked.exchange(0);
+  std::printf("%s: stages looked up ahead: images used %llu, not %llu | buffers used %llu, not %llu\n", name,
+              static_cast<unsigned long long>(images), static_cast<unsigned long long>(images_checked),
+              static_cast<unsigned long long>(buffers), static_cast<unsigned long long>(buffers_checked));
+  const char *ranges = std::getenv("KYTY_DRAW_RANGES");
+  const bool looks = g_look_ahead != 0 && prepared, describes = ranges == nullptr || std::strcmp(ranges, "0") != 0;
+  Require(name, "look ahead", (!prepared && g_look_ahead != 0) ||
+                                  ((images != 0) == looks && (buffers != 0) == (looks && describes)),
+          "no lookup of a draw thread was used, or one was with it off");
+  Require(name, "look ahead check", stats.ahead_wrong == 0, "a lookup of a draw thread was wrong");
+}
+
 // Draws that other threads prepare. The packets change the scissor of some draws and the color
 // table of all, a write in the middle changes tables that draws on both sides of it use, and there
 // are more draws than one run holds. Every pixel must show the last draw over it.
@@ -200,6 +220,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   auto *runs = context.GetDrawRuns();
   Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares draws");
   uint64_t by_threads = 0;
+  StartLookedAhead();
   constexpr u32 rounds = 40;
   for (u32 round = 0; round < rounds; ++round) {
     for (u32 table = 0; table < colors; ++table) {
@@ -400,6 +421,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
   Require(name, "check mode", PerfDiag::GetStats().draws_wrong == 0,
           "other threads found something else than the GPU thread");
+  CheckLookedAhead(name, true);
 
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
@@ -480,6 +502,7 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
   auto &refused = PerfDiag::GetStats().textures_refused;
   auto &waits = PerfDiag::GetStats().run_wait_ns;
   prepared = refused = 0;
+  StartLookedAhead();
   std::chrono::nanoseconds recording{}; // Reading the packets and recording the dispatches.
   for (u32 round = 0; round < rounds; ++round) {
     const bool last = round + 1 == rounds;
@@ -576,6 +599,7 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
   Require(name, "refused textures", refused != 0, "no texture was refused, so nothing was tested");
   Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
           "a prepared dispatch differs from one prepared in order");
+  CheckLookedAhead(name, !none);
 
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
@@ -741,17 +765,19 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
 
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
-  const auto reads = g_worker_reads, dispatches = g_dispatch_runs;
+  const auto reads = g_worker_reads, dispatches = g_dispatch_runs, looks = g_look_ahead;
   CheckDrawRuns(vulkan);
   CheckDispatchRuns(vulkan);
   CheckDispatchRuns(vulkan, true);
   CheckRunsWithHostWords(vulkan);
   if (reads == 1 && dispatches == 1) {
     g_worker_reads = g_dispatch_runs = 2;
+    if (looks == 1) g_look_ahead = 2;
     CheckDrawRuns(vulkan);
     CheckDispatchRuns(vulkan);
     CheckDispatchRuns(vulkan, true);
     CheckRunsWithHostWords(vulkan);
     g_worker_reads = g_dispatch_runs = 1;
+    g_look_ahead = looks;
   }
 }

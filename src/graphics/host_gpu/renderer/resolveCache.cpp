@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <tuple>
 #include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -35,30 +36,38 @@ ResolveStamp ResolveCache::Stamp(const ImageInfo& info, size_t candidates, Image
 		return {};
 	}
 	const auto kind = info.metadata.kind;
-	return {info.data, m_epoch, m_context.GetBufferCache().DrawWindow(),
+	return {info.data, Epoch(), m_context.GetBufferCache().DrawWindow(),
 	        m_context.GetCommandScheduler().DrawTick(),
 	        kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask};
 }
 
 void ResolveCache::Invalidate(GuestRange range) noexcept {
-	++m_epoch;
+	const auto epoch = Epoch() + 1u;
 	for (auto page = range.address >> PageBits; page <= (range.End() - 1u) >> PageBits; ++page) {
-		m_pages[page % PageSlots] = m_epoch;
+		std::atomic_ref(m_pages[page % PageSlots]).store(epoch, std::memory_order_relaxed);
 	}
+	m_epoch.store(epoch, std::memory_order_release);
+}
+
+bool ResolveCache::Unchanged(const ResolveStamp& stamp) noexcept {
+	const auto& range = stamp.range;
+	for (auto page = range.address >> PageBits; page <= (range.End() - 1u) >> PageBits; ++page) {
+		if (std::atomic_ref(m_pages[page % PageSlots]).load(std::memory_order_relaxed) > stamp.epoch) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
 	if (stamp.epoch == 0 ||
-	    (stamp.clear_keys && (stamp.epoch < m_metadata_epoch ||
+	    (stamp.clear_keys && (stamp.epoch < m_metadata_epoch.load(std::memory_order_relaxed) ||
 	                          stamp.window != m_context.GetBufferCache().DrawWindow() ||
 	                          stamp.tick != m_context.GetCommandScheduler().DrawTick()))) {
 		return false;
 	}
-	const auto& range = stamp.range;
-	for (auto page = range.address >> PageBits; page <= (range.End() - 1u) >> PageBits; ++page) {
-		if (m_pages[page % PageSlots] > stamp.epoch) {
-			return false;
-		}
+	if (!Unchanged(stamp)) {
+		return false;
 	}
 	auto& cache = m_context.GetTextureCache();
 	auto& image = cache.m_slot_images[id];
@@ -129,8 +138,78 @@ const TextureBinding* ResolveCache::FindTexture(const ShaderRecompiler::IR::Imag
 	if (kept == nullptr || !Reuse(kept->binding.image_id, kept->binding.desc.stamp)) {
 		return nullptr;
 	}
-	kept->used = ++m_texture_uses;
+	kept->used.store(NextUse(), std::memory_order_relaxed);
 	return &kept->binding;
+}
+
+uint64_t ResolveCache::NextUse() noexcept {
+	const auto use = m_texture_uses.load(std::memory_order_relaxed) + 1u;
+	m_texture_uses.store(use, std::memory_order_relaxed);
+	return use;
+}
+
+// Without the lists, which PeekTexture may not follow. A field that is new fails to compile here.
+static bool SamePlain(const ShaderRecompiler::IR::ImageResource& a, const ShaderRecompiler::IR::ImageResource& b) {
+	const auto fields = [](const ShaderRecompiler::IR::ImageResource& image) {
+		const auto& [source, descriptor_index, first_use_pc, resource_class, numeric_class, dimension, mip_mode,
+		             mip_count, conversion_format, shader_swizzle, srgb_decode, read, written, atomic, atomic64,
+		             unread_or_only, unfiltered_access_only, sample_access_only, depth_compare, skip_degamma, cube,
+		             r128, heap, indirect_root, indirect_mapping_offset, indirect_search_iterations, lists] = image;
+		(void)lists;
+		return std::tie(source, descriptor_index, first_use_pc, resource_class, numeric_class, dimension, mip_mode,
+		                mip_count, conversion_format, shader_swizzle, srgb_decode, read, written, atomic, atomic64,
+		                unread_or_only, unfiltered_access_only, sample_access_only, depth_compare, skip_degamma,
+		                cube, r128, heap, indirect_root, indirect_mapping_offset, indirect_search_iterations);
+	};
+	return fields(a) == fields(b);
+}
+
+static bool IsPlain(const ShaderRecompiler::IR::ImageResource& resource) {
+	return resource.indirect_resources.empty() &&
+	       resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;
+}
+
+bool ResolveCache::PeekTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                               const ShaderRecompiler::IR::DescriptorValue& value,
+                               TextureBinding& binding, bool& whole) {
+	constexpr uint64_t OftenEnough = 256; // Noting each use would make the threads fight for the entry.
+	if (!IsPlain(resource)) [[unlikely]] {
+		return false;
+	}
+	for (auto& kept: std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways)) {
+		const auto version = kept.version.load(std::memory_order_acquire);
+		if ((version & 1u) != 0 || !kept.plain || kept.value != value || !SamePlain(kept.resource, resource)) {
+			continue;
+		}
+		CopyBinding(binding, kept.binding);
+		whole = kept.whole;
+		// What was read above counts only if the GPU thread wrote nothing meanwhile.
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (kept.version.load(std::memory_order_relaxed) != version) [[unlikely]] {
+			return false;
+		}
+		const auto& stamp = binding.desc.stamp;
+		if (stamp.epoch == 0 || !Unchanged(stamp) ||
+		    (stamp.clear_keys && stamp.epoch < m_metadata_epoch.load(std::memory_order_relaxed))) {
+			return false;
+		}
+		if (const auto uses = m_texture_uses.load(std::memory_order_relaxed);
+		    kept.used.load(std::memory_order_relaxed) + OftenEnough < uses) [[unlikely]] {
+			kept.used.store(uses, std::memory_order_relaxed);
+		}
+		return true;
+	}
+	return false;
+}
+
+// Around a change of an entry that PeekTexture may be reading.
+template <typename Entry, typename Change>
+static void ChangeEntry(Entry& entry, Change&& change) {
+	const auto version = entry.version.load(std::memory_order_relaxed);
+	entry.version.store(version + 1u, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	change();
+	entry.version.store(version + 2u, std::memory_order_release);
 }
 
 void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resource,
@@ -141,9 +220,17 @@ void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resou
 		auto* kept = KeptTexture(resource, value);
 		if (kept == nullptr) {
 			const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
-			kept             = &*std::ranges::min_element(place, {}, &Texture::used);
+			kept             = &*std::ranges::min_element(
+			    place, {}, [](const Texture& entry) { return entry.used.load(std::memory_order_relaxed); });
 		}
-		*kept = {resource, value, binding, ++m_texture_uses};
+		ChangeEntry(*kept, [&] {
+			kept->resource = resource;
+			kept->value    = value;
+			kept->binding  = binding;
+			kept->plain    = IsPlain(resource) && binding.mip_views.empty();
+			kept->whole    = m_context.GetTextureCache().m_slot_images[binding.image_id].backing.first_level == 0;
+		});
+		kept->used.store(NextUse(), std::memory_order_relaxed);
 	}
 }
 
@@ -170,7 +257,7 @@ void ResolveCache::SetTextureView(const ShaderRecompiler::IR::ImageResource&   r
                                   const ShaderRecompiler::IR::DescriptorValue& value, ImageId id,
                                   vk::ImageView view) {
 	if (auto* kept = KeptTexture(resource, value); kept != nullptr && kept->binding.image_id == id) {
-		kept->binding.image_view = view;
+		ChangeEntry(*kept, [&] { kept->binding.image_view = view; });
 	}
 }
 

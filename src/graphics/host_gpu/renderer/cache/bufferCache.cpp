@@ -135,7 +135,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 	// Dispatches on the compute queue may read by address through the table.
 	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
 	auto& buffer = m_slot_buffers[id];
-	m_page_table_changes++;
+	m_page_table_changes.fetch_add(1, std::memory_order_relaxed);
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
@@ -145,10 +145,12 @@ void BufferCache::ChangeRegister(BufferId id) {
 		} else {
 			m_page_table[page] = {};
 			if (auto& lookup = m_page_lookups[page % PAGE_LOOKUPS]; lookup.page == page) {
-				lookup = {};
+				std::atomic_ref(lookup.page).store(UINT64_MAX, std::memory_order_relaxed);
 			}
 		}
 	}
+	// Again, for PeekBuffer: who reads this one sees the lookups above gone.
+	m_page_table_changes.fetch_add(1, std::memory_order_release);
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
@@ -213,10 +215,11 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 		VmaAllocationCreateInfo allocation_info {};
 		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 		VmaAllocationInfo memory {};
-		RequireVulkanSuccess(
-		    static_cast<vk::Result>(vmaAllocateMemory(m_graphics.allocator, &requirements,
-		                                              &allocation_info, &backing, &memory)),
-		    "allocate BDA page table memory");
+		RequireVulkanSuccess(m_graphics.Allocate([&] {
+			return vmaAllocateMemory(m_graphics.allocator, &requirements, &allocation_info, &backing,
+			                         &memory);
+		}),
+		                     "allocate BDA page table memory");
 		const vk::SparseMemoryBind bind {.resourceOffset = chunk * BDA_BACKING_SIZE,
 		                                 .size           = BDA_BACKING_SIZE,
 		                                 .memory         = memory.deviceMemory,
@@ -1336,6 +1339,37 @@ const BufferCache::PageLookup* BufferCache::FindPageLookup(uint64_t vaddr, uint6
 	return lookup.page == page && size - 1 < lookup.end - vaddr ? &lookup : nullptr;
 }
 
+void BufferCache::NoteLookup(uint64_t page, uint64_t end, BufferId id) noexcept {
+	auto& lookup = m_page_lookups[page % PAGE_LOOKUPS];
+	lookup.tick  = m_gc_tick;
+	if (lookup.page == page && lookup.end == end && lookup.id == id) [[likely]] {
+		return;
+	}
+	const auto version = lookup.version;
+	std::atomic_ref(lookup.version).store(version + 1u, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	std::atomic_ref(lookup.page).store(page, std::memory_order_relaxed);
+	std::atomic_ref(lookup.end).store(end, std::memory_order_relaxed);
+	std::atomic_ref(lookup.id.index).store(id.index, std::memory_order_relaxed);
+	std::atomic_ref(lookup.version).store(version + 2u, std::memory_order_release);
+}
+
+BufferId BufferCache::PeekBuffer(uint64_t vaddr, uint64_t size) noexcept {
+	if (vaddr == 0) {
+		return NULL_BUFFER_ID;
+	}
+	const auto page    = vaddr >> CACHING_PAGEBITS;
+	auto&      lookup  = m_page_lookups[page % PAGE_LOOKUPS];
+	const auto version = std::atomic_ref(lookup.version).load(std::memory_order_acquire);
+	const bool same    = std::atomic_ref(lookup.page).load(std::memory_order_relaxed) == page;
+	const auto end     = std::atomic_ref(lookup.end).load(std::memory_order_relaxed);
+	const BufferId id {std::atomic_ref(lookup.id.index).load(std::memory_order_relaxed)};
+	std::atomic_thread_fence(std::memory_order_acquire);
+	const bool stable = (version & 1u) == 0 &&
+	                    std::atomic_ref(lookup.version).load(std::memory_order_relaxed) == version;
+	return stable && same && size - 1 < end - vaddr ? id : BufferId {};
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
@@ -1632,8 +1666,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	const auto page = vaddr >> CACHING_PAGEBITS;
-	m_page_lookups[page % PAGE_LOOKUPS] = {
-	    .page = page, .end = buffer.CpuAddress() + buffer.Size(), .tick = m_gc_tick, .id = id};
+	NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written && written_parts.empty(), is_texel_buffer);
 	const auto note = [&](uint64_t address, uint64_t bytes) {
 		m_gpu_modified_ranges.Add(address, bytes);

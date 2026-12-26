@@ -138,7 +138,8 @@ private:
 	[[nodiscard]] Memory* FindMovable(uint64_t size) const;
 	// Gives a view that moved the kinds a new one would have. False if only a new one can.
 	[[nodiscard]] bool RenewKinds(View& view) const;
-	void               CheckMoved(const View& view);
+	// Counts the slots that do not select what the table's copy says.
+	void               CheckSlots(const View& view);
 	void               DropView(View& view);
 	void               MarkDirty(Memory& memory, size_t begin, size_t end);
 	template <bool track>
@@ -193,7 +194,7 @@ private:
 	vk::DescriptorSetLayout                           m_layout = nullptr;
 	vk::DescriptorPool                                m_pool   = nullptr;
 	vk::DescriptorSet                                 m_set    = nullptr;
-	uint64_t m_made = 0, m_moved = 0, m_wrong = 0; // Statistics: tables, and slots.
+	uint64_t m_made = 0, m_moved = 0, m_probed = 0, m_wrong = 0; // Statistics: tables, and slots.
 
 	friend struct ImageHeapTestAccess;
 };

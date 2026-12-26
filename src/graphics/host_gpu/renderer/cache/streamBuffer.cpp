@@ -5,7 +5,6 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <cstring>
@@ -100,9 +99,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	if (usage == MemoryUsage::DeviceLocal && size > GraphicContext::MemoryBlockSize / 2) {
+		graphics.WaitForRoom(size);
+	}
+	const auto result = graphics.Allocate([&] {
+		return vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                       &allocation_info, &native_buffer, &m_allocation, &allocation_result);
+	});
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
@@ -145,8 +148,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer
 
 Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
-		CommandRecorder::DrainBeforeDestroy();
-		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+		m_graphics->DeleteBuffer(m_buffer, m_allocation);
 	}
 }
 

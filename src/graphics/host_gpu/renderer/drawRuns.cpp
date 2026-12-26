@@ -117,6 +117,7 @@ NotedDraw& DrawRuns::Next() {
 	EXIT_IF(Empty());
 	auto& slot  = At(m_recorded);
 	auto  first = m_recorded;
+	m_at.store(first, std::memory_order_relaxed);
 	if (m_claimed.load(std::memory_order_relaxed) == first &&
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
 		return slot.draw;
@@ -163,8 +164,16 @@ void DrawRuns::CloseForReaders(uint64_t window) {
 #endif
 }
 
-bool DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
+void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings) const {
+	m_context.GetRenderExecutor().LookUpAhead(stage, window, bindings);
+	stage.ahead = &bindings;
+}
+
+bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
+	auto& slot               = At(number);
 	auto& draw               = slot.draw;
+	// Not while the GPU thread waits for this very draw.
+	const auto looks_up      = [&] { return g_look_ahead != 0 && m_at.load(std::memory_order_relaxed) < number; };
 	draw.state.vertex_ranges = nullptr;
 	bool       by_address    = false;
 	const auto reads         = [](const ShaderStageRuntime& stage) { return stage.module->info.info.uses_dma; };
@@ -186,6 +195,7 @@ bool DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 				DescribeBuffers(m_context.GetGraphics(), {&only, 1u}, stage, draw.vertex_stage_buffers);
 				stage.buffer_ranges = &draw.vertex_stage_buffers;
 			}
+			if (draw.ready && looks_up()) LookUp(draw.compute.stage, draw.window, draw.vertex_bindings);
 		} else {
 			const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
 			    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
@@ -193,6 +203,11 @@ bool DrawRuns::Prepare(Slot& slot, PipelineCache::Finder& finder) const {
 			by_address = found && (reads(draw.state.vertex_info[0].stage) ||
 			                       (draw.state.ps_active && reads(draw.state.ps_input_info.stage)));
 			if (found && m_describes) Describe(draw);
+			if (found && looks_up()) {
+				auto& pixel = draw.state.ps_input_info.stage;
+				LookUp(draw.state.vertex_info[0].stage, draw.window, draw.vertex_bindings);
+				if (draw.state.ps_active) LookUp(pixel, draw.window, draw.pixel_bindings);
+			}
 			draw.ready = found;
 		}
 	} catch (const Common::CheckFailed&) {
@@ -239,9 +254,8 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 				{
 					const std::shared_lock lock {readers};
 					for (auto draw = first; draw < last; ++draw) {
-						auto&      slot = At(draw);
-						const auto now  = slot.draw.window;
-						if (Prepare(slot, finder)) window = now;
+						const auto now = At(draw).draw.window;
+						if (Prepare(draw, finder)) window = now;
 					}
 				}
 				if (window && g_close_for_readers) CloseForReaders(*window);

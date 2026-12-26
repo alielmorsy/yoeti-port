@@ -225,17 +225,11 @@ static bool WrittenPartsEnabled() {
 	return WrittenPartsMode() != 0;
 }
 
-// The rule below follows from the shader alone, so it is off until a game run with KYTY_WRITTEN_PARTS=2
-// has shown no wrong part; 1 turns it on as well.
-static bool StoredEndEnabled() {
-	static const bool enabled = WrittenPartsEnabled() && std::getenv("KYTY_WRITTEN_PARTS") != nullptr;
-	return enabled;
-}
-
 // This shader appends vertices of 52 bytes. It binds each attribute as an array of its own that begins
 // at the attribute, so the arrays reach past the vertices by the attribute's offset, into an image
 // table that follows. Its stores have no offset within a record, and a record past the last one is
-// dropped, so of the last record it only reaches as much as it stores.
+// dropped, so of the last record it only reaches as much as it stores. A game run with
+// KYTY_WRITTEN_PARTS=2 has shown no wrong part.
 uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
                    const ShaderBufferResource& descriptor, uint64_t size) {
 	constexpr uint32_t Vertex = 52;
@@ -993,10 +987,9 @@ static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
 	                 reader, used, check, refusal.unsupported, now);
 }
 
-static vk::Sampler NativeSampler(RenderContext&                       context,
-                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                                 uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value) {
+static ShaderSamplerResource SamplerDescriptor(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                               uint32_t index,
+                                               const ShaderRecompiler::IR::DescriptorValue& value) {
 	auto        descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
 	const auto& sampler = program.info.samplers[index];
 	if (!sampler.depth_compare) {
@@ -1005,7 +998,15 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	if (sampler.force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
+	return descriptor;
+}
+
+static vk::Sampler NativeSampler(RenderContext&                       context,
+                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                 uint32_t index,
+                                 const ShaderRecompiler::IR::DescriptorValue& value) {
+	return context.GetSamplerCache().GetSampler(SamplerDescriptor(program, index, value),
+	                                            program.info.samplers[index].integer_border);
 }
 
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
@@ -1085,21 +1086,28 @@ void RenderExecutor::FetchAhead(const NotedDraw& draw) const {
 		(one(arrays.data(), arrays.size() * sizeof(arrays[0])), ...);
 	};
 	const auto stage = [&](const PipelineCache::DrawTables::Stage& tables,
-	                       const std::vector<ShaderBufferRange>&   ranges) {
+	                       const std::vector<ShaderBufferRange>& ranges, const PreparedBindings* ahead) {
 		const auto& resources = tables.resources;
 		fetch(tables.read.held, resources.buffers, resources.samplers, resources.flattened_srt,
 		      resources.user_data);
 		const auto& images = tables.module->info.info.images;
-		if (g_lookup_tables && !m_lod_stats && images.size() == resources.images.size()) {
+		if (ahead != nullptr && ahead->images_cache_valid) [[likely]] {
+			fetch(ahead->image_values, ahead->buffer_sources, ahead->samplers);
+			for (const auto& image: ahead->images) {
+				if (image.image_id) m_context.GetTextureCache().FetchImage(image.image_id);
+			}
+		} else if (g_lookup_tables && !m_lod_stats && images.size() == resources.images.size()) {
 			for (size_t i = 0; i < images.size(); ++i) {
 				if (!images[i].heap) m_context.GetResolveCache().PrefetchTexture(images[i], resources.images[i]);
 			}
 		}
 		for (const auto& range: ranges) m_context.GetBufferCache().FetchLookup(range.address);
 	};
-	stage(draw.tables.vertex, draw.vertex_stage_buffers);
-	if (!std::holds_alternative<DispatchArgs>(draw.args) && draw.state.ps_active) {
-		stage(draw.tables.pixel, draw.pixel_stage_buffers);
+	const bool dispatch = std::holds_alternative<DispatchArgs>(draw.args);
+	stage(draw.tables.vertex, draw.vertex_stage_buffers,
+	      dispatch ? draw.compute.stage.ahead : draw.state.vertex_info[0].stage.ahead);
+	if (!dispatch && draw.state.ps_active) {
+		stage(draw.tables.pixel, draw.pixel_stage_buffers, draw.state.ps_input_info.stage.ahead);
 	}
 	PerfDiag::GetStats().fetched_ahead.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1112,6 +1120,11 @@ static void CopyKept(TextureBinding& to, const TextureBinding& from) {
 		to = from;
 		return;
 	}
+	CopyBinding(to, from);
+	to.mip_views = from.mip_views;
+}
+
+void CopyBinding(TextureBinding& to, const TextureBinding& from) {
 	using Desc = TextureCache::ImageDesc;
 	static_assert(std::is_trivially_copyable_v<Desc> && std::is_standard_layout_v<ImageInfo>);
 	// Copy a field that is new to one of these below as well. The one of ImageInfo is copied anyway.
@@ -1122,7 +1135,6 @@ static void CopyKept(TextureBinding& to, const TextureBinding& from) {
 	to.image_id   = from.image_id;
 	to.image_view = from.image_view;
 	to.layout     = from.layout;
-	to.mip_views  = from.mip_views;
 	auto*       target = reinterpret_cast<char*>(&to.desc.info);
 	const auto* source = reinterpret_cast<const char*>(&from.desc.info);
 	std::memcpy(target, source, Levels);
@@ -1133,6 +1145,168 @@ static void CopyKept(TextureBinding& to, const TextureBinding& from) {
 	to.desc.stencil_clear = from.desc.stencil_clear;
 	to.desc.overwritten   = from.desc.overwritten;
 	to.desc.stamp         = from.desc.stamp;
+}
+
+// Without the lock of fetch_add: nobody else counts there, and a count lost to a print does no harm.
+static void CountOnGpuThread(std::atomic<uint64_t>& count) {
+	count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+}
+
+void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window,
+                                 PreparedBindings& prepared) const {
+	KYTY_PROFILER_FUNCTION();
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	const auto& images   = program.info.images;
+	prepared.images_cache_valid = false;
+	prepared.buffers_table      = 0;
+	// Before the lookups: they hold as long as the GPU thread still finds these.
+	auto&      buffers = m_context.GetBufferCache();
+	const auto table   = buffers.PageTableChanges();
+	auto&      cache   = m_context.GetResolveCache();
+	const auto epoch   = cache.Epoch();
+
+	if (!m_lod_stats && !images.empty() && images.size() == snapshot.images.size() &&
+	    program.shader_hash != g_depth_writer) [[likely]] {
+		prepared.images.resize(images.size());
+		prepared.image_sources.resize(images.size());
+		bool     all        = true;
+		bool     clear_keys = false;
+		uint64_t tick       = 0;
+		for (size_t i = 0; i < images.size(); i++) {
+			auto&       image    = prepared.images[i];
+			const auto& resource = images[i];
+			const auto& value    = snapshot.images[i];
+			if (resource.heap) {
+				image = {};
+				continue;
+			}
+			// The GPU thread looks up again what is not marked here.
+			prepared.image_sources[i] = {};
+			// As ResolveTexture, without what it checks of storage images.
+			if (!resource.written && !resource.atomic64) {
+				const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+				if (descriptor.IsNull() ||
+				    ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
+					image = {.layout = vk::ImageLayout::eGeneral};
+					continue;
+				}
+			}
+			bool whole = false;
+			if (!cache.PeekTexture(resource, value, image, whole)) {
+				all = false;
+				continue;
+			}
+			image.mip_views.clear();
+			prepared.image_sources[i] = {value, runtime.module->id};
+			all &= whole;
+			if (const auto& stamp = image.desc.stamp; stamp.clear_keys) {
+				all &= stamp.window == window && (!clear_keys || stamp.tick == tick);
+				clear_keys = true;
+				tick       = stamp.tick;
+			}
+		}
+		if (all) [[likely]] {
+			prepared.image_values          = snapshot.images;
+			prepared.images_module         = runtime.module->id;
+			prepared.images_resolve_epoch  = epoch;
+			prepared.images_window         = window;
+			// A tick that a stamp was made in. If it is still the current one, it is DrawTick as well.
+			prepared.images_tick           = tick;
+			prepared.images_has_clear_keys = clear_keys;
+			prepared.images_cache_valid    = true;
+		}
+	}
+
+	if (prepared.sampler_module != runtime.module->id ||
+	    !SameDescriptorValues(prepared.sampler_values, snapshot.samplers)) {
+		prepared.sampler_module = 0;
+		prepared.samplers.clear();
+		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+			const auto& sampler = program.info.samplers[i];
+			prepared.samplers.push_back(m_context.GetSamplerCache().PeekSampler(
+			    SamplerDescriptor(program, i, snapshot.samplers[sampler.snapshot_index]), sampler.integer_border));
+		}
+		if (std::ranges::all_of(prepared.samplers, [](vk::Sampler sampler) { return sampler != nullptr; }))
+		    [[likely]] {
+			prepared.sampler_module = runtime.module->id;
+			prepared.sampler_values = snapshot.samplers;
+		}
+	}
+
+	if (runtime.buffer_ranges != nullptr) [[likely]] {
+		const auto& ranges = *runtime.buffer_ranges;
+		prepared.buffer_sources.resize(ranges.size());
+		bool all = std::ranges::all_of(snapshot.gpu_srt_words, [&](const auto& word) {
+			return static_cast<bool>(buffers.PeekBuffer(word.second, sizeof(uint32_t)));
+		});
+		for (size_t i = 0; all && i < ranges.size(); ++i) {
+			const auto [address, size] = ranges[i];
+			auto& source               = prepared.buffer_sources[i];
+			source                     = {};
+			if (size != 0) {
+				source = {address, size, buffers.PeekBuffer(address, size)};
+				all    = static_cast<bool>(source.id);
+			}
+		}
+		prepared.buffers_table = all ? table : 0u;
+	}
+}
+
+PreparedBindings& RenderExecutor::BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const {
+	if (stage.ahead == nullptr) {
+		return own;
+	}
+	auto&       stats = PerfDiag::GetStats();
+	const auto& ahead = *stage.ahead;
+	const bool  holds = stage.module->info.info.images.empty() ||
+	                    (ahead.images_cache_valid &&
+	                     ahead.images_resolve_epoch == m_context.GetResolveCache().Epoch() &&
+	                     (!ahead.images_has_clear_keys ||
+	                      (ahead.images_window == m_context.GetBufferCache().DrawWindow() &&
+	                       ahead.images_tick == m_context.GetCommandScheduler().CurrentTick())));
+	CountOnGpuThread(holds ? stats.ahead_images : stats.ahead_images_checked);
+	return holds ? *stage.ahead : own;
+}
+
+static void ReportAhead(uint64_t wrong, std::string_view what, uint64_t shader) {
+	if (wrong != 0 && PerfDiag::GetStats().ahead_wrong.fetch_add(wrong, std::memory_order_relaxed) < 16) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("KYTY_LOOK_AHEAD: {} wrong {}, shader 0x{:016x}\n", wrong, what, shader));
+	}
+}
+
+// ResolveTexture calls FindImage, which may apply a pending color clear that a kept lookup would not. So a
+// run without a difference proves nothing about color clears.
+void RenderExecutor::CheckAhead(const ShaderStageRuntime& runtime, const PreparedBindings& prepared) {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	uint64_t    wrong    = 0;
+	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		if (program.info.images[i].heap) continue;
+		const auto  again = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		const auto& found = prepared.images[i];
+		// The view that TextureCache::FindTexture would give: LookUpAhead leaves out images that lack a level
+		// or have a view for each.
+		const auto  has_view = [&] {
+			auto& image = m_context.GetTextureCache().GetImage(again.image_id);
+			return image.backing.first_level == 0 && image.FindView(again.desc.view_info) == found.image_view;
+		};
+		wrong += again.image_id != found.image_id ||
+		                 (again.image_id && (again.desc.type != found.desc.type ||
+		                                     again.desc.view_info != found.desc.view_info ||
+		                                     (found.image_view != nullptr && !has_view())))
+		             ? 1u
+		             : 0u;
+	}
+	m_refused.reset();
+	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+		wrong += NativeSampler(m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]) !=
+		                 prepared.samplers[i]
+		             ? 1u
+		             : 0u;
+	}
+	ReportAhead(wrong, "images or samplers", program.shader_hash);
 }
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
@@ -1296,6 +1470,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
 		}
 	}
+	if (g_look_ahead == 2 && runtime.ahead == &prepared && program.shader_hash != g_depth_writer) [[unlikely]] {
+		CheckAhead(runtime, prepared);
+	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.info.user_data_registers) {
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
@@ -1387,6 +1564,33 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	std::ranges::transform(stages, runtimes.begin(), [](const auto* stage) { return stage->runtime; });
 	for (auto* stage: stages) {
 		auto& prepared = *stage;
+		if (auto* ahead = prepared.runtime->ahead; ahead != nullptr) {
+			const bool holds = ahead->buffers_table != 0 && ahead->buffers_table == cache.PageTableChanges();
+			auto&      stats = PerfDiag::GetStats();
+			CountOnGpuThread(holds ? stats.ahead_buffers : stats.ahead_buffers_checked);
+			if (holds && g_look_ahead == 2) [[unlikely]] {
+				// Described anew, not the ranges of the draw thread. If the guest changes its memory map in
+				// between, a range that was right may count as wrong, which is rare.
+				DescribeBuffers(m_context.GetGraphics(), std::span {runtimes}.first(stages.size()),
+				                *prepared.runtime, prepared.buffer_ranges);
+				const auto& ranges = prepared.buffer_ranges;
+				uint64_t    wrong  = ahead->buffer_sources.size() != ranges.size() ? 1u : 0u;
+				for (size_t i = 0; wrong == 0 && i < ranges.size(); ++i) {
+					const auto& [address, size, id] = ahead->buffer_sources[i];
+					const auto range = size != 0 ? ShaderBufferRange {address, size} : ShaderBufferRange {};
+					wrong += range != (ranges[i].size != 0 ? ranges[i] : ShaderBufferRange {}) ||
+					                 (size != 0 && (cache.OwnerOf(address) != id ||
+					                                (address != 0 && !cache.GetBuffer(id).IsInBounds(address, size))))
+					             ? 1u
+					             : 0u;
+				}
+				ReportAhead(wrong, "buffers", prepared.runtime->module->info.shader_hash);
+			}
+			if (holds) [[likely]] {
+				if (ahead != stage) prepared.buffer_sources.swap(ahead->buffer_sources);
+				continue;
+			}
+		}
 		for (const auto& [index, address]: prepared.runtime->resources->gpu_srt_words) {
 			(void)cache.FindBuffer(address, sizeof(uint32_t));
 		}
@@ -1449,9 +1653,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			    [[unlikely]] {
 				nodes         = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
 				written_parts = {&nodes, 1};
-			} else if (const auto end = StoredEndEnabled() ? StoredEnd(program.shader_hash, resource,
-			                                                              descriptor, source.size)
-			                                                  : 0u;
+			} else if (const auto end = WrittenPartsEnabled() ? StoredEnd(program.shader_hash, resource,
+			                                                                 descriptor, source.size)
+			                                                     : 0u;
 			           end != 0u) [[unlikely]] {
 				nodes         = {0u, end};
 				written_parts = {&nodes, 1};

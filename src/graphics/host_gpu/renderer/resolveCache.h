@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -24,11 +25,14 @@ public:
 	// The images or stencil plane records over the range changed.
 	void Invalidate(GuestRange range) noexcept;
 	// Surface metadata appeared, which color metadata at its address replaces when it is resolved.
-	void InvalidateMetadata() noexcept { m_metadata_epoch = ++m_epoch; }
+	void InvalidateMetadata() noexcept {
+		m_metadata_epoch.store(Epoch() + 1u, std::memory_order_relaxed);
+		NoteClears();
+	}
 	// A pending HTile clear appeared or went away. No lookup depends on it, but a bound target does.
-	void NoteClears() noexcept { m_epoch++; }
-	// Changes with all of the above.
-	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch; }
+	void NoteClears() noexcept { m_epoch.store(Epoch() + 1u, std::memory_order_release); }
+	// Changes with all of the above, and last: who reads it on another thread sees what led to it.
+	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch.load(std::memory_order_acquire); }
 	// The stamp of a FindImage whose first loop matched `found` among `candidates` images, block
 	// aliases aside.
 	[[nodiscard]] ResolveStamp Stamp(const ImageInfo& info, size_t candidates, ImageId found) const;
@@ -50,6 +54,12 @@ public:
 	                                                const ShaderRecompiler::IR::DescriptorValue& value);
 	void SetTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                const ShaderRecompiler::IR::DescriptorValue& value, const TextureBinding& binding);
+	// Any thread, while the GPU thread changes what is kept: copies what FindTexture would find, or
+	// returns false. It holds while Epoch stays the one read before the call and, with clear keys in its
+	// stamp, in the draw window and tick of the stamp. whole: the image has all its levels.
+	[[nodiscard]] bool PeekTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+	                               const ShaderRecompiler::IR::DescriptorValue& value,
+	                               TextureBinding& binding, bool& whole);
 	// Fetches what FindTexture will look at.
 	void PrefetchTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                     const ShaderRecompiler::IR::DescriptorValue& value) const;
@@ -67,6 +77,9 @@ public:
 
 private:
 	void FetchImage(ImageId id) const noexcept;
+	// Whether no image came or went over the stamp's range since. Any thread.
+	[[nodiscard]] bool     Unchanged(const ResolveStamp& stamp) noexcept;
+	[[nodiscard]] uint64_t NextUse() noexcept;
 
 	struct Color {
 		HW::RenderTarget registers {};
@@ -80,10 +93,14 @@ private:
 	};
 
 	struct Texture {
+		// For PeekTexture: odd while the GPU thread changes the entry.
+		std::atomic<uint32_t>                 version {0};
+		bool                                  plain = false; // Holds no list that another thread could lose.
+		bool                                  whole = false; // See PeekTexture.
 		ShaderRecompiler::IR::ImageResource   resource;
 		ShaderRecompiler::IR::DescriptorValue value;
 		TextureBinding                        binding;
-		uint64_t                              used = 0; // m_texture_uses at its last use.
+		std::atomic<uint64_t>                 used {0}; // m_texture_uses at about its last use.
 	};
 	// Each place holds TextureWays textures. A scene binds several thousand per frame.
 	static constexpr uint32_t TextureBits = 14;
@@ -96,8 +113,9 @@ private:
 	                                   const ShaderRecompiler::IR::DescriptorValue& value);
 
 	RenderContext&                                  m_context;
-	uint64_t                                        m_epoch          = 1;
-	uint64_t                                        m_metadata_epoch = 0;
+	// The GPU thread writes all of these. PeekTexture reads them on others.
+	std::atomic<uint64_t>                           m_epoch {1};
+	std::atomic<uint64_t>                           m_metadata_epoch {0};
 	// The epoch of the last change over each page. Pages this many apart share an entry, which only
 	// drops results too early.
 	static constexpr uint32_t PageBits  = 20;
@@ -107,7 +125,7 @@ private:
 	Depth                                           m_depth;
 	const uint32_t       m_texture_bits = g_lookup_tables ? TextureBits : 12u;
 	const uint32_t       m_texture_ways = g_lookup_tables ? TextureWays : 1u;
-	uint64_t             m_texture_uses = 0;
+	std::atomic<uint64_t> m_texture_uses {0};
 	std::vector<Texture> m_textures = std::vector<Texture>(m_texture_ways * (size_t {1} << m_texture_bits));
 };
 

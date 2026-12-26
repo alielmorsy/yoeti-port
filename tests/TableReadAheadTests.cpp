@@ -230,6 +230,7 @@ TableReadAhead::Counts Await(TableReadAhead& ahead, uint64_t lists = 1) {
 		std::this_thread::sleep_for(std::chrono::microseconds(100));
 		const auto counts = ahead.TakeCounts();
 		sum.lists += counts.lists;
+		sum.compute_lists += counts.compute_lists;
 		sum.cut_lists += counts.cut_lists;
 		sum.read += counts.read;
 		sum.passed += counts.passed;
@@ -373,8 +374,13 @@ void TestDispatchInputs() {
 		commands.Packet(Pm4::IT_DISPATCH_INDIRECT, {static_cast<uint32_t>(OtherAt),
 		                                            static_cast<uint32_t>(OtherAt >> 32u), 1u});
 	}
+	// Counts threads in groups of a size that no packet has set.
+	commands.Compute(ShaderA, Table(0));
+	commands.Packet(Pm4::IT_DISPATCH_INDIRECT, {static_cast<uint32_t>(OtherAt), static_cast<uint32_t>(OtherAt >> 32u),
+	                                            1u | Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS});
 	const auto list = ahead.Submit(0, commands.Store());
-	Check(Await(ahead).read == 10u, "a dispatch was not read");
+	const auto read = Await(ahead);
+	Check(read.read == 10u && read.no_registers == 1u, "a dispatch was not read, or one of unknown group size was");
 	ahead.Begin(list.get());
 	const auto take = [&](uint32_t index, std::array<uint32_t, 3> groups, uint64_t args) {
 		const std::array user_data {static_cast<uint32_t>(Table(index)),
@@ -584,15 +590,18 @@ void TestStopAndOvertaking() {
 	Guest::Reset();
 	StoreTables();
 	const auto     plan = TablePlan(ShaderType::Compute);
-	TableReadAhead ahead(TestMemory, false);
+	TableReadAhead ahead(TestMemory, false, nullptr, 2);
 	Learn(ahead, plan, ShaderA);
 	Commands commands = Dispatches(6);
 	for (uint32_t i = 0; i < 2000u; ++i) {
 		commands.Compute(ShaderA, Slow);
 		commands.Dispatch();
 	}
-	auto list = ahead.Submit(0, commands.Store());
-	while (Guest::slow_reads == 0) std::this_thread::yield();
+	Guest::hold = true;
+	auto list   = ahead.Submit(0, commands.Store());
+	(void)ahead.Submit(1, commands.Store());
+	while (Guest::slow_reads < 2u) std::this_thread::yield(); // One of each helper.
+	Guest::hold      = false;
 	const auto start = std::chrono::steady_clock::now();
 	ahead.Stop();
 	Check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1) && Guest::slow_reads < 1000u,
@@ -604,7 +613,7 @@ void TestStopAndOvertaking() {
 		ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
 		Check(Take(ahead, plan, ShaderA, Table(i), taken) == (i >= Leads), "a finished result was lost");
 	}
-	ahead.TakeCounts();
+	Check(ahead.TakeCounts().cut_lists == 2u, "a stopped helper read its list to the end");
 	for (size_t i = 6; i < commands.work.size(); ++i)
 		ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
 	Check(!Take(ahead, plan, ShaderA, Slow, taken) && ahead.TakeCounts().overtaken == 1u,
@@ -624,12 +633,21 @@ void TestStopAndOvertaking() {
 
 // A called buffer the guest fills only after the submission. The helper leaves the list there; once the
 // GPU thread gets there, the helper reads on from its place, with its registers.
-void TestResume() {
+// beside: all that in another queue than 0, whose helper is busy with a list meanwhile.
+void TestResume(bool beside) {
 	Guest::Reset();
 	StoreTables();
 	const auto     plan = TablePlan(ShaderType::Compute);
-	TableReadAhead ahead(TestMemory, false);
+	TableReadAhead ahead(TestMemory, false, nullptr, 2);
 	Learn(ahead, plan, ShaderA);
+	if (beside) {
+		Commands slow {OtherAt + 0x1000};
+		slow.Compute(ShaderA, Slow);
+		slow.Dispatch();
+		Guest::hold = true;
+		(void)ahead.Submit(0, slow.Store());
+		while (Guest::slow_reads == 0) std::this_thread::yield();
+	}
 	constexpr uint32_t Before = 4, Calls = 8, After = 200;
 	Commands           called {OtherAt}, list {ListAt};
 	for (uint32_t i = 0; i < Calls; ++i) called.Dispatch(); // With the registers of the caller.
@@ -645,7 +663,7 @@ void TestResume() {
 	}
 	Guest::Write(OtherAt, std::array {0x12345678u});
 	const auto commands  = list.Store();
-	const auto submitted = ahead.Submit(0, commands);
+	const auto submitted = ahead.Submit(beside ? 1 : 0, commands);
 	auto       counts    = Await(ahead);
 	Check(counts.read == Before && counts.cut_lists == 1u, "an unwritten buffer did not end the list");
 
@@ -679,6 +697,7 @@ void TestResume() {
 		      "a result of a resumed list was not used");
 	}
 	ahead.End(true);
+	Guest::hold = false;
 }
 
 // A register list in memory that is not the guest's own, as constant ones of the game's image are.
@@ -1159,7 +1178,7 @@ void TestLead() {
 	first.Compute(ShaderA, Slow);
 	first.Dispatch();
 	Guest::hold = true;
-	(void)ahead.Submit(1, first.Store());
+	(void)ahead.Submit(0, first.Store());
 	while (Guest::slow_reads == 0) std::this_thread::yield();
 	const auto commands = Dispatches();
 	const auto list     = ahead.Submit(0, commands.Store());
@@ -1173,6 +1192,148 @@ void TestLead() {
 	ahead.NextPacket(commands.work[5], Pm4::IT_DISPATCH_DIRECT);
 	Check(Take(ahead, plan, ShaderA, Table(5), taken), "the first dispatch after the lead had no result");
 	ahead.End(true);
+}
+
+// While the helper of queue 0 is busy with a long list, those of the other queues are read, unless one
+// helper reads all.
+void TestOwnHelpers() {
+	constexpr uint32_t Behind = 4;
+	for (const uint32_t helpers: {1u, 2u}) {
+		Guest::Reset();
+		StoreTables();
+		const auto     plan = TablePlan(ShaderType::Compute);
+		TableReadAhead ahead(TestMemory, false, nullptr, helpers);
+		Learn(ahead, plan, ShaderA);
+		Commands graphics {OtherAt};
+		graphics.Compute(ShaderA, Slow);
+		graphics.Dispatch();
+		for (uint32_t i = 0; i < Behind; ++i) {
+			graphics.Compute(ShaderA, Table(20u + i));
+			graphics.Dispatch();
+		}
+		Guest::hold     = true;
+		const auto held = ahead.Submit(0, graphics.Store());
+		while (Guest::slow_reads == 0) std::this_thread::yield();
+		const auto commands = Dispatches();
+		const auto list     = ahead.Submit(1, commands.Store());
+		const auto take     = [&](TableReadAhead::List* from, const uint32_t* packet, uint32_t table) {
+			ahead.Begin(from);
+			ahead.NextPacket(packet, Pm4::IT_DISPATCH_DIRECT);
+			Taken      taken;
+			const bool used = Take(ahead, plan, ShaderA, Table(table), taken);
+			ahead.End(false);
+			return used && SameAsDirect(plan, ShaderA, Table(table), taken);
+		};
+		if (helpers == 1u) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			const auto counts = ahead.TakeCounts();
+			Check(counts.read == 0u && counts.lists == 0u, "a single helper read two lists at once");
+			Guest::hold = false;
+			Check(Await(ahead, 2).read == Total + Behind, "a single helper did not read both lists");
+		} else {
+			const auto counts = Await(ahead);
+			Check(counts.read == Total && counts.lists == 1u && counts.compute_lists == 1u,
+			      "a compute list waited for a graphics list");
+		}
+		for (uint32_t i = 0; i < Total; ++i) {
+			Check(take(list.get(), commands.work[i], i), "a result of a compute list was not used");
+		}
+		if (helpers == 2u) {
+			Check(!take(held.get(), graphics.work[1], 20u), "a result was there before it was read");
+			const auto missed = ahead.TakeCounts();
+			Check(missed.overtaken == 1u && missed.compute_overtaken == 0u && missed.compute_unread == 0u,
+			      "a graphics stage was counted as one of a compute list");
+			Guest::hold       = false;
+			const auto counts = Await(ahead);
+			Check(counts.read + counts.passed == Behind && counts.compute_lists == 0u,
+			      "the graphics list was not read on");
+		} else {
+			for (uint32_t i = 0; i < Behind; ++i) {
+				Check(take(held.get(), graphics.work[1u + i], 20u + i), "a result of a graphics list was not used");
+			}
+		}
+	}
+}
+
+// Both helpers fill the places, nearly all of them, while two threads take the results and others are
+// left over from finished lists. Each result read goes to one taker, and is right.
+void TestHelpersShareRoom() {
+	Guest::Reset();
+	StoreTables();
+	constexpr uint32_t Rounds = 10, Lists = 9, Count = 3000, Tables = 64;
+	const auto         plan = TablePlan(ShaderType::Compute);
+	TableReadAhead     ahead(TestMemory, false, nullptr, 2);
+	Learn(ahead, plan, ShaderA);
+	Commands commands {ListAt};
+	for (uint32_t i = 0; i < Count; ++i) {
+		commands.Compute(ShaderA, Table(i % Tables));
+		commands.Dispatch();
+	}
+	const auto stored = commands.Store();
+	const auto finish = [&](TableReadAhead::List* list) {
+		ahead.Begin(list);
+		ahead.End(true);
+	};
+	uint64_t all = 0, no_room = 0;
+	for (uint32_t round = 0; round < Rounds; ++round) {
+		// Nobody takes these. Their places are free once they are finished, for either helper.
+		const std::array left {ahead.Submit(0, stored), ahead.Submit(1, stored)};
+		Await(ahead, left.size());
+		for (const auto& list: left) finish(list.get());
+
+		std::vector<std::shared_ptr<TableReadAhead::List>> lists;
+		for (uint32_t i = 0; i < Lists; ++i) lists.push_back(ahead.Submit(i % 3u, stored));
+		std::vector<std::atomic<uint32_t>> taken(size_t {Lists} * Count);
+		const auto sweep = [&](TableReadAhead::Taker& taker) {
+			for (uint32_t i = 0; i < taken.size(); ++i) {
+				if (taken[i] != 0) continue;
+				const auto       table = i % Count % Tables;
+				const std::array user_data {static_cast<uint32_t>(Table(table)),
+				                            static_cast<uint32_t>(Table(table) >> 32u)};
+				constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+				auto runtime             = DirectRuntime(user_data, ShaderA);
+				runtime.workgroup_counts = groups;
+				Taken                  mine;
+				TableReadAhead::Origin read;
+				if (!ahead.TakeAhead({lists[i / Count].get(), commands.work[i % Count]}, taker, plan, runtime,
+				                     mine.resources, mine.specialization, read)) {
+					continue;
+				}
+				const auto& buffer = mine.resources.buffers.at(0).dwords;
+				Check(buffer[0] == 0x1000u * (table + 1u) && buffer[2] == 64u + table,
+				      "a result was mixed up between the helpers");
+				taken[i]++;
+			}
+		};
+		std::atomic_bool       stop {false};
+		TableReadAhead::Counts counts;
+		{
+			std::vector<std::jthread> takers;
+			for (uint32_t i = 0; i < 2u; ++i) {
+				takers.emplace_back([&] {
+					TableReadAhead::Taker taker;
+					while (!stop) sweep(taker);
+				});
+			}
+			counts = Await(ahead, Lists);
+			stop   = true;
+		}
+		// What a taker missed while a helper looked at its place is still there.
+		TableReadAhead::Taker taker;
+		sweep(taker);
+		uint64_t used = 0;
+		for (const auto& times: taken) {
+			Check(times <= 1u, "a result was taken twice");
+			used += times;
+		}
+		Check(counts.read + counts.no_room == taken.size(), "a stage was not read");
+		Check(used == counts.read, "a result was lost between the helpers");
+		all += used;
+		no_room += counts.no_room;
+		for (const auto& list: lists) finish(list.get());
+	}
+	std::printf("TableReadAheadTests: %llu results of two helpers taken, %llu without room\n",
+	            static_cast<unsigned long long>(all), static_cast<unsigned long long>(no_room));
 }
 
 // Shaders with an image heap: the helper expects the kinds the GPU thread got last, and the GPU thread
@@ -1426,9 +1587,11 @@ int main() {
 	TestBadMemory();
 	TestPackets();
 	TestStopAndOvertaking();
-	TestResume();
+	for (const bool beside: {false, true}) TestResume(beside);
 	TestHostRegisterList();
 	TestLead();
+	TestOwnHelpers();
+	TestHelpersShareRoom();
 	TestTakenAhead();
 	TestTakenWithoutStamp();
 	TestReadHere();

@@ -353,6 +353,7 @@ private:
 	bool                                 m_early_submit    = false;
 	bool                                 m_recorded        = false; // By the CommandRecorder.
 	std::vector<vk::ImageMemoryBarrier2> m_first_barriers;
+	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.
 	uint64_t                             m_work_tick       = 0; // Tick m_work counts for.
 	uint32_t                             m_work            = 0; // Draws and dispatches.
 	uint32_t                             m_work_check      = 0; // Of them before the next check.

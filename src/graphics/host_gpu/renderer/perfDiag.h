@@ -227,6 +227,13 @@ struct Stats {
 	std::atomic<uint64_t>                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	std::atomic<uint64_t>                           dispatches_prepared {0};
 	std::atomic<uint64_t>                           dispatches_wrong {0};
+	// Stages whose images or buffers LookUpAhead found: used as they were, or checked one by one since
+	// something had changed or was not known.
+	std::atomic<uint64_t>                           ahead_images {0};
+	std::atomic<uint64_t>                           ahead_images_checked {0};
+	std::atomic<uint64_t>                           ahead_buffers {0};
+	std::atomic<uint64_t>                           ahead_buffers_checked {0};
+	std::atomic<uint64_t>                           ahead_wrong {0}; // See KYTY_LOOK_AHEAD=2.
 	std::atomic<uint64_t>                           textures_kept {0}; // Found in ResolveCache's table.
 	std::atomic<uint64_t>                           textures_resolved {0};
 	std::atomic<uint64_t>                           textures_refused {0};
@@ -1012,6 +1019,14 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.dispatches_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.dispatches_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out,
+	             "  LOOK_AHEAD stages per frame: images used %.1f, looked at one by one %.1f | buffers used %.1f, "
+	             "searched again %.1f | wrong %llu\n",
+	             s.ahead_images.exchange(0, std::memory_order_relaxed) / frames,
+	             s.ahead_images_checked.exchange(0, std::memory_order_relaxed) / frames,
+	             s.ahead_buffers.exchange(0, std::memory_order_relaxed) / frames,
+	             s.ahead_buffers_checked.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.ahead_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out, "  TEXTURE_LOOKUPS per frame: kept from an earlier draw %.1f, done %.1f, refused as no texture %.2f\n",
 	             s.textures_kept.exchange(0, std::memory_order_relaxed) / frames,
 	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames,

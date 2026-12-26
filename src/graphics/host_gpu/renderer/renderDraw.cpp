@@ -1515,12 +1515,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
-		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
-		descriptor_stages[stage_count++] = &bindings.vertex[i];
+		const auto& stage                = state.vertex_info[i].stage;
+		descriptor_stages[stage_count++] = &BindingsOf(stage, bindings.vertex[i]);
+		PrepareBindings(stage, *descriptor_stages[stage_count - 1u]);
 	}
 	if (state.ps_active) {
-		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
-		descriptor_stages[stage_count++] = &bindings.pixel;
+		const auto& stage                = state.ps_input_info.stage;
+		descriptor_stages[stage_count++] = &BindingsOf(stage, bindings.pixel);
+		PrepareBindings(stage, *descriptor_stages[stage_count - 1u]);
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);

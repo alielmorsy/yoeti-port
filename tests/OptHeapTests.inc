@@ -169,6 +169,40 @@
                   idle[40] == before && second[0] == before,
               "a changed table's slots were not all found or an old one was");
 
+      // A rewritten table with few changes far apart looks up only those: not what lies between.
+      const auto moves = std::exchange(g_heap_moves, 0);
+      const auto probed = ImageHeapTestAccess::Probed(heap);
+      const auto kept = filtered[40];
+      std::vector<uint8_t> rewritten(table_size);
+      std::memcpy(rewritten.data(), reinterpret_cast<void *>(table), table_size);
+      const auto rewrite = [&](const Words &words) {
+        for (const uint64_t probe : {1u, 1000u, 2047u})
+          std::memcpy(rewritten.data() + probe * 32u, words.data(), sizeof(words));
+        Libs::LibKernel::Memory::WriteBacking(table, rewritten.data(), table_size);
+        Require(name, "table rewrite",
+                context.InvalidateMemory(table, table_size) && acquire(sampled, table) &&
+                    acquire(unfiltered, table),
+                "the table was not mapped or declined");
+        draw();
+      };
+      rewrite(descriptor(3));
+      Require(name, "rewritten table",
+              ImageHeapTestAccess::ImageOf(heap, filtered[8]) && filtered[8000] == filtered[8] &&
+                  filtered[16376] == filtered[8] && idle[8] == filtered[8] &&
+                  idle[8000] == filtered[8] && idle[16376] == filtered[8] && filtered[40] == kept,
+              "a slot far from the others was missed or an unchanged one moved");
+      g_heap_moves = 2; // Also compares all slots.
+      rewrite({});
+      Require(name, "restored table",
+              filtered[8] == 0u && filtered[8000] == 0u && filtered[16376] == 0u &&
+                  idle[8] == 0u && idle[8000] == 0u && idle[16376] == 0u && filtered[40] == kept,
+              "a removed descriptor kept its slot");
+      Require(name, "few lookups",
+              ImageHeapTestAccess::Probed(heap) - probed <= 2u * 2u * 3u * 5u &&
+                  ImageHeapTestAccess::WrongSlots(heap) == 0u,
+              "unchanged descriptors were looked up again, or a slot is wrong");
+      g_heap_moves = moves;
+
       // One image behind two elements.
       write(table, 7, descriptor(1, DstSel(5, 4, 6, 7)));
       Require(name, "second binding", acquire(sampled, table), "the view was declined");

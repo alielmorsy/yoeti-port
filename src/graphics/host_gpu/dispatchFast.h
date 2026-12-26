@@ -35,8 +35,9 @@ inline const bool g_lookup_tables = [] {
 }();
 
 // The image table of a new frame takes over the copy of an older one, also if their sizes differ a
-// little, with KYTY_HEAP_MOVES=1; 2 also compares every slot of a copy that moved with its table and
-// counts those that are wrong. Off until a game run with 2 has shown none. Not constant for the tests.
+// little, with KYTY_HEAP_MOVES=1; 2 also compares every slot of a copy that moved or changed with its
+// table and counts those that are wrong. Off until a game run with 2 has shown none. Not constant for
+// the tests.
 inline int g_heap_moves = [] {
 	const char* value = std::getenv("KYTY_HEAP_MOVES");
 	return value == nullptr ? 0 : std::atoi(value);
@@ -65,6 +66,14 @@ inline int g_worker_reads = [] {
 inline const bool g_close_for_readers = [] {
 	const char* value = std::getenv("KYTY_CLOSE_FOR_READERS");
 	return value == nullptr || value[0] != '0';
+}();
+
+// The draw threads also look up the images, samplers and buffers of the draws and dispatches they prepare
+// (RenderExecutor::LookUpAhead). KYTY_LOOK_AHEAD=0 leaves that to the GPU thread, 2 lets it look all of
+// them up again and counts the ones that differ. Not constant for the tests.
+inline int g_look_ahead = [] {
+	const char* value = std::getenv("KYTY_LOOK_AHEAD");
+	return value == nullptr ? 1 : std::atoi(value);
 }();
 
 // Uploads and copies of shader words put one full barrier before themselves that also orders the pending

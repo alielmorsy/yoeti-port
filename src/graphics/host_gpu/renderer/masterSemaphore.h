@@ -12,6 +12,9 @@ namespace Libs::Graphics {
 
 struct GraphicContext;
 
+// A timeline semaphore at 0.
+[[nodiscard]] vk::Semaphore CreateTimeline(vk::Device device);
+
 // Counts submissions. A tick may have a second part on the compute queue, which signals a semaphore of
 // its own and which later ticks do not wait for. "Free" means that every tick up to this one is done with
 // both parts: nothing uses its resources any more. "Finished" means that this tick is done, while an

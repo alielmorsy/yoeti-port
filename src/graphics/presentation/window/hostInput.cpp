@@ -230,6 +230,10 @@ public:
 				m_custom_pad = true;
 				continue;
 			}
+			if (entry == "MouseLook=On") {
+				m_mouse_look = true;
+				continue;
+			}
 			if (entry.starts_with(MOUSE_SENSITIVITY)) {
 				const float sensitivity =
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
@@ -272,6 +276,7 @@ public:
 		}
 	}
 	[[nodiscard]] bool  Custom() const { return m_custom; }
+	[[nodiscard]] bool  MouseLook() const { return m_mouse_look; }
 	[[nodiscard]] float MouseSensitivity() const { return m_mouse_sensitivity; }
 
 	[[nodiscard]] std::size_t PadControl(std::size_t source) const {
@@ -353,6 +358,7 @@ private:
 	}();
 	bool                                     m_custom = false;
 	bool                                     m_custom_pad = false;
+	bool                                     m_mouse_look = false;
 	std::size_t                              m_size              = 0;
 	float                                    m_mouse_sensitivity = 1.0f;
 };
@@ -735,8 +741,10 @@ void HostInputRemapGamepad(int id) {
 }
 
 void HostInputInit(SDL_Window* window) {
-	GetInputMap();
 	g_mouse_window = window;
+	if (GetInputMap().MouseLook()) {
+		HostInputToggleMouseToJoystick();
+	}
 	if (Config::HideCursorEnabled()) {
 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
 	}

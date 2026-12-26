@@ -157,9 +157,11 @@ void ImageHeap::DumpDiagStats(FILE* out) {
 	}
 	std::fprintf(out, "  IMAGE_HEAP: tables=%zu views=%zu elements=%zu (live=%zu stale=%zu buried=%zu retired=%zu)\n",
 	             m_memories.size(), views, m_elements.size(), live, stale, buried, m_retired.size());
-	std::fprintf(out, "    tables copied anew %llu, moved from an older one %llu, wrong slots %llu\n",
+	std::fprintf(out, "    tables copied anew %llu, moved from an older one %llu, "
+	                  "descriptors looked up %llu, wrong slots %llu\n",
 	             static_cast<unsigned long long>(std::exchange(m_made, 0)),
 	             static_cast<unsigned long long>(std::exchange(m_moved, 0)),
+	             static_cast<unsigned long long>(std::exchange(m_probed, 0)),
 	             static_cast<unsigned long long>(m_wrong));
 }
 
@@ -205,17 +207,16 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		       candidate->limit == limit && candidate->root == root;
 	});
 	if (view != views.end()) {
+		const bool check = g_heap_moves == 2 && ((*view)->moved || !(*view)->changed.empty());
 		// Nothing after the first acquire in a draw, since the table refreshes once per draw.
 		for (const auto& [begin, end]: (*view)->changed) UpdateProbes(**view, begin, end);
 		(*view)->changed.clear();
-		if (std::exchange((*view)->moved, false)) [[unlikely]] {
-			if (!RenewKinds(**view)) {
-				DropView(**view);
-				views.erase(view);
-				view = views.end();
-			} else if (g_heap_moves == 2) {
-				CheckMoved(**view);
-			}
+		if (std::exchange((*view)->moved, false) && !RenewKinds(**view)) [[unlikely]] {
+			DropView(**view);
+			views.erase(view);
+			view = views.end();
+		} else if (check) [[unlikely]] {
+			CheckSlots(**view);
 		}
 	}
 	if (view == views.end()) {
@@ -298,24 +299,17 @@ bool ImageHeap::Refresh(Memory& memory) {
 		}
 		const auto words = std::span(memory.words).subspan((address - memory.base) / 4u,
 		                                                   m_scratch.size());
-		size_t     first = 0;
-		size_t     last  = words.size();
-		while (first < last && words[first] == m_scratch[first]) ++first;
-		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
-		if (first == last) continue;
 		const auto offset = address - memory.base;
-		if (g_heap_moves == 0) {
-			NoteChanged(memory, offset + first * 4u, offset + last * 4u);
-		}
-		// What moved within a large table is mostly a few descriptors.
+		// The game rewrites large tables to change a few descriptors anywhere in them. Only their
+		// blocks are looked up again: each lookup misses the cache several times.
 		constexpr size_t Block = 32; // Words.
-		for (size_t begin = first; g_heap_moves != 0 && begin < last; begin += Block) {
-			const auto end = std::min(begin + Block, last);
-			if (std::memcmp(&words[begin], &m_scratch[begin], (end - begin) * 4u) != 0) {
-				NoteChanged(memory, offset + begin * 4u, offset + end * 4u);
-			}
+		for (size_t begin = 0; begin < words.size(); begin += Block) {
+			const auto end   = std::min(begin + Block, words.size());
+			const auto bytes = (end - begin) * 4u;
+			if (std::memcmp(&words[begin], &m_scratch[begin], bytes) == 0) [[likely]] continue;
+			NoteChanged(memory, offset + begin * 4u, offset + end * 4u);
+			std::memcpy(&words[begin], &m_scratch[begin], bytes);
 		}
-		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 	}
 	return true;
 }
@@ -362,7 +356,7 @@ bool ImageHeap::RenewKinds(View& view) const {
 	return found == view.kinds.size();
 }
 
-void ImageHeap::CheckMoved(const View& view) {
+void ImageHeap::CheckSlots(const View& view) {
 	uint64_t wrong = 0;
 	for (uint64_t probe = 0; probe < view.count; ++probe) {
 		const auto offset = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
@@ -370,7 +364,11 @@ void ImageHeap::CheckMoved(const View& view) {
 		const auto index  = entry & ElementMask;
 		Key        key;
 		auto       kind = ReadProbe(view, probe, key);
-		if (const auto dead = view.memory.dead.find(offset); dead != view.memory.dead.end()) kind = 0u;
+		// As in UpdateProbe: another view may have buried a descriptor this one no longer has.
+		if (const auto dead = view.memory.dead.find(offset);
+		    dead != view.memory.dead.end() && dead->second == Hash(ReadDescriptor(view, offset))) {
+			kind = 0u;
+		}
 		wrong += (index != 0u) != (kind != 0u) ||
 		                 (index != 0u && (m_elements[index].key != key ||
 		                                  view.kind_keys[entry >> IR::ImageHeapKindShift] != kind))
@@ -456,7 +454,7 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	// A probe reads its descriptor from first + probe * step.
 	const uint64_t bytes = view.root.r128 ? 16u : 32u;
 	auto probe = begin < view.first + bytes ? 0u : (begin - view.first - bytes) / view.step + 1u;
-	for (; probe < view.count && view.first + probe * view.step < end; ++probe) {
+	for (; probe < view.count && view.first + probe * view.step < end; ++probe, ++m_probed) {
 		UpdateProbe(view, probe);
 	}
 }

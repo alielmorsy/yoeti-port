@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstddef>
+#include <shared_mutex>
 #include <unordered_map>
 
 namespace Libs::Graphics {
@@ -25,6 +26,8 @@ public:
 	KYTY_CLASS_NO_COPY(SamplerCache);
 
 	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool integer_border);
+	// Any thread: null if GetSampler has not made it yet.
+	[[nodiscard]] vk::Sampler PeekSampler(const ShaderSamplerResource& r, bool integer_border);
 
 private:
 	using SamplerKey = std::array<uint32_t, 5>;
@@ -43,6 +46,7 @@ private:
 
 	GraphicContext&                                             m_graphics;
 	std::unordered_map<SamplerKey, vk::Sampler, SamplerKeyHash> m_samplers;
+	std::shared_mutex m_mutex; // The GPU thread takes it only to add, as nobody else does.
 };
 
 } // namespace Libs::Graphics

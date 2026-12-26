@@ -5,6 +5,8 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <mutex>
+
 namespace Libs::Graphics {
 
 SamplerCache::~SamplerCache() {
@@ -160,8 +162,15 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	const auto  result     = m_graphics.device.createSampler(&sampler_info, nullptr, &vk_sampler);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || vk_sampler == nullptr);
 
+	const std::scoped_lock lock {m_mutex};
 	m_samplers.emplace(key, vk_sampler);
 	return vk_sampler;
+}
+
+vk::Sampler SamplerCache::PeekSampler(const ShaderSamplerResource& r, bool integer_border) {
+	const std::shared_lock lock {m_mutex};
+	const auto found = m_samplers.find({r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border});
+	return found != m_samplers.end() ? found->second : nullptr;
 }
 
 } // namespace Libs::Graphics

@@ -1291,6 +1291,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (m_graphics_wait != 0) [[unlikely]] {
 		submit.AddWait(m_master.ComputeHandle(), m_graphics_wait);
 	}
+	if (const auto bind = m_graphics.texture_binds.load(std::memory_order_acquire); bind > m_bind_waited) {
+		// Holds for all later work of this queue, and through its tick for the compute queue.
+		submit.AddWait(m_graphics.texture_bind_semaphore, bind);
+		m_bind_waited = bind;
+	}
 	if (!m_command.IsInvalid()) {
 		if (m_command.OpenPass() != 0) {
 			// The next submission can take up the pass with its targets in the same state, which gives no
