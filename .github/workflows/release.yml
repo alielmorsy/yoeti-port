@@ -71,7 +71,8 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path _Build/package/kyty_emulator.exe)) { throw "kyty_emulator.exe is missing" }
-          Copy-Item LICENSE, LICENSES, README.md, game_patches _Build/package -Recurse
+          # -Force: the install already made licenses/, the same folder as LICENSES/ on Windows.
+          Copy-Item LICENSE, LICENSES, README.md, game_patches _Build/package -Recurse -Force
           Compress-Archive _Build/package/* "yoeti-port-v$env:VERSION-windows-x64.zip"
 
       - name: Create the tag and release
